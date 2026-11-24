@@ -5,6 +5,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -45,11 +46,47 @@ std::string stringFromCFString(CFStringRef value) {
   return text;
 }
 
+// Size of the 4K meeting program (ADR-0010, addendum "4K nur ohne Keying").
+constexpr int32_t kUhdWidth = 3840;
+constexpr int32_t kUhdHeight = 2160;
+
+// Whether this hardware encoder takes a 3840x2160 picture: VideoToolbox
+// builds the encoder named by its ID for that size, with hardware required,
+// and reports its properties. That briefly instantiates the encoder; no
+// compression session is created and no frame is encoded. A hardware
+// encoder that cannot take the size fails here, and the codec is then not
+// offered for a 4K program.
+bool encoderTakesUhd(CFStringRef encoderId, CMVideoCodecType codecType) {
+  if (encoderId == nullptr) {
+    return false;
+  }
+  const void *keys[] = {
+      kVTVideoEncoderSpecification_EncoderID,
+      kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+  };
+  const void *values[] = {encoderId, kCFBooleanTrue};
+  CFDictionaryRef specification = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  if (specification == nullptr) {
+    return false;
+  }
+  CFDictionaryRef properties = nullptr;
+  const OSStatus status = VTCopySupportedPropertyDictionaryForEncoder(
+      kUhdWidth, kUhdHeight, codecType, specification, nullptr, &properties);
+  CFRelease(specification);
+  if (properties != nullptr) {
+    CFRelease(properties);
+  }
+  return status == noErr;
+}
+
 }  // namespace
 
 // The VideoToolbox encoder list, reduced to the hardware-accelerated encoders
-// of the recording codecs. The list is a static registry read: no compression
-// session is created.
+// of the recording codecs. The list is a static registry read; for each
+// encoder kept, encoderTakesUhd asks VideoToolbox whether it takes
+// 3840x2160. No compression session is created and no frame is encoded.
 RecordingProbeResult probeRecordingEncoders() {
   RecordingProbeResult result;
   result.backend = "videotoolbox";
@@ -85,6 +122,10 @@ RecordingProbeResult probeRecordingEncoders() {
     info.codec = *codec;
     info.name = stringFromCFString(static_cast<CFStringRef>(
         CFDictionaryGetValue(entry, kVTVideoEncoderList_DisplayName)));
+    info.uhd = encoderTakesUhd(
+        static_cast<CFStringRef>(
+            CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderID)),
+        static_cast<CMVideoCodecType>(type));
     result.encoders.push_back(std::move(info));
   }
   CFRelease(encoders);

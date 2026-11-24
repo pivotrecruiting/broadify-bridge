@@ -67,6 +67,8 @@ bool appendHardwareEncoders(const GUID &outputSubtype, RecordingCodec codec,
     info.codec = codec;
     info.name = candidates[index].name;
     info.vendor = broadify::live::encoderVendorName(broadify::live::classifyEncoderVendor(candidates[index]));
+    // No 4K meeting program on Windows (camera capped at 1080p): not checked.
+    info.uhd = false;
     encoders.push_back(std::move(info));
   }
   return true;

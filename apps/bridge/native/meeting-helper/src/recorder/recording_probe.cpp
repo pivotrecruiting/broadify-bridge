@@ -14,6 +14,14 @@ bool recordingProbeHasEncoder(const RecordingProbeResult &result,
                      });
 }
 
+bool recordingProbeHasUhdEncoder(const RecordingProbeResult &result,
+                                 RecordingCodec codec) {
+  return std::any_of(result.encoders.begin(), result.encoders.end(),
+                     [codec](const RecordingEncoderInfo &encoder) {
+                       return encoder.codec == codec && encoder.uhd;
+                     });
+}
+
 std::string recordingProbeJson(const RecordingProbeResult &result) {
   std::string json = "{\"type\":\"recording_probe\",\"backend\":\"" +
                      jsonEscape(result.backend) + "\",\"ok\":" +
@@ -29,7 +37,7 @@ std::string recordingProbeJson(const RecordingProbeResult &result) {
     if (!encoder.vendor.empty()) {
       json += ",\"vendor\":\"" + jsonEscape(encoder.vendor) + "\"";
     }
-    json += "}";
+    json += std::string(",\"uhd\":") + (encoder.uhd ? "true" : "false") + "}";
   }
   json += "]}";
   return json;

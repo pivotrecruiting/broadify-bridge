@@ -24,6 +24,10 @@ struct RecordingEncoderInfo {
   // stream ranks its encoders with); empty on macOS, where VideoToolbox has
   // no vendor notion.
   std::string vendor;
+  // The encoder takes a 3840x2160 picture with hardware required (ADR-0010,
+  // addendum "4K nur ohne Keying"). Checked on macOS only; false elsewhere,
+  // where the meeting program has no 4K.
+  bool uhd = false;
 };
 
 struct RecordingProbeResult {
@@ -41,17 +45,25 @@ struct RecordingProbeResult {
 
 // The probe line: one single-line JSON object,
 //   {"type":"recording_probe","backend":"...","ok":true,
-//    "encoders":[{"codec":"h264","name":"...","vendor":"..."}]}
-// with "vendor" only where the platform reports one.
+//    "encoders":[{"codec":"h264","name":"...","vendor":"...","uhd":true}]}
+// with "vendor" only where the platform reports one; "uhd" always.
 std::string recordingProbeJson(const RecordingProbeResult &result);
 
 // Whether the enumeration found a hardware encoder for the codec.
 bool recordingProbeHasEncoder(const RecordingProbeResult &result,
                               RecordingCodec codec);
 
+// Whether the enumeration found a hardware encoder for the codec that takes
+// a 3840x2160 picture (RecordingEncoderInfo::uhd).
+bool recordingProbeHasUhdEncoder(const RecordingProbeResult &result,
+                                 RecordingCodec codec);
+
 // Platform enumeration (VideoToolbox, Media Foundation, or the empty result of
-// a platform without a recorder backend). Enumeration only: no encoder session
-// is created and no device is opened.
+// a platform without a recorder backend). No compression session is created,
+// no frame is encoded and no device is opened. On macOS each hardware encoder
+// found is additionally asked whether it takes 3840x2160
+// (VTCopySupportedPropertyDictionaryForEncoder, which briefly instantiates
+// the encoder).
 RecordingProbeResult probeRecordingEncoders();
 
 }  // namespace broadify::meeting
