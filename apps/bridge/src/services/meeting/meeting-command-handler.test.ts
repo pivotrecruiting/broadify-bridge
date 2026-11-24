@@ -604,6 +604,83 @@ describe("meeting-command-handler", () => {
         },
       );
 
+      describe("4K program (ADR-0010 addendum)", () => {
+        const UHD_PROGRAM = { width: 3840, height: 2160, fps: 30 };
+
+        beforeEach(() => {
+          mockGetMeetingCapabilities.mockReturnValue(UHD_CAPABILITIES);
+        });
+
+        it.each([25, 30])(
+          "starts a 4K engine at %i fps and pre-warms the planes at the program size",
+          async (fps) => {
+            const format = { ...UHD_PROGRAM, fps };
+            mockIsRunning.mockReturnValueOnce(false);
+            mockStart.mockResolvedValue({ state: "running", program_format: format });
+
+            const result = await handleMeetingCommand("meeting_engine_start", format);
+            await settlePrewarm();
+
+            expect(result.success).toBe(true);
+            expect(mockStart).toHaveBeenCalledWith(format);
+            // The web app configures 3840x2160 planes for a 4K program; a
+            // pre-warm at 1920x1080 would start the renderers cold twice.
+            expect(mockMeetingBackGraphicsConfigureOutputs).toHaveBeenCalledWith(
+              expect.objectContaining({ format }),
+            );
+            expect(mockMeetingFrontGraphicsConfigureOutputs).toHaveBeenCalledWith(
+              expect.objectContaining({ format }),
+            );
+          },
+        );
+
+        it("keeps pre-warming a 1080p engine at 1920x1080", async () => {
+          mockIsRunning.mockReturnValueOnce(false);
+          mockStart.mockResolvedValue({ state: "running", program_format: LANDSCAPE });
+
+          await handleMeetingCommand("meeting_engine_start", LANDSCAPE);
+          await settlePrewarm();
+
+          expect(mockMeetingBackGraphicsConfigureOutputs).toHaveBeenCalledWith(
+            expect.objectContaining({ format: LANDSCAPE }),
+          );
+        });
+
+        it.each([
+          ["4K in portrait", { width: 2160, height: 3840, fps: 30 }, "2160x3840@30"],
+          ["4K at 50 fps", { ...UHD_PROGRAM, fps: 50 }, "3840x2160@50"],
+          ["4K at 60 fps", { ...UHD_PROGRAM, fps: 60 }, "3840x2160@60"],
+          ["a size between 1080p and 4K", { width: 2560, height: 1440, fps: 30 }, "2560x1440@30"],
+        ])("refuses %s as an unsupported program format", async (_name, payload, described) => {
+          await primeGraphicsState();
+          mockIsRunning.mockReturnValue(false);
+
+          const result = await handleMeetingCommand("meeting_engine_start", payload);
+
+          expect(result).toEqual({
+            success: false,
+            error: `The meeting program format ${described} is not supported by this bridge.`,
+            errorCode: "meeting_program_format_unsupported",
+          });
+          await expectNoStartSideEffects();
+        });
+
+        it("requires a restart to go from 1080p to 4K, like any other format change", async () => {
+          await primeGraphicsState();
+          mockGetProgramFormat.mockReturnValue(LANDSCAPE);
+          mockGetStatus.mockReturnValue({ state: "running", program_format: LANDSCAPE });
+          mockClient.recordingStatus.mockResolvedValue({ recording: { active: false } });
+
+          const result = await handleMeetingCommand("meeting_engine_start", UHD_PROGRAM);
+
+          expect(result.errorCode).toBe("meeting_engine_restart_required");
+          expect(result.error).toBe(
+            "The meeting engine is running at 1920x1080@30; stop it before starting 3840x2160@30.",
+          );
+          await expectNoStartSideEffects();
+        });
+      });
+
       it("starts the engine at every advertised frame rate", async () => {
         mockIsRunning.mockReturnValueOnce(false);
         mockStart.mockResolvedValue({ state: "running", program_format: LANDSCAPE_25 });
@@ -2499,6 +2576,56 @@ describe("meeting-command-handler", () => {
         height: 0.5,
       });
       expect(sentHtml()).toContain("left:960px;top:540px;width:960px;height:540px;");
+    });
+
+    it("draws content layers on 4K planes from the 1080p stage scaled by 2", async () => {
+      const sentLayer = () =>
+        mockMeetingBackGraphicsSendInternalLayer.mock.calls.at(-1)?.[0] as {
+          html: string;
+          layout?: unknown;
+        };
+      mockGetProgramFormat.mockReturnValue({ width: 3840, height: 2160, fps: 30 });
+      await handleMeetingCommand("meeting_graphics_configure_outputs", {
+        width: 3840,
+        height: 2160,
+        fps: 29,
+      });
+
+      await handleMeetingCommand("meeting_browser_source_set", {
+        url: "https://example.test/source",
+        mode: "fullscreen",
+      });
+      expect(sentLayer().html).toContain("width:1920px;height:1080px;");
+      expect(sentLayer().layout).toEqual({ x: 0, y: 0, scale: 2 });
+
+      await handleMeetingCommand("meeting_content_video_set", {
+        asset_id: "asset-video",
+        mode: "pip",
+        x: 0.5,
+        y: 0.5,
+        width: 0.5,
+        height: 0.5,
+      });
+      expect(sentLayer().html).toContain("left:960px;top:540px;width:960px;height:540px;");
+      expect(sentLayer().layout).toEqual({ x: 0, y: 0, scale: 2 });
+    });
+
+    it("sends no layout while the stage fills the planes (1080p)", async () => {
+      mockGetProgramFormat.mockReturnValue({ width: 1920, height: 1080, fps: 30 });
+      await handleMeetingCommand("meeting_graphics_configure_outputs", {
+        width: 1920,
+        height: 1080,
+        fps: 28,
+      });
+
+      await handleMeetingCommand("meeting_browser_source_set", {
+        url: "https://example.test/source",
+        mode: "fullscreen",
+      });
+
+      expect(mockMeetingBackGraphicsSendInternalLayer.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+        "layout",
+      );
     });
 
     it("places content layers on the plane size of a portrait program", async () => {

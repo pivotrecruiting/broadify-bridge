@@ -209,13 +209,36 @@ function resolveMeetingGraphicsPrewarmFormat(
 
 /**
  * Stage the internal content layers are placed on. Landscape keeps the fixed
- * 1920x1080 stage; a portrait program uses the size of its graphics planes.
+ * 1920x1080 stage, also on 4K planes (the layout scales it up, see
+ * `resolveMeetingContentLayout`); a portrait program uses the size of its
+ * graphics planes.
  */
 function resolveMeetingContentStageSize(): MeetingContentStageSizeT {
   if (requestedGraphicsPlaneSize && isPortraitGeometry(requestedGraphicsPlaneSize)) {
     return requestedGraphicsPlaneSize;
   }
   return DEFAULT_MEETING_CONTENT_STAGE_SIZE;
+}
+
+/**
+ * Layout of an internal content layer on planes larger than its stage: the
+ * stage (the layer's 1920x1080 box) scaled by k = plane / stage onto the
+ * plane, k = 2 on 4K planes. The same transform the renderer already draws
+ * 1080p meeting planes with (2x supersampling), so text is as sharp as there.
+ * Undefined - the renderer's identity layout - while the stage fills the
+ * planes (1080p, portrait) or the planes are smaller: nothing changes there.
+ */
+function resolveMeetingContentLayout(
+  stage: MeetingContentStageSizeT,
+): { x: number; y: number; scale: number } | undefined {
+  if (!requestedGraphicsPlaneSize) {
+    return undefined;
+  }
+  const scale = Math.min(
+    requestedGraphicsPlaneSize.width / stage.width,
+    requestedGraphicsPlaneSize.height / stage.height,
+  );
+  return scale > 1 ? { x: 0, y: 0, scale } : undefined;
 }
 
 type ConfigureGraphicsOutputsResultT = {
@@ -1106,6 +1129,8 @@ export async function handleMeetingCommand(
         return { success: false, error: "Bridge server port is unavailable." };
       }
       const videoUrl = `http://127.0.0.1:${serverPort}/meeting/media/assets/${asset.assetId}/video`;
+      const videoStage = resolveMeetingContentStageSize();
+      const videoLayout = resolveMeetingContentLayout(videoStage);
       const html = buildVideoLayerHtml(
         videoUrl,
         {
@@ -1119,13 +1144,14 @@ export async function handleMeetingCommand(
           rotationY: data.rotation_y,
         },
         { muted: data.muted, loop: data.loop },
-        resolveMeetingContentStageSize(),
+        videoStage,
       );
       await meetingBackGraphicsManager.sendInternalLayer({
         layerId: MEETING_CONTENT_VIDEO_LAYER_ID,
         category: "slides",
         html,
         zIndex: 10,
+        ...(videoLayout ? { layout: videoLayout } : {}),
       });
       meetingContentSourceState.setVideo({
         ...data,
@@ -1159,6 +1185,8 @@ export async function handleMeetingCommand(
         };
       }
       // Browser-source URLs must never be interpolated into logs or errors.
+      const browserStage = resolveMeetingContentStageSize();
+      const browserLayout = resolveMeetingContentLayout(browserStage);
       const html = buildBrowserSourceLayerHtml(
         validatedUrl,
         {
@@ -1171,13 +1199,14 @@ export async function handleMeetingCommand(
           rotationX: data.rotation_x,
           rotationY: data.rotation_y,
         },
-        resolveMeetingContentStageSize(),
+        browserStage,
       );
       await meetingBackGraphicsManager.sendInternalLayer({
         layerId: MEETING_BROWSER_SOURCE_LAYER_ID,
         category: "slides",
         html,
         zIndex: 11,
+        ...(browserLayout ? { layout: browserLayout } : {}),
       });
       meetingContentSourceState.setBrowser(validatedUrl, data);
       meetingHelperManager.requestStatusPublish("browser_source_set");
