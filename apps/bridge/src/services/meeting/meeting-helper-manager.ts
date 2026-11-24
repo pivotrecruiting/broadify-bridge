@@ -32,6 +32,7 @@ import { meetingContentSourceState } from "./meeting-content-source-state.js";
 import type { MeetingProgramFormatT } from "@broadify/protocol";
 import {
   findKeyerFpsExcess,
+  findKeyerResolutionExcess,
   getMeetingProgramFormatLimits,
   resolveMeetingProgramFormat,
   type MeetingRecordingProbeStateT,
@@ -992,28 +993,36 @@ export class MeetingHelperManager {
   }
 
   /**
-   * The keyer config to replay, held to the keying frame-rate limit like a
-   * `meeting_keyer_configure` (`findKeyerFpsExcess`). The config can stem
-   * from a slower engine: a user start during crash recovery spawns the
-   * helper with its own frame rate and replays nothing, and the config noted
-   * before the crash stays until the web app pushes its own. A later crash
-   * replays it with keying off rather than keying a program it cannot hold.
+   * The keyer config to replay, held to the keying size and frame-rate
+   * limits like a `meeting_keyer_configure` (`findKeyerResolutionExcess`,
+   * then `findKeyerFpsExcess`). The config can stem from another engine: a
+   * user start during crash recovery spawns the helper with its own format
+   * and replays nothing, and the config noted before the crash stays until
+   * the web app pushes its own. A later crash replays it with keying off
+   * rather than keying a program it cannot hold.
    */
   private resolveKeyerRestoreConfig(): Record<string, unknown> | null {
     const config = this.keyerRestoreConfig;
     if (config?.enabled !== true) {
       return config;
     }
-    const excess = findKeyerFpsExcess(
-      this.getProgramFormat(),
-      getMeetingProgramFormatLimits(),
-    );
-    if (!excess) {
+    const programFormat = this.getProgramFormat();
+    const limits = getMeetingProgramFormatLimits();
+    const resolutionExcess = findKeyerResolutionExcess(programFormat, limits);
+    const fpsExcess = resolutionExcess
+      ? null
+      : findKeyerFpsExcess(programFormat, limits);
+    if (resolutionExcess) {
+      getLogger().warn(
+        `[Meeting] Keying is not restored after the helper restart: the program has ${resolutionExcess.program_height} lines, keying runs at up to ${resolutionExcess.keyer_max_height}.`,
+      );
+    } else if (fpsExcess) {
+      getLogger().warn(
+        `[Meeting] Keying is not restored after the helper restart: the program runs at ${fpsExcess.program_fps} fps, keying at up to ${fpsExcess.keyer_max_fps} fps.`,
+      );
+    } else {
       return config;
     }
-    getLogger().warn(
-      `[Meeting] Keying is not restored after the helper restart: the program runs at ${excess.program_fps} fps, keying at up to ${excess.keyer_max_fps} fps.`,
-    );
     this.keyerRestoreConfig = { ...config, enabled: false };
     return this.keyerRestoreConfig;
   }

@@ -199,6 +199,18 @@ const KEYER_LIMIT_CAPABILITIES = {
   ...HIGH_FPS_CAPABILITIES,
   program_formats: { ...HIGH_FPS_CAPABILITIES.program_formats, keyer_max_fps: 30 },
 };
+/**
+ * The macOS block with the 4K program released (ADR-0010 addendum): keying
+ * up to 1080 lines and 30 fps, 4K landscape at 25/30 fps.
+ */
+const UHD_CAPABILITIES = {
+  ...KEYER_LIMIT_CAPABILITIES,
+  program_formats: {
+    ...KEYER_LIMIT_CAPABILITIES.program_formats,
+    keyer_max_height: 1080,
+    uhd: { width: 3840, height: 2160, fps: [25, 30] },
+  },
+};
 
 describe("meeting-command-handler", () => {
   beforeEach(() => {
@@ -1243,6 +1255,95 @@ describe("meeting-command-handler", () => {
       it("knows no limit when the capability block carries none", async () => {
         mockGetMeetingCapabilities.mockReturnValue(HIGH_FPS_CAPABILITIES);
         mockGetProgramFormat.mockReturnValue(programAt(60));
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.success).toBe(true);
+      });
+    });
+
+    describe("keying resolution limit (4K, ADR-0010 addendum)", () => {
+      const UHD_PROGRAM = { width: 3840, height: 2160, fps: 30 };
+
+      beforeEach(() => {
+        mockGetMeetingCapabilities.mockReturnValue(UHD_CAPABILITIES);
+        mockClient.keyerConfigure.mockResolvedValue({ settings: {} });
+      });
+
+      it.each([25, 30])(
+        "refuses to turn keying on while a 4K program runs at %i fps, before the helper is asked",
+        async (fps) => {
+          mockGetProgramFormat.mockReturnValue({ ...UHD_PROGRAM, fps });
+
+          const result = await handleMeetingCommand("meeting_keyer_configure", {
+            enabled: true,
+            background_mode: "transparent",
+          });
+
+          expect(result).toEqual({
+            success: false,
+            error: "Keying runs at up to 1080 lines; the meeting program has 2160.",
+            errorCode: "meeting_keyer_resolution_unsupported",
+            data: { program_height: 2160, keyer_max_height: 1080 },
+          });
+          expect(mockClient.keyerConfigure).not.toHaveBeenCalled();
+          expect(mockNoteKeyerConfigured).not.toHaveBeenCalled();
+          expect(mockRequestStatusPublish).not.toHaveBeenCalled();
+        },
+      );
+
+      it("reports the resolution before the frame rate", async () => {
+        mockGetProgramFormat.mockReturnValue({ ...UHD_PROGRAM, fps: 60 });
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.errorCode).toBe("meeting_keyer_resolution_unsupported");
+        expect(mockClient.keyerConfigure).not.toHaveBeenCalled();
+      });
+
+      it("still refuses a 1080p program above the frame-rate limit with the frame-rate code", async () => {
+        mockGetProgramFormat.mockReturnValue({ width: 1920, height: 1080, fps: 60 });
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.errorCode).toBe("meeting_keyer_fps_unsupported");
+      });
+
+      it.each([
+        ["a 1080p landscape program", { width: 1920, height: 1080, fps: 30 }],
+        ["a portrait program", { width: 1080, height: 1920, fps: 30 }],
+      ])("turns keying on for %s", async (_label, format) => {
+        mockGetProgramFormat.mockReturnValue(format);
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.success).toBe(true);
+        expect(mockClient.keyerConfigure).toHaveBeenCalledWith({ enabled: true });
+      });
+
+      it.each([
+        ["keying off", { enabled: false, background_mode: "transparent" }],
+        ["no keying switch", { background_asset_id: "asset-1", quality_mode: "fast" }],
+      ])("forwards a patch with %s on a 4K program", async (_label, patch) => {
+        mockGetProgramFormat.mockReturnValue(UHD_PROGRAM);
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", patch);
+
+        expect(result.success).toBe(true);
+        expect(mockClient.keyerConfigure).toHaveBeenCalledWith(patch);
+      });
+
+      it("knows no size limit when the capability block carries none", async () => {
+        mockGetMeetingCapabilities.mockReturnValue(KEYER_LIMIT_CAPABILITIES);
+        mockGetProgramFormat.mockReturnValue(UHD_PROGRAM);
 
         const result = await handleMeetingCommand("meeting_keyer_configure", {
           enabled: true,

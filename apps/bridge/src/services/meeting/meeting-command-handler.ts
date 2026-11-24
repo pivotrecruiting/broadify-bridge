@@ -75,9 +75,11 @@ import {
   MEETING_PROGRAM_FORMAT_UNSUPPORTED_CODE,
   MEETING_PROGRAM_PORTRAIT_UNSUPPORTED_CODE,
   MEETING_KEYER_FPS_UNSUPPORTED_CODE,
+  MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE,
   MEETING_RECORDING_CODEC_UNSUPPORTED_CODE,
   checkRequestedRecordingCodec,
   findKeyerFpsExcess,
+  findKeyerResolutionExcess,
   getMeetingCapabilities,
   isPortraitGeometry,
   isSameProgramFormat,
@@ -463,19 +465,28 @@ async function gateRequestedRecordingCodec(
 
 /**
  * Refusal for a keyer patch that turns keying on while the running program
- * is faster than keying runs (`findKeyerFpsExcess`), null otherwise. Every
- * client reaches the keyer through `meeting_keyer_configure` - web app,
- * Stream Deck key, another tab - so this is the one gate; lowering the
+ * is larger (`findKeyerResolutionExcess`, checked first) or faster
+ * (`findKeyerFpsExcess`) than keying runs, null otherwise. Every client
+ * reaches the keyer through `meeting_keyer_configure` - web app, Stream Deck
+ * key, another tab - so this is the one gate; lowering the resolution or the
  * frame rate needs an engine restart and stays with the web app.
  */
 function gateKeyerEnable(patch: { enabled?: boolean }): MeetingCommandResultT | null {
   if (patch.enabled !== true) {
     return null;
   }
-  const excess = findKeyerFpsExcess(
-    meetingHelperManager.getProgramFormat(),
-    getMeetingCapabilities().program_formats,
-  );
+  const programFormat = meetingHelperManager.getProgramFormat();
+  const limits = getMeetingCapabilities().program_formats;
+  const resolutionExcess = findKeyerResolutionExcess(programFormat, limits);
+  if (resolutionExcess) {
+    return {
+      success: false,
+      error: `Keying runs at up to ${resolutionExcess.keyer_max_height} lines; the meeting program has ${resolutionExcess.program_height}.`,
+      errorCode: MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE,
+      data: resolutionExcess,
+    };
+  }
+  const excess = findKeyerFpsExcess(programFormat, limits);
   if (!excess) {
     return null;
   }

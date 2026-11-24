@@ -822,16 +822,19 @@ describe("meeting-helper-manager", () => {
       type InternalsT = {
         client: { keyerConfigure: jest.Mock };
         state: string;
-        lastStartOptions: { fps?: number };
+        lastStartOptions: { fps?: number; width?: number; height?: number };
         restoreRuntimeConfig: () => Promise<void>;
       };
 
-      const restartedAt = (fps: number) => {
+      const restartedAt = (
+        fps: number,
+        size: { width?: number; height?: number } = {},
+      ) => {
         const manager = new MeetingHelperManager();
         const internals = manager as unknown as InternalsT;
         internals.client = { keyerConfigure: jest.fn(async () => ({})) };
         internals.state = "running";
-        internals.lastStartOptions = { fps };
+        internals.lastStartOptions = { fps, ...size };
         return { manager, internals };
       };
 
@@ -866,6 +869,48 @@ describe("meeting-helper-manager", () => {
           );
         },
       );
+
+      it.each([25, 30])(
+        "replays a config noted on a 1080p engine into a 4K engine at %i fps with keying off",
+        async (fps) => {
+          const { manager, internals } = restartedAt(fps, { width: 3840, height: 2160 });
+          manager.noteKeyerConfigured({ enabled: true, background_mode: "gradient" });
+
+          await internals.restoreRuntimeConfig();
+          await internals.restoreRuntimeConfig();
+
+          expect(internals.client.keyerConfigure.mock.calls).toEqual([
+            [{ enabled: false, background_mode: "gradient" }],
+            [{ enabled: false, background_mode: "gradient" }],
+          ]);
+          expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+          expect(mockLogger.warn).toHaveBeenCalledWith(
+            "[Meeting] Keying is not restored after the helper restart: the program has 2160 lines, keying runs at up to 1080.",
+          );
+        },
+      );
+
+      it("names the resolution, not the frame rate, for a 4K engine above 30 fps", async () => {
+        const { manager, internals } = restartedAt(60, { width: 3840, height: 2160 });
+        manager.noteKeyerConfigured({ enabled: true });
+
+        await internals.restoreRuntimeConfig();
+
+        expect(internals.client.keyerConfigure).toHaveBeenCalledWith({ enabled: false });
+        expect(mockLogger.warn).toHaveBeenCalledWith(
+          "[Meeting] Keying is not restored after the helper restart: the program has 2160 lines, keying runs at up to 1080.",
+        );
+      });
+
+      it("replays keying into a portrait 1080x1920 engine", async () => {
+        const { manager, internals } = restartedAt(30, { width: 1080, height: 1920 });
+        manager.noteKeyerConfigured({ enabled: true });
+
+        await internals.restoreRuntimeConfig();
+
+        expect(internals.client.keyerConfigure).toHaveBeenCalledWith({ enabled: true });
+        expect(mockLogger.warn).not.toHaveBeenCalled();
+      });
 
       it("replays a config without keying into a 60 fps engine unchanged", async () => {
         const { manager, internals } = restartedAt(60);
