@@ -133,6 +133,7 @@ describe("registerServerRoutes", () => {
         max_height: 1080,
         fps: process.platform === "darwin" ? [25, 30, 50, 60] : [25, 30],
         keyer_max_fps: 30,
+        keyer_max_height: 1080,
       },
       ...(hasRecorder
         ? { recording_probe: "pending" }
