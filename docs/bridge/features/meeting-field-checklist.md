@@ -76,7 +76,8 @@ swift -e 'import AVFoundation; for d in AVCaptureDevice.devices(for: .video) { p
 
 ADR-0010, addendum "4K nur ohne Keying, macOS". Implemented and unit-tested,
 **not yet measured on a device**; the bridge reports `program_formats.uhd`
-only with `BRIDGE_MEETING_UHD=1`. The device test (design doc
+only with `BRIDGE_MEETING_UHD=1`, and only on Apple Silicon with at least
+16 GB (`isMeetingUhdHost`). The device test (design doc
 `docs/bridge/architecture/meeting-4k-program-design.md`, section 8) needs the
 owner's go and a time window, the RC app closed and an own bridge identity,
 a camera that really delivers 3840x2160, at least 60 GB free on the internal
@@ -93,7 +94,11 @@ What to read:
 - `keyer.get.metrics` for five minutes with a graphics animation:
   `program_fps`, `program_frame_ms` (median and peak), `recorder_ms`,
   `preview_downscale_ms`, `vcam_publish_ms`, `dropped_frames_per_sec`;
-  memory of helper and renderer (`footprint`) against 1080p.
+  memory of helper and renderer (`footprint`) against 1080p. Once with the
+  logo at 40 % and two animated graphics planes (the heaviest CPU tick:
+  logo blend plus two 4K texture uploads of about 3 ms each).
+- While recording: `cfr_drop` and `disk_space_low` recorder events in the
+  helper event log; `cfr_drop` should not appear at 4K30.
 - Per codec a two-minute recording with the camera on a running stopwatch:
   `ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,codec_tag_string,profile,level,width,height,r_frame_rate,avg_frame_rate,nb_frames,bit_rate -of json <file>`;
   `nb_frames` about duration x 30, bit rate within 20 % of the table in

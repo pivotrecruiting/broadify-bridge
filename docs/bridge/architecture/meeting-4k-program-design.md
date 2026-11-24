@@ -1,7 +1,8 @@
 # Meeting: 4K-Programm ohne Keying (macOS), Entwurf
 
 Status: Entwurf vom 2026-11-24; Bridge-Seite umgesetzt am 2026-11-24 (Branch `feature/meeting-recording-4k`, nicht
-gepusht), `uhd` nur mit `BRIDGE_MEETING_UHD=1`, am Gerät nicht gemessen. Abweichungen vom Entwurf: Abschnitt 11.
+gepusht), `uhd` nur mit `BRIDGE_MEETING_UHD=1`, am Gerät nicht gemessen. Abweichungen vom Entwurf: Abschnitt 11;
+Review-Befunde vom 2026-11-24 und was daraus wurde: Abschnitt 12.
 Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
 Basis: der Stapel Fähigkeiten → Codecs → 50/60 fps → Aufnahme-Upload (ADR-0010, ADR-0011). Gegenstück in der Web-App:
 `docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
@@ -40,6 +41,9 @@ Windows: wie bisher plus `"keyer_max_height": 1080`, ohne `uhd`.
 
 - `uhd` hängt nicht an der Encoder-Probe (Begründung im ADR). Quelle ist die Tabelle
   `MEETING_PROGRAM_FORMAT_LIMITS` in `services/meeting/meeting-capabilities.ts` (Eintrag `darwin`).
+- `uhd` gilt je Rechner, nicht je Plattform: nur Apple Silicon (`process.arch` `arm64`; ein Intel-Build meldet `x64`,
+  auch unter Rosetta) mit mindestens 16 GB Arbeitsspeicher (`isMeetingUhdHost`, `MEETING_UHD_MIN_MEMORY_BYTES`).
+  Gemessen ist bisher nur ein M1 Pro; Intel-Macs und 8-GB-Macs bekommen kein 4K, bis eines davon gemessen ist.
 - `keyer_max_height` ist die kurze Kante. Es wird auch ohne `uhd` gemeldet, damit die Web-App eine ältere Bridge
   („Benötigt eine neuere Bridge") von einem Rechner ohne 4K („Auf diesem Rechner nicht unterstützt") unterscheiden kann.
 
@@ -100,6 +104,7 @@ die Bridge bis auf `keyer_max_height`, das Probe-Feld `uhd`, die Kameraliste und
 | neue Web-App + Bridge ohne `keyer_max_height` | 4K „Benötigt eine neuere Bridge" |
 | neue Web-App + neue Bridge unter Windows | 4K „Auf diesem Rechner nicht unterstützt" |
 | neue Web-App + neue Bridge unter macOS | wie in Abschnitt 3 |
+| neue Web-App startet 4K, ein nicht neu geladener alter Tab ist an derselben Bridge | der alte Tab nimmt 3840×2160 als Programm und sendet Hintergrund- und Inhalts-Vorlage auf einer 3840×2160-Box ohne Skalierung (1080p-Vorlagen landen im oberen linken Viertel); Keying dort zeigt nur „Sync fehlgeschlagen". Bekannte Grenze (Review 2026-11-24): ein alter Tab kann 4K nicht selbst starten, ein Neuladen behebt es, und die Bridge kann alte und neue Tabs nicht unterscheiden (kein Client-Stand im Befehl). |
 
 Keine neue Befehls-Payload: Engine-Start, Keyer, Grafik und Aufnahme behalten ihre Felder; neu sind nur Felder von
 der Bridge zur Web-App. Eine feste Reihenfolge der Auslieferung ist deshalb nicht nötig.
@@ -131,7 +136,10 @@ Zusätzlich für 4K:
   Breite, Höhe und Bildrate (unverändert). Die Web-App wechselt über `switchMeetingProgramFormat` mit Rückfrage bei
   laufender virtueller Kamera, Sperre während einer Aufnahme und Rückabwicklung.
 - **Conference** tritt einem laufenden 4K-Programm nicht bei, sondern startet es in 1080p neu wie ein Hochformat-
-  Programm, nie während einer Aufnahme (Web-App, `startLandscapeMeetingEngine`).
+  Programm, nie während einer Aufnahme (Web-App, `startLandscapeMeetingEngine`). Die Bridge sichert das ab:
+  `conference_display_start` auf einem Programm über 1080 Zeilen wird mit
+  `conference_display_program_format_unsupported` abgelehnt, bevor der FrameBus-Ausgang startet (sonst schriebe der
+  Helper 33 MB je Takt in den Programm-FrameBus).
 - **Kamera ohne 4K:** nichts wird abgelehnt; Hinweis vor dem Wechsel (`uhd_fps`) und im Betrieb
   (`engine.camera_format` kleiner als das Programm). Offene Frage 1.
 - **Codec ohne 4K-Encoder:** ausgegraut „Bei dieser Auflösung und Bildrate nicht verfügbar", Aufnahme startet nicht
@@ -147,7 +155,8 @@ Zusätzlich für 4K:
 | Keyer | läuft bis 30 fps | nie aktiv (Bridge-Prüfung) | keine im Helper |
 | Hintergrundbild | nur mit Keying | nie sichtbar | keine |
 | Grafik-Ebenen | 1920×1080, im Renderer 2× gezeichnet und herunterskaliert | 3840×2160, Renderer ohne Supersampling (`resolveRenderScale` → 1) | Vorwärmen mit Programmgröße; Layout-Regel Abschnitt 4.1 |
-| Aufnahme | jedes Bild, Postfach 2 Plätze bei 30 fps | jedes Bild in voller Größe | Datenraten Abschnitt 5 |
+| Aufnahme | jedes Bild, Postfach 2 Plätze bei 30 fps | jedes Bild in voller Größe | Datenraten Abschnitt 5; Start-Prüfung nur mit Encoder-Liste, 4K-Prüfung nur für den Codec über 1080 Zeilen (Abschnitt 12) |
+| Logo (Cornerbug) | auf der CPU über das Metal-Ergebnis, je Bild abgetastet | dasselbe, 4× so viele Bildpunkte | einmal je Logo und Größe skaliert, je Takt nur überblendet (Abschnitt 12) |
 | Vorschau-Speicher | Programmbild | 1920×1080, einmal herunterskaliert | Abschnitt 4.2 |
 | Virtuelle Kamera | Programmbild (Hochformat: eingepasst in 1080p) | 1920×1080 | `vcamOutputGeometry` |
 | WebRTC-Vorschau | Leiter begrenzt auf 1080p | bekommt 1080p | Konfiguration mit Vorschaugröße |
@@ -194,9 +203,28 @@ Zusätzlich für 4K:
 
 ### 4.3 Zeitbudget je Takt (Schätzung, nicht am Gerät gemessen)
 
-Aus den Teilmessungen oben: Kamerabild kopieren und hochladen, Komposition, Auslesen 0,74 ms, Kopie ins
-Aufnahme-Postfach 0,74 ms, Vorschau 1,7 ms: zusammen grob 6 bis 9 ms je Takt bei 4K30 (Budget 33,3 ms). 4K60 hätte
-16,7 ms; ungemessen sind dort vor allem Kamera und Bildschirm in 4K60 und Grafik-Ebenen, die sich jedes Bild ändern.
+Korrigiert nach dem Review vom 2026-11-24 (Teilmessungen auf einem M1 Pro, ohne Kamera). Der erste Entwurf hatte den
+Textur-Upload mit 0,74 ms (`memcpy`) angesetzt und das Logo nicht gezählt.
+
+| Schritt (4K, Aufnahme an, virtuelle Kamera aktiv) | Zeit | Thread |
+|---|---|---|
+| Kamerabild in die Pipeline kopieren | 0,85 ms | Programm |
+| Kamera-Textur hochladen (`replaceRegion` in eine 4K-Textur) | 3,1 ms | Programm |
+| Komposition (GPU) und Warten darauf | nicht gemessen | Programm |
+| Kopie aus dem gemeinsamen Metal-Puffer | 0,88 ms | Programm |
+| Kopie ins Aufnahme-Postfach | ≈ 0,9 ms | Programm |
+| Vorschau 2:1 herunterrechnen | 1,8 ms | Programm |
+| Logo bei 40 % (vorher je Bild abgetastet: 25,8 ms, bei 18 %: ≈ 5 ms) | ≈ 0,7 ms | Programm |
+| je Grafik-Ebene, die sich jedes Bild ändert (Kopie aus dem gemeinsamen Speicher + Upload) | ≈ 4 ms | Programm |
+| Kamera BGRA→RGBA in einen neuen Puffer | ≈ 0,8 ms | Aufnahme der Kamera |
+| Aufnahme RGBA→BGRA | 0,58 ms | Recorder |
+
+- **4K30 (Budget 33,3 ms):** CPU-Anteil rund 8 ms plus GPU-Wartezeit, mit zwei animierten Ebenen rund 16 ms. Trägt.
+- **4K60 (Budget 16,7 ms):** mit zwei animierten Ebenen und Logo nicht erreichbar. Vorher nötig: Texturen ohne Kopie
+  (Kamera über `CVMetalTextureCache`, Grafik-Ebenen über IOSurface) und der Recorder, der BGRA direkt aus dem
+  Compositor in den Encoder-Puffer bekommt. Das spart rund 330 MB je Takt; v1 (25/30 fps) braucht es nicht.
+- **Speicherverkehr:** rund 487 MB je Takt bei statischer Grafik, also 14,6 GB/s bei 30 fps (1080p30: 3,7 GB/s); jede
+  animierte Ebene rund 133 MB je Bild mehr. Darum `uhd` nur auf Apple Silicon mit mindestens 16 GB (Abschnitt 2.1).
 
 ### 4.4 Speicher (Schätzung)
 
@@ -233,6 +261,14 @@ Zum Vergleich 1080p30: H.264 21,8 Mbit/s (10 GB/h), ProRes 422 HQ 220 Mbit/s (99
 
 - Freier Speicher beim Start (fünf Minuten zur erwarteten Rate, unverändert): 4K30 H.264 3,3 GB, HEVC 2,0 GB,
   ProRes 422 HQ 33 GB.
+- Freier Speicher während der Aufnahme (neu, Review 2026-11-24): Der Recorder prüft den Datenträger alle 2 s und hört
+  unter `recorderStopFreeDiskBytes` auf zu schreiben (30 s zur erwarteten Rate, mindestens 256 MiB, höchstens die
+  Hälfte der Start-Grenze; 4K30 ProRes 422 HQ 3,3 GB). Dann `last_error: "disk_full"`, Ereignis `disk_space_low`, die
+  Datei bis dahin wird beim Stopp sauber abgeschlossen. Vorher schlug der Writer auf der vollen Platte fehl, und die
+  ganze `.part`-Datei wurde gelöscht.
+- Encoder-Stufe (gemessen im Writer-Test, jetzt dort geprüft): H.264 4K30 High 5.1, HEVC 4K30 Main 5.2, 1080p25
+  beide 4.0. Vor 4K50/60: HEVC 4K60 mit 96 Mbit/s liegt über dem, was Main Tier bei Stufe 5.2 und 6.0 erlaubt
+  (60 Mbit/s); Stufe und Tier erst prüfen.
 - Schreibrate: ProRes 422 HQ 4K30 rund 110 MB/s. Interne SSD unkritisch; eine externe Festplatte kann das nicht halten
   (Risiko, Abschnitt 9).
 - Upload (ADR-0011): Grenze 50 GiB je Aufnahme (`MAX_RECORDING_BYTES`, Bridge und Plattform). H.264 4K30 erreicht sie
@@ -319,8 +355,8 @@ mit `BRIDGE_MEETING_UHD=1`. Dauer rund 60 bis 75 Minuten.
 | 1 | Bridge starten | `capabilities.meeting`: `uhd`, `keyer_max_height`, `max_height` 2160 je Codec; Dauer der Probe im Log |
 | 2 | Kameras anschließen | `meeting_camera_list`: `uhd_fps` der 4K-Kamera, `[]` der eingebauten |
 | 3 | Seite Aufnahmeformat, Keying aus, 4K wählen | Neustart; `program_format` 3840×2160@30; `engine.camera_format` 3840×2160, `match`; `compositor_backend: metal` |
-| 4 | 5 Minuten laufen lassen, Grafik-Animation an | `keyer.get.metrics`: `program_fps` ≥ 29,9, `program_frame_ms` Median/Spitze, `recorder_ms`, `preview_downscale_ms`, `vcam_publish_ms`, `dropped_frames_per_sec`; Speicher von Helper und Renderer (`footprint`) gegen 1080p |
-| 5 | je Codec 2 Minuten aufnehmen, Kamera auf laufende Stoppuhr | `ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,codec_tag_string,profile,level,width,height,r_frame_rate,avg_frame_rate,nb_frames,bit_rate -of json`; `nb_frames` ≈ Dauer × 30; Datenrate gegen Abschnitt 5 (± 20 %); Standbilder mit `ffmpeg -i <datei> -vf freezedetect=n=0.003:d=0.2 -f null -`; Status `video_frames`, `dropped_frames` = 0 |
+| 4 | 5 Minuten laufen lassen, Grafik-Animation an; danach Logo auf 40 % und zwei animierte Ebenen | `keyer.get.metrics`: `program_fps` ≥ 29,9, `program_frame_ms` Median/Spitze, `recorder_ms`, `preview_downscale_ms`, `vcam_publish_ms`, `dropped_frames_per_sec`; Speicher von Helper und Renderer (`footprint`) gegen 1080p |
+| 5 | je Codec 2 Minuten aufnehmen, Kamera auf laufende Stoppuhr | `ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,codec_tag_string,profile,level,width,height,r_frame_rate,avg_frame_rate,nb_frames,bit_rate -of json`; `nb_frames` ≈ Dauer × 30; Datenrate gegen Abschnitt 5 (± 20 %); Standbilder mit `ffmpeg -i <datei> -vf freezedetect=n=0.003:d=0.2 -f null -`; Status `video_frames`, `dropped_frames` = 0; keine `cfr_drop`-Ereignisse im Helper-Log |
 | 6 | Bauchbinde und Inhalts-Vorlage zeigen | Einzelbild (`ffmpeg -ss 30 -i <datei> -frames:v 1`): Schrift scharf, Lage wie bei 1080p |
 | 7 | Teams/Zoom mit „Broadify Camera" | Bild 1080p, ruhig; `vcam_publish_dropped` steigt nicht |
 | 8 | Web-Vorschau öffnen | WebRTC 1080p, ruhig |
@@ -338,7 +374,9 @@ Ergebnis in ADR-0010 (Status) und `meeting-recording.md`; danach entfällt `BRID
 - CPU-Compositor als Rückfall ist bei 4K nicht tragbar. Auf unterstützten Macs ist Metal immer da; der Gerätetest
   prüft `compositor_backend`.
 - Schreibrate bei ProRes auf externen Platten (Abschnitt 5): sichtbar als `dropped_frames`.
-- Speicher auf Macs mit 8 GB: rund 0,7 GB mehr.
+- Speicher auf Macs mit 8 GB: rund 0,7 GB mehr; deshalb dort kein 4K (Abschnitt 2.1).
+- Volle Platte während einer 4K-ProRes-Aufnahme: abgefangen (Abschnitt 5), die Aufnahme hört aber auf zu schreiben,
+  bis sie gestoppt wird; die Web-App zeigt „Zu wenig freier Speicherplatz für die Aufnahme".
 - Grafik-Schärfe hängt daran, dass Chromium die Ebene bei `scale(2)` in Endgröße rastert; heute ist das der
   Supersampling-Weg und sieht scharf aus. Gerätetest Schritt 6.
 
@@ -351,6 +389,8 @@ Ergebnis in ADR-0010 (Status) und `meeting-recording.md`; danach entfällt `BRID
    zeigen (Vorschlag), oder Grenze anheben (Speicher- und Kostenfrage)?
 4. 4K im Hochformat nicht in v1: bestätigen.
 5. Welche 4K-Kamera steht für den Gerätetest bereit?
+6. 4K nur auf Apple Silicon mit mindestens 16 GB (gebaut, Review 2026-11-24): so lassen, bis ein 8-GB-Mac oder ein
+   Intel-Mac gemessen ist?
 
 ## 11. Umsetzung (2026-11-24) und Abweichungen
 
@@ -379,3 +419,37 @@ Meeting-Helpers, Typprüfung, Lint. Abweichungen vom Entwurf:
 Gemessen ohne Gerät (M1 Pro): Probe mit 4K-Prüfung 0,2 bis 0,6 s, alle fünf Codecs `uhd: true`; die Prüfung lehnt
 nicht unterstützte Größen ab (8192×8192 für H.264 und ProRes: −12903). `downscaleRgbaHalf` 3840×2160 → 1920×1080:
 Median 1,7 ms.
+
+## 12. Review vom 2026-11-24: Befunde und Umsetzung
+
+Zwei Reviews (Web-App und Bridge) ohne Blocker. Umgesetzt, jeweils mit Test:
+
+- **Web-App, ProRes-Datenraten bei 4K** rund 20 % zu niedrig (Apples 24p-Zeile als Anker): linear ab 1080p30 wie
+  die Bridge; 4K30 jetzt 184/265/396 GB je Stunde.
+- **Web-App, Keyer-Karte** sagte bei gestoppter Engine und gespeichertem 4K „Bildrate wird gesenkt": Die Art der Sperre
+  folgt jetzt dem Format, das gesenkt wird (laufend, sonst gespeichert).
+- **Start jeder Aufnahme 75 bis 150 ms langsamer** (4K-Prüfung aller fünf Encoder, auch bei 1080p): Die Start-Prüfung
+  liest nur die Encoder-Liste (0,2 ms); über 1080 Zeilen fragt sie einen Encoder des gewählten Codecs nach der Größe.
+- **Logo je Bild auf der CPU abgetastet** (4K bei 40 %: 25,8 ms je Takt): einmal je Logo und Größe skaliert, je Takt
+  nur überblendet, Bild für Bild gleich (`fitted_image_test`), 0,7 ms.
+- **Programm-Takt konnte hinter einem belegten Encoder hängen** (Sperre des Recorder-Threads über der Wartezeit,
+  `recording.status` unter der Recorder-Sperre): Zähler ohne Sperre, Status außerhalb der Recorder-Sperre.
+- **4K je Plattform statt je Rechner:** nur Apple Silicon mit mindestens 16 GB.
+- **Freier Speicher nur beim Start geprüft, volle Platte löschte die ganze Aufnahme:** Prüfung alle 2 s, Schreiben
+  hört vor der vollen Platte auf, die Datei bleibt.
+- **Zeitbudget ohne Textur-Upload:** Abschnitt 4.3 korrigiert.
+- **Writer-Test mit Takt verdeckte H.264-4K-Stöße:** eigener Stoß-Fall mit Füll-Kopien und direkt folgenden Bildern,
+  Grenze für Verwürfe, jede Stelle in der Datei.
+- **Encoder-Stufe** im Writer-Test geprüft (H.264 High 5.1, HEVC Main 5.2 bei 4K30).
+- **`preview_downscale_ms`** blieb nach dem Ende der Vorschau stehen: jetzt -1.
+- **Conference-Anzeige bei 4K** wird von der Bridge abgelehnt.
+
+Nicht umgesetzt, mit Grund:
+
+- **Alter Web-Tab an einem 4K-Programm** (Abschnitt 2.7): bekannte Grenze, ein Neuladen behebt es; die Bridge kann
+  den Stand des Tabs nicht erkennen.
+- **Bild-Kopien ohne Umweg** (Kamera über `CVMetalTextureCache`, Recorder BGRA direkt aus dem Compositor): für 4K30
+  nicht nötig (Abschnitt 4.3), ein Umbau der Kamera- und Compositor-Pfade, der nur am Gerät zu prüfen ist; Voraussetzung
+  vor 4K50/60.
+- **Formatierungs-Änderungen in drei Web-Dateien:** kommen vom `prettier --write` des Commit-Hooks (lint-staged) auf
+  Dateien, die der Zweig ohnehin ändert; ein Zurückdrehen würde beim nächsten Commit wieder formatiert.
