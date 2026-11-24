@@ -581,12 +581,33 @@ export type MeetingCapabilitiesT = {
    * frame rate itself. Keying is off in a freshly started engine, so
    * `meeting_engine_start` is not bound by it. Absent on older bridges: no
    * keying limit is known.
+   *
+   * `keyer_max_height` is the longest shorter program edge keying runs at
+   * (1080 on every platform). `meeting_keyer_configure` with `enabled: true`
+   * on a larger program is refused with `meeting_keyer_resolution_unsupported`
+   * and `data { program_height, keyer_max_height }`, checked before the frame
+   * rate. Every bridge that knows 4K reports it, also without `uhd`: absent
+   * means an older bridge, not "this machine has no 4K".
+   *
+   * `uhd` is a 4K program outside the base envelope (ADR-0010, addendum "4K
+   * nur ohne Keying"): exactly `width` x `height` in landscape at one of
+   * `fps`, never portrait and never with keying. `max_width`/`max_height`
+   * stay the base envelope that portrait and keying apply to. macOS only;
+   * absent elsewhere and on older bridges. The virtual camera and the
+   * program previews stay 1920x1080 (one 2:1 downscale); the recording gets
+   * every frame at full size where the codec reports `max_height` 2160.
    */
   program_formats?: {
     max_width: number;
     max_height: number;
     fps: number[];
     keyer_max_fps?: number;
+    keyer_max_height?: number;
+    uhd?: {
+      width: number;
+      height: number;
+      fps: number[];
+    };
   };
   /**
    * State of the hardware-encoder probe behind `recording` (ADR-0010):
@@ -603,7 +624,11 @@ export type MeetingCapabilitiesT = {
    * the recorder implements for which the machine has a hardware encoder, each
    * with its container and the largest program it records (`max_height` for
    * the shorter edge, `max_fps`; both can be lower than `program_formats`
-   * for a single codec). An empty list means no hardware encoder was found.
+   * for a single codec). `max_height` is 2160 only where
+   * `program_formats.uhd` is reported and the hardware encoder of that codec
+   * takes 3840x2160, 1080 otherwise; `max_fps` applies up to `max_height`
+   * (a 4K program is bounded by `program_formats.uhd.fps` anyway). An empty
+   * list means no hardware encoder was found.
    * Present exactly when `recording_probe` is `done`. A `codec` sent to
    * `meeting_recording_pick_path`, `meeting_recording_start` or
    * `meeting_recording_toggle` that is not listed here, or does not cover the
