@@ -1,3 +1,5 @@
+import os from "node:os";
+
 import type {
   MeetingCapabilitiesT,
   MeetingProgramFormatT,
@@ -33,7 +35,8 @@ export const MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE =
  * else of the 4K work (`keyer_max_height`, the probe's `uhd` flag, the
  * camera list's `uhd_fps`, the data rates) is in effect without it. Once
  * the device test carries, the switch goes and the `darwin` entry of
- * `MEETING_PROGRAM_FORMAT_LIMITS` reports `uhd` unconditionally.
+ * `MEETING_PROGRAM_FORMAT_LIMITS` reports `uhd` on every machine that
+ * passes `isMeetingUhdHost`.
  */
 export const MEETING_UHD_ENV = "BRIDGE_MEETING_UHD";
 
@@ -42,6 +45,39 @@ export function isMeetingUhdReleased(
 ): boolean {
   const raw = (env[MEETING_UHD_ENV] ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "on";
+}
+
+/** The machine the bridge runs on, as far as the 4K program cares. */
+export type MeetingHostT = {
+  /** `process.arch` of the bridge build: "arm64" on Apple Silicon. */
+  arch: string;
+  /** Physical memory in bytes (`os.totalmem()`). */
+  totalMemoryBytes: number;
+};
+
+export function currentMeetingHost(): MeetingHostT {
+  return { arch: process.arch, totalMemoryBytes: os.totalmem() };
+}
+
+/**
+ * Least physical memory a Mac needs for the 4K program: about 0.7 GB more
+ * in the helper and 199 MB of graphics shared memory than at 1080p, and
+ * roughly 15 GB/s of frame copies at 4K30 (design section 4.4, review
+ * 2026-11-24). Base 8 GB Macs are left out until a device test on one of
+ * them measures otherwise.
+ */
+export const MEETING_UHD_MIN_MEMORY_BYTES = 16 * 1024 ** 3;
+
+/**
+ * Whether this machine may run the 4K program: an Apple Silicon build
+ * (`arm64`; an Intel build reports `x64`, also under Rosetta) with at
+ * least `MEETING_UHD_MIN_MEMORY_BYTES`. The encoder probe only says that an
+ * encoder takes the size, not that the machine keeps up, and only an M1 Pro
+ * has been measured; this keeps the envelope to the machines it is meant
+ * for until more are measured.
+ */
+export function isMeetingUhdHost(host: MeetingHostT): boolean {
+  return host.arch === "arm64" && host.totalMemoryBytes >= MEETING_UHD_MIN_MEMORY_BYTES;
 }
 
 type MeetingProgramFormatLimitsT = NonNullable<
@@ -106,18 +142,20 @@ export const MEETING_PROGRAM_FORMAT_LIMITS: Readonly<
 
 /**
  * The program formats of a platform, as a copy the caller may hand out.
- * `uhd` is left out unless the release switch is set (`isMeetingUhdReleased`).
+ * `uhd` is left out unless the release switch is set (`isMeetingUhdReleased`)
+ * and the machine qualifies (`isMeetingUhdHost`).
  */
 export function getMeetingProgramFormatLimits(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
+  host: MeetingHostT = currentMeetingHost(),
 ): MeetingProgramFormatLimitsT {
   const { uhd, ...limits } =
     MEETING_PROGRAM_FORMAT_LIMITS[platform] ?? BASE_MEETING_PROGRAM_FORMAT_LIMITS;
   return {
     ...limits,
     fps: [...limits.fps],
-    ...(uhd && isMeetingUhdReleased(env)
+    ...(uhd && isMeetingUhdReleased(env) && isMeetingUhdHost(host)
       ? { uhd: { ...uhd, fps: [...uhd.fps] } }
       : {}),
   };
@@ -194,6 +232,8 @@ type MeetingCapabilityDepsT = {
   recordingUpload?: boolean;
   /** Environment the release switches are read from (`MEETING_UHD_ENV`). */
   env?: NodeJS.ProcessEnv;
+  /** The machine (`isMeetingUhdHost`); this one by default. */
+  host?: MeetingHostT;
 };
 
 /**
@@ -210,8 +250,8 @@ type MeetingCapabilityDepsT = {
  */
 function resolveRecordingCapability(
   probe: MeetingRecordingProbeT,
+  limits: MeetingProgramFormatLimitsT,
   platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
 ): NonNullable<MeetingCapabilitiesT["recording"]> {
   const hardwareCodecs = new Set(probe.encoders.map((encoder) => encoder.codec));
   const uhdCodecs = new Set(
@@ -219,7 +259,6 @@ function resolveRecordingCapability(
       .filter((encoder) => encoder.uhd === true)
       .map((encoder) => encoder.codec),
   );
-  const limits = getMeetingProgramFormatLimits(platform, env);
   const platformMaxFps = Math.max(...limits.fps);
   const codecMaxFps = MEETING_RECORDER_CODEC_MAX_FPS[platform] ?? {};
   return {
@@ -281,16 +320,18 @@ export function getMeetingCapabilities(
     recordingProbeState = "pending",
     recordingUpload = false,
     env = process.env,
+    host = currentMeetingHost(),
   } = deps;
+  const programFormats = getMeetingProgramFormatLimits(platform, env, host);
   const recording = !MEETING_RECORDER_SUPPORTED_CODECS[platform]
     ? { codecs: [], upload_copy: false }
     : recordingProbe
-      ? resolveRecordingCapability(recordingProbe, platform, env)
+      ? resolveRecordingCapability(recordingProbe, programFormats, platform)
       : null;
   return {
     program_portrait: platform === "darwin",
     layer_canvas: true,
-    program_formats: getMeetingProgramFormatLimits(platform, env),
+    program_formats: programFormats,
     recording_probe: recording ? "done" : recordingProbeState,
     ...(recording ? { recording } : {}),
     recording_upload: recordingUpload,

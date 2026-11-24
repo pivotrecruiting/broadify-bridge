@@ -809,8 +809,9 @@ measured on a device; reported only with `BRIDGE_MEETING_UHD=1`** until the
 device test has passed.
 
 - **Contract:** `program_formats.uhd { width: 3840, height: 2160, fps: [25,
-  30] }` (macOS only) and `program_formats.keyer_max_height: 1080` (every
-  platform). `meeting_engine_start` takes exactly 3840x2160 in landscape at
+  30] }` (macOS on Apple Silicon with at least 16 GB only,
+  `isMeetingUhdHost`: Intel Macs and 8 GB Macs are not measured) and
+  `program_formats.keyer_max_height: 1080` (every platform). `meeting_engine_start` takes exactly 3840x2160 in landscape at
   25 or 30 fps; portrait 4K, 4K50/60 and sizes in between are
   `meeting_program_format_unsupported`. A resolution change is an engine
   restart like any format change.

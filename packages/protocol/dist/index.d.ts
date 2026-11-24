@@ -493,8 +493,9 @@ export type MeetingCapabilitiesT = {
      * `uhd` is a 4K program outside the base envelope (ADR-0010, addendum "4K
      * nur ohne Keying"): exactly `width` x `height` in landscape at one of
      * `fps`, never portrait and never with keying. `max_width`/`max_height`
-     * stay the base envelope that portrait and keying apply to. macOS only;
-     * absent elsewhere and on older bridges. The virtual camera and the
+     * stay the base envelope that portrait and keying apply to. macOS on Apple
+     * Silicon with at least 16 GB only; absent elsewhere (Windows, Intel Macs,
+     * 8 GB Macs) and on older bridges. The virtual camera and the
      * program previews stay 1920x1080 (one 2:1 downscale); the recording gets
      * every frame at full size where the codec reports `max_height` 2160.
      */

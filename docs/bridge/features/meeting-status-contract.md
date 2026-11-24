@@ -462,7 +462,10 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   und 4K - bleibt `meeting_program_format_unsupported`. `max_width` /
   `max_height` bleiben `1920x1080`: der Rahmen, in dem Hochformat und Keying
   gelten und den jede Web-App versteht (eine Web-App seit #338 boete jede
-  Hoehe bis `max_height` an, auch im Hochformat und mit Keying). Nur macOS;
+  Hoehe bis `max_height` an, auch im Hochformat und mit Keying). Nur macOS,
+  und dort nur auf Apple Silicon (`process.arch` `arm64`; ein Intel-Build
+  meldet `x64`, auch unter Rosetta) mit mindestens 16 GB Arbeitsspeicher
+  (`isMeetingUhdHost`, Review 2026-11-24: gemessen ist bisher nur ein M1 Pro);
   bis der Geraetetest traegt, nur mit `BRIDGE_MEETING_UHD=1` (auch `true`,
   `on`). `uhd` haengt nicht an der Encoder-Probe. Ein Wechsel zwischen 1080p
   und 4K ist ein Engine-Neustart (`meeting_engine_restart_required` wie bei

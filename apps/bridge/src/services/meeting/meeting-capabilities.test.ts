@@ -1,3 +1,5 @@
+import os from "node:os";
+
 import {
   DEFAULT_MEETING_PROGRAM_FORMAT,
   MEETING_ENGINE_RESTART_REQUIRED_CODE,
@@ -10,11 +12,15 @@ import {
   MEETING_RECORDING_CODEC_UNSUPPORTED_CODE,
   MEETING_RECORDER_CODEC_MAX_FPS,
   MEETING_UHD_ENV,
+  MEETING_UHD_MIN_MEMORY_BYTES,
+  type MeetingHostT,
   checkRequestedRecordingCodec,
+  currentMeetingHost,
   findKeyerFpsExcess,
   findKeyerResolutionExcess,
   getMeetingCapabilities,
   getMeetingProgramFormatLimits,
+  isMeetingUhdHost,
   isMeetingUhdReleased,
   isPortraitGeometry,
   isSameProgramFormat,
@@ -34,7 +40,9 @@ const MAC_PROGRAM_FORMATS = { ...PROGRAM_FORMATS, fps: [25, 30, 50, 60] };
 const UHD = { width: 3840, height: 2160, fps: [25, 30] };
 /** Environment with the 4K release switch set (ADR-0010 addendum). */
 const UHD_ENV = { [MEETING_UHD_ENV]: "1" } as NodeJS.ProcessEnv;
-const MAC_UHD_LIMITS = getMeetingProgramFormatLimits("darwin", UHD_ENV);
+/** A machine the 4K program is meant for (`isMeetingUhdHost`): M1 Pro, 32 GB. */
+const UHD_HOST: MeetingHostT = { arch: "arm64", totalMemoryBytes: 32 * 1024 ** 3 };
+const MAC_UHD_LIMITS = getMeetingProgramFormatLimits("darwin", UHD_ENV, UHD_HOST);
 
 /** What an Apple Silicon Mac with ProRes hardware reports. */
 const MAC_PROBE: MeetingRecordingProbeT = {
@@ -112,24 +120,69 @@ describe("meeting-capabilities", () => {
       getMeetingProgramFormatLimits(platform).fps.push(120);
       expect(getMeetingProgramFormatLimits(platform).fps).toEqual(before);
     }
-    getMeetingProgramFormatLimits("darwin", UHD_ENV).uhd?.fps.push(60);
-    expect(getMeetingProgramFormatLimits("darwin", UHD_ENV).uhd).toEqual(UHD);
+    getMeetingProgramFormatLimits("darwin", UHD_ENV, UHD_HOST).uhd?.fps.push(60);
+    expect(getMeetingProgramFormatLimits("darwin", UHD_ENV, UHD_HOST).uhd).toEqual(UHD);
   });
 
   describe("4K program (uhd, ADR-0010 addendum)", () => {
     it("is reported on macOS only, and only with the release switch", () => {
-      expect(getMeetingProgramFormatLimits("darwin", UHD_ENV)).toEqual({
+      expect(getMeetingProgramFormatLimits("darwin", UHD_ENV, UHD_HOST)).toEqual({
         ...MAC_PROGRAM_FORMATS,
         uhd: UHD,
       });
-      expect(getMeetingCapabilities({ platform: "darwin", env: UHD_ENV }).program_formats)
+      expect(getMeetingCapabilities({ platform: "darwin", env: UHD_ENV, host: UHD_HOST }).program_formats)
         .toEqual({ ...MAC_PROGRAM_FORMATS, uhd: UHD });
       for (const env of [{}, { [MEETING_UHD_ENV]: "0" }, { [MEETING_UHD_ENV]: "" }]) {
         expect(getMeetingProgramFormatLimits("darwin", env)).not.toHaveProperty("uhd");
       }
       for (const platform of ["win32", "linux"] as const) {
-        expect(getMeetingProgramFormatLimits(platform, UHD_ENV)).toEqual(PROGRAM_FORMATS);
+        expect(getMeetingProgramFormatLimits(platform, UHD_ENV, UHD_HOST)).toEqual(PROGRAM_FORMATS);
       }
+    });
+
+    it("is reported only on Apple Silicon with at least 16 GB, even with the switch", () => {
+      const limitsOn = (host: MeetingHostT) =>
+        getMeetingProgramFormatLimits("darwin", UHD_ENV, host);
+      const GB = 1024 ** 3;
+      // Intel build (dist:mac:x64), also when it runs under Rosetta.
+      expect(limitsOn({ arch: "x64", totalMemoryBytes: 64 * GB })).not.toHaveProperty("uhd");
+      // Base M1/M2 with 8 GB: not measured.
+      expect(limitsOn({ arch: "arm64", totalMemoryBytes: 8 * GB })).not.toHaveProperty("uhd");
+      expect(limitsOn({ arch: "arm64", totalMemoryBytes: 16 * GB })).toHaveProperty("uhd", UHD);
+      expect(limitsOn({ arch: "arm64", totalMemoryBytes: 18 * GB })).toHaveProperty("uhd", UHD);
+      expect(MEETING_UHD_MIN_MEMORY_BYTES).toBe(16 * GB);
+      // The base envelope (and keying up to 1080 lines) stays on every machine.
+      expect(limitsOn({ arch: "x64", totalMemoryBytes: 8 * GB })).toEqual(MAC_PROGRAM_FORMATS);
+    });
+
+    it("takes the machine from the deps, by default this one", () => {
+      const intelMac: MeetingHostT = { arch: "x64", totalMemoryBytes: 32 * 1024 ** 3 };
+      const capabilities = getMeetingCapabilities({
+        platform: "darwin",
+        recordingProbe: {
+          backend: "videotoolbox",
+          encoders: [{ codec: "h264", name: "Apple H.264 (HW)", uhd: true }],
+        },
+        env: UHD_ENV,
+        host: intelMac,
+      });
+      expect(capabilities.program_formats).not.toHaveProperty("uhd");
+      // No 4K program, so no codec records 2160 lines either.
+      expect(capabilities.recording?.codecs.map((entry) => entry.max_height)).toEqual([1080]);
+      expect(
+        isSupportedProgramFormat(
+          { width: 3840, height: 2160, fps: 30 },
+          getMeetingProgramFormatLimits("darwin", UHD_ENV, intelMac),
+        ),
+      ).toBe(false);
+
+      expect(currentMeetingHost().arch).toBe(process.arch);
+      expect(isMeetingUhdHost(currentMeetingHost())).toBe(
+        process.arch === "arm64" && os.totalmem() >= 16 * 1024 ** 3,
+      );
+      expect(getMeetingProgramFormatLimits("darwin", UHD_ENV)).toEqual(
+        getMeetingProgramFormatLimits("darwin", UHD_ENV, currentMeetingHost()),
+      );
     });
 
     it("reads the switch as 1, true or on", () => {
@@ -170,7 +223,7 @@ describe("meeting-capabilities", () => {
       const format = { width: 3840, height: 2160, fps: 30 };
       expect(isSupportedProgramFormat(format, getMeetingProgramFormatLimits("darwin", {})))
         .toBe(false);
-      expect(isSupportedProgramFormat(format, getMeetingProgramFormatLimits("win32", UHD_ENV)))
+      expect(isSupportedProgramFormat(format, getMeetingProgramFormatLimits("win32", UHD_ENV, UHD_HOST)))
         .toBe(false);
     });
   });
@@ -264,6 +317,7 @@ describe("meeting-capabilities", () => {
           platform: "darwin",
           recordingProbe: UHD_PROBE,
           env: UHD_ENV,
+          host: UHD_HOST,
         });
         expect(capabilities.recording?.codecs).toEqual([
           { codec: "h264", container: "mp4", max_height: 2160, max_fps: 60 },
@@ -297,7 +351,7 @@ describe("meeting-capabilities", () => {
         expect(heights({ platform: "darwin", recordingProbe: UHD_PROBE, env: {} })).toEqual([
           1080, 1080, 1080, 1080, 1080,
         ]);
-        expect(heights({ platform: "darwin", recordingProbe: MAC_PROBE, env: UHD_ENV })).toEqual([
+        expect(heights({ platform: "darwin", recordingProbe: MAC_PROBE, env: UHD_ENV, host: UHD_HOST })).toEqual([
           1080, 1080, 1080, 1080, 1080,
         ]);
         expect(
@@ -308,6 +362,7 @@ describe("meeting-capabilities", () => {
               encoders: [{ codec: "h264", name: "NVIDIA H.264 Encoder MFT", uhd: true }],
             },
             env: UHD_ENV,
+            host: UHD_HOST,
           }),
         ).toEqual([1080]);
       });
@@ -323,6 +378,7 @@ describe("meeting-capabilities", () => {
             ],
           },
           env: UHD_ENV,
+          host: UHD_HOST,
         });
         expect(capabilities.recording?.codecs).toEqual([
           { codec: "h264", container: "mp4", max_height: 2160, max_fps: 60 },
@@ -568,7 +624,7 @@ describe("meeting-capabilities", () => {
           1080,
         );
         expect(
-          getMeetingCapabilities({ platform, env: UHD_ENV }).program_formats
+          getMeetingCapabilities({ platform, env: UHD_ENV, host: UHD_HOST }).program_formats
             ?.keyer_max_height,
         ).toBe(1080);
       },

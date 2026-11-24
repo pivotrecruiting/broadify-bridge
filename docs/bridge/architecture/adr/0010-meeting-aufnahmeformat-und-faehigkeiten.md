@@ -298,6 +298,10 @@ Keying bleibt das Programm bei höchstens 1080p (und wie bisher bei höchstens 3
   im Entwurf zunächst genannten Werte 328/471/707 sind die 24p-Zeile.
 - **Freischaltung nach Messung.** Bis der Gerätetest trägt, meldet die Bridge `uhd` nur mit `BRIDGE_MEETING_UHD=1`;
   danach unter macOS ohne Schalter.
+- **Nur auf dem Rechner, für den es gedacht ist.** `uhd` je Rechner, nicht je Plattform: nur Apple Silicon (`arm64`)
+  mit mindestens 16 GB Arbeitsspeicher (`isMeetingUhdHost`). Ein Intel-Mac (`dist:mac:x64`) und ein 8-GB-Mac bekommen
+  kein 4K, bis eines davon gemessen ist: 4K30 kopiert je Sekunde rund 15 GB Bilddaten, und die Probe sagt nur, dass
+  der Encoder die Größe annimmt, nicht dass der Rechner mithält (Review 2026-11-24).
 
 Verworfen: **4K in `max_width`/`max_height` melden** (wie 50/60 in `fps`): siehe Begründung oben. **`uhd` an das
 Ergebnis der Probe koppeln**: Kaltstart. **4K nur melden, wenn die angeschlossene Kamera 4K liefert**: Fähigkeiten
