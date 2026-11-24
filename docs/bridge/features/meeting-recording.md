@@ -880,7 +880,16 @@ device test has passed.
   `ProgramStreamConfig` and the raw-frame handshake use the preview size
   (`previewOutputGeometry`). `keyer.get` metrics: `preview_downscale_ms`
   (median 1.7 ms on an M1 Pro, CPU only; `vImageScale`, the `fitContainRgba`
-  path, takes 12 ms).
+  path, takes 12 ms); -1 while no preview consumer is active
+  (`previewDownscaleMetric`), not the last value.
+- **Logo (cornerbug):** blended on the CPU on top of the Metal result on
+  every tick. Sampled per frame (bilinear in doubles) it cost 25.8 ms per 4K
+  tick at the slider's 40 % (about 5 ms at the default 18 %, review
+  2026-11-24). It is now scaled once per logo and size (`FittedImageCache`,
+  `compose/fitted_image`) and only blended per tick, copying opaque runs
+  and blending the soft edges: byte-identical to the former path
+  (`fitted_image_test`), 17 ms down to 0.7 ms for a 1024 px logo at 40 % of
+  4K on an M1 Pro.
 - **Camera:** requests 3840x2160 (`AVCaptureSessionPreset3840x2160` where the
   camera has it); a camera without a 4K mode delivers its next size and the
   program stays 4K. `meeting_camera_list` carries `uhd_fps` per camera.

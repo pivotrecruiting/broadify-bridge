@@ -3695,6 +3695,7 @@ void runFramePipeline(const Options &options,
           !programFrame.empty() &&
           previewPublishGate.shouldPublish(shouldRenderProgram,
                                            previewConsumerActive, programStart);
+      double downscaleRanMs = -1.0;
       if (shouldPublishPreview && downscalePreview) {
         // Only while a preview consumer is active and the gate publishes:
         // at most 30 downscales per second.
@@ -3707,13 +3708,15 @@ void runFramePipeline(const Options &options,
                               static_cast<size_t>(options.width) * 4u,
                               previewFrame.data(),
                               static_cast<size_t>(previewGeometry.width) * 4u);
-        lastPreviewDownscaleMs =
+        downscaleRanMs =
             elapsedMs(downscaleStart, std::chrono::steady_clock::now());
         // A program frame of another size cannot be halved; it is not
         // published rather than handed out at a size the consumers were
         // not set up for.
         shouldPublishPreview = downscaled;
       }
+      lastPreviewDownscaleMs = previewDownscaleMetric(
+          lastPreviewDownscaleMs, previewConsumerActive, downscaleRanMs);
       if (shouldPublishPreview) {
 #if defined(_WIN32)
         const auto stagePreviewStart = std::chrono::steady_clock::now();

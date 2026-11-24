@@ -89,6 +89,7 @@ set(MEETING_HELPER_SOURCES
   src/compose/background_image_cache.cpp
   src/compose/compositor.cpp
   src/compose/d3d_adapter_select.cpp
+  src/compose/fitted_image.cpp
   src/compose/media_page_cache.cpp
   src/common/options.cpp
   src/control/control_server.cpp
@@ -515,6 +516,12 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/frame_fit_test.cpp
     src/util/frame_fit.cpp
   )
+  # The cornerbug scaled once and blended per tick: byte-identical to the
+  # per-frame drawImageFit, and far cheaper at 4K.
+  add_executable(fitted_image_test
+    tests/fitted_image_test.cpp
+    src/compose/fitted_image.cpp
+  )
   add_executable(tier_handover_test
     tests/tier_handover_test.cpp
     src/pipeline/tier_handover.cpp
@@ -660,6 +667,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     options_test
     program_geometry_test
     frame_fit_test
+    fitted_image_test
     tier_handover_test
     matting_backend_test
     matting_common_test
@@ -753,6 +761,7 @@ if(MEETING_HELPER_BUILD_TESTS)
       tests/compositor_background_render_test.cpp
       src/compose/background_image_cache.cpp
       src/compose/compositor.cpp
+      src/compose/fitted_image.cpp
       src/compose/media_page_cache.cpp
       src/compose/metal_compositor.mm
       src/compose/metal_device.mm

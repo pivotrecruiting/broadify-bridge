@@ -122,4 +122,12 @@ uint32_t fusedKeyerHoldScale(uint32_t programFps, double cameraFps) {
       std::min(static_cast<double>(programFps), std::round(cameraFps)));
 }
 
+double previewDownscaleMetric(double lastMs, bool previewConsumerActive,
+                              double downscaleRanMs) {
+  if (downscaleRanMs >= 0.0) {
+    return downscaleRanMs;
+  }
+  return previewConsumerActive ? lastMs : -1.0;
+}
+
 }  // namespace broadify::meeting

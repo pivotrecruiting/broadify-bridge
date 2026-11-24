@@ -1,5 +1,6 @@
 #include "compose/compositor.h"
 #include "compose/background_image_cache.h"
+#include "compose/fitted_image.h"
 #include "compose/media_page_cache.h"
 #include "compose/program_geometry.h"
 #if defined(__APPLE__)
@@ -877,9 +878,25 @@ void drawCornerbug(std::vector<uint8_t> &frame, uint32_t width, uint32_t height,
     size,
     size,
   };
-  if (const std::shared_ptr<const RgbaImage> image = getCornerbugImage(cornerbug)) {
-    drawImageFit(frame, width, height, rect, *image);
+  const std::shared_ptr<const RgbaImage> image = getCornerbugImage(cornerbug);
+  int drawWidth = 0;
+  int drawHeight = 0;
+  if (image == nullptr || image->rgba.empty() ||
+      frame.size() < static_cast<size_t>(width) * height * 4u ||
+      !fittedImageSize(image->width, image->height, rect.width, rect.height,
+                       drawWidth, drawHeight)) {
+    return;
   }
+  // Scaled once per logo and size, blended every tick: the same pixels as
+  // drawImageFit, without sampling the logo again on every frame (review
+  // 2026-11-24: 25.8 ms per 4K tick at 40 %, about 5 ms at the default 18 %).
+  static FittedImageCache cache;
+  const std::shared_ptr<const FittedImage> fitted =
+      cache.get(image, image->rgba.data(), image->width, image->height,
+                drawWidth, drawHeight);
+  blendFittedImage(frame.data(), width, height,
+                   rect.x + (rect.width - drawWidth) / 2,
+                   rect.y + (rect.height - drawHeight) / 2, *fitted);
   // No image (none selected / still loading / decode failed): draw nothing.
   // The former glass placeholder squares read as a broken overlay on air.
 }
