@@ -11,10 +11,12 @@
 using broadify::helper::kRecorderBitsPerPixel;
 using broadify::helper::kRecorderFinalizeTimeoutMs;
 using broadify::helper::kRecorderMaxBitrateBps;
+using broadify::helper::kRecorderMaxBitrateReferenceLines;
 using broadify::helper::kRecorderMinBitrateBps;
 using broadify::helper::kRecorderMinFreeDiskMinutes;
 using broadify::helper::RecordingCodec;
 using broadify::helper::recorderKeyframeInterval;
+using broadify::helper::recorderMaxBitrateBps;
 using broadify::helper::recorderMinFreeDiskBytes;
 using broadify::helper::recorderVideoBitrateBps;
 using broadify::helper::recorderVideoDataRateBps;
@@ -52,7 +54,8 @@ int main() {
   ok &= expect(recorderVideoBitrateBps(1920, 1080, 60) == 40'000'000ull, "1080p60 bitrate clamps to max");
   ok &= expect(recorderVideoBitrateBps(1280, 720, 30) == 9'676'800ull, "720p30 bitrate is 0.35 bpp");
   ok &= expect(recorderVideoBitrateBps(1280, 720, 60) == 19'353'600ull, "720p60 bitrate is 0.35 bpp");
-  ok &= expect(recorderVideoBitrateBps(3840, 2160, 30) == 40'000'000ull, "4K30 bitrate clamps to max");
+  ok &= expect(recorderVideoBitrateBps(3840, 2160, 30) == 87'091'200ull,
+               "4K30 bitrate is 0.35 bpp under the 4K cap");
   ok &= expect(recorderVideoBitrateBps(160, 90, 30) == 2'000'000ull, "tiny bitrate clamps to min");
   ok &= expect(recorderVideoBitrateBps(1920, 1080, 0) == bitrate1080, "fps 0 falls back to 30");
 
@@ -82,8 +85,8 @@ int main() {
                "HEVC 1080p25 is 60 % of H.264");
   ok &= expect(recorderVideoDataRateBps(RecordingCodec::Hevc, 1080, 1920, 30) == 13'063'680ull,
                "HEVC portrait equals landscape");
-  ok &= expect(recorderVideoDataRateBps(RecordingCodec::Hevc, 3840, 2160, 30) == 24'000'000ull,
-               "HEVC follows the H.264 cap (no higher resolution cap here)");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::Hevc, 3840, 2160, 30) == 52'254'720ull,
+               "HEVC 4K30 is 60 % of H.264");
 
   // ProRes: Apple's target rates at 1080p29.97, scaled with pixels and fps.
   ok &= expect(recorderVideoDataRateBps(RecordingCodec::ProRes422Lt, 1920, 1080, 30) == 102'000'000ull,
@@ -122,6 +125,46 @@ int main() {
                "ProRes 422 HQ 1080p60 scales linearly to 440 Mbit/s");
   ok &= expect(recorderKeyframeInterval(50) == 100, "keyframe interval is two seconds at 50 fps");
 
+  // The cap grows with the pixel count only above 1080 lines (ADR-0010,
+  // addendum "4K nur ohne Keying"): every size up to 1080 lines, however
+  // wide, keeps the 40 Mbit/s cap, so the PGM recording (capped at 1080
+  // lines by selectRecordingTarget) and every 1080p value above stay put.
+  ok &= expect(kRecorderMaxBitrateReferenceLines == 1080u, "cap reference is 1080 lines");
+  ok &= expect(recorderMaxBitrateBps(1920, 1080) == 40'000'000ull, "1080p cap is 40 Mbit/s");
+  ok &= expect(recorderMaxBitrateBps(1080, 1920) == 40'000'000ull, "portrait 1080p cap is 40 Mbit/s");
+  ok &= expect(recorderMaxBitrateBps(2560, 1080) == 40'000'000ull,
+               "a wider frame of 1080 lines keeps the 40 Mbit/s cap");
+  ok &= expect(recorderVideoBitrateBps(2560, 1080, 60) == 40'000'000ull,
+               "2560x1080p60 is still held to 40 Mbit/s");
+  ok &= expect(recorderMaxBitrateBps(1280, 720) == 40'000'000ull, "720p cap is 40 Mbit/s");
+  ok &= expect(recorderMaxBitrateBps(3840, 2160) == 160'000'000ull, "4K cap is 160 Mbit/s");
+  ok &= expect(recorderMaxBitrateBps(2160, 3840) == 160'000'000ull, "portrait 4K cap is 160 Mbit/s");
+  ok &= expect(recorderMaxBitrateBps(2560, 1440) == 71'111'111ull,
+               "1440p cap grows with the pixel count");
+
+  // 4K (meeting program on macOS): H.264 at 0.35 bit/px up to the 4K cap,
+  // HEVC 60 % of it, ProRes linear in pixels and frame rate.
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::H264, 3840, 2160, 25) == 72'576'000ull,
+               "H.264 4K25 is 72.576 Mbit/s");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::H264, 3840, 2160, 30) == 87'091'200ull,
+               "H.264 4K30 is 87.0912 Mbit/s");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::H264, 3840, 2160, 50) == 145'152'000ull,
+               "H.264 4K50 is 145.152 Mbit/s, under the cap");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::H264, 3840, 2160, 60) == 160'000'000ull,
+               "H.264 4K60 is held to the 160 Mbit/s cap");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::Hevc, 3840, 2160, 25) == 43'545'600ull,
+               "HEVC 4K25 is 60 % of H.264");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::Hevc, 3840, 2160, 60) == 96'000'000ull,
+               "HEVC 4K60 is 60 % of the capped H.264 rate");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::ProRes422Lt, 3840, 2160, 30) == 408'000'000ull,
+               "ProRes 422 LT 4K30 is 408 Mbit/s (white paper: 410)");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::ProRes422, 3840, 2160, 30) == 588'000'000ull,
+               "ProRes 422 4K30 is 588 Mbit/s (white paper: 589)");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::ProRes422Hq, 3840, 2160, 30) == 880'000'000ull,
+               "ProRes 422 HQ 4K30 is 880 Mbit/s (white paper: 884)");
+  ok &= expect(recorderVideoDataRateBps(RecordingCodec::ProRes422Hq, 3840, 2160, 25) == 733'333'333ull,
+               "ProRes 422 HQ 4K25 is about 733 Mbit/s (white paper: 737)");
+
   // Free-disk floor: five minutes at the expected data rate.
   ok &= expect(kRecorderMinFreeDiskMinutes == 5, "free-disk floor is five minutes");
   ok &= expect(recorderMinFreeDiskBytes(RecordingCodec::H264, 1920, 1080, 30) == 816'480'000ull,
@@ -138,6 +181,12 @@ int main() {
                "ProRes 422 1080p30 needs about 5.5 GB");
   ok &= expect(recorderMinFreeDiskBytes(RecordingCodec::ProRes422Hq, 1920, 1080, 30) == 8'250'000'000ull,
                "ProRes 422 HQ 1080p30 needs about 8.3 GB");
+  ok &= expect(recorderMinFreeDiskBytes(RecordingCodec::H264, 3840, 2160, 30) == 3'265'920'000ull,
+               "H.264 4K30 needs about 3.3 GB");
+  ok &= expect(recorderMinFreeDiskBytes(RecordingCodec::Hevc, 3840, 2160, 30) == 1'959'552'000ull,
+               "HEVC 4K30 needs about 2.0 GB");
+  ok &= expect(recorderMinFreeDiskBytes(RecordingCodec::ProRes422Hq, 3840, 2160, 30) == 33'000'000'000ull,
+               "ProRes 422 HQ 4K30 needs 33 GB");
 
   if (!ok) {
     return 1;

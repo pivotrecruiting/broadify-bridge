@@ -47,8 +47,8 @@ int main() {
                "1080p30 bitrate is about 0.35 bpp");
   ok &= expect(recorderVideoBitrateBps(1280, 720, 30) == 9'676'800ull,
                "720p30 bitrate is 0.35 bpp");
-  ok &= expect(recorderVideoBitrateBps(3840, 2160, 30) == 40'000'000ull,
-               "4K30 bitrate clamps to max");
+  ok &= expect(recorderVideoBitrateBps(3840, 2160, 30) == 87'091'200ull,
+               "4K30 bitrate is 0.35 bpp under the 4K cap");
   ok &= expect(recorderVideoBitrateBps(160, 90, 30) == 2'000'000ull,
                "tiny bitrate clamps to min");
   ok &= expect(recorderKeyframeInterval(30) == 60,
