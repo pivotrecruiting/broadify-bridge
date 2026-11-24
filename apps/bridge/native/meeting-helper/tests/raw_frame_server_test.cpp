@@ -427,6 +427,85 @@ void assertPortraitProgramIsPillarboxed() {
   }
 }
 
+// A program above 1080 lines (the 4K program, ADR-0010 addendum "4K nur ohne
+// Keying") reaches the virtual camera as 1920x1080. The pipeline already
+// publishes it downscaled (previewOutputGeometry), so the server normally sees
+// 1920x1080; this is the safety net for a 4K geometry and a 4K frame arriving
+// anyway: the handshake advertises 1920x1080 and the frame is fitted, without
+// bars since the aspect is the same.
+void assertUhdProgramIsFitted() {
+  const uint16_t port = reservePort();
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = true;
+  }
+  std::atomic<bool> running{true};
+  const RawFrameStreamGeometry programGeometry{3840, 2160, 30};
+  auto serverLog = std::make_unique<ScopedCoutCapture>();
+  std::thread server([&] {
+    runRawFrameServer(port, programGeometry, previewFrames, state, running);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  constexpr uint32_t kProgramWidth = 3840u;
+  constexpr uint32_t kProgramHeight = 2160u;
+  constexpr uint32_t kVcamWidth = 1920u;
+  constexpr uint32_t kVcamHeight = 1080u;
+  // Solid RGBA (20, 120, 220): arrives as BGRA (220, 120, 20).
+  std::vector<uint8_t> rgba(static_cast<size_t>(kProgramWidth) *
+                            kProgramHeight * 4u);
+  for (size_t offset = 0; offset < rgba.size(); offset += 4u) {
+    rgba[offset + 0u] = 20u;
+    rgba[offset + 1u] = 120u;
+    rgba[offset + 2u] = 220u;
+    rgba[offset + 3u] = 255u;
+  }
+  previewFrames.publish(kProgramWidth, kProgramHeight, rgba.data(),
+                        rgba.size());
+
+  const int client = connectClient(port, true);
+  const std::string header = readHttpHeader(client);
+  if (header.find("X-Broadify-Frame-Width: 1920\r\n") == std::string::npos ||
+      header.find("X-Broadify-Frame-Height: 1080\r\n") == std::string::npos) {
+    fail("4K program must advertise the 1920x1080 vcam geometry");
+  }
+  const RawFrameRecord record = readFrameRecord(client, kRawFrameHeaderV2Size);
+  closeSocketHandle(client);
+  if (readU32Le(record.header.data() + 8) != kVcamWidth ||
+      readU32Le(record.header.data() + 12) != kVcamHeight) {
+    fail("4K frame record must be 1920x1080");
+  }
+  const size_t expectedPayload =
+      static_cast<size_t>(kVcamWidth) * kVcamHeight * 4u;
+  if (record.payload.size() != expectedPayload) {
+    fail("4K frame payload must be a full 1920x1080 BGRA frame");
+  }
+  const auto isProgram = [&](uint32_t x, uint32_t y) {
+    const uint8_t *p = record.payload.data() +
+                       (static_cast<size_t>(y) * kVcamWidth + x) * 4u;
+    const auto close = [](uint8_t value, int expected) {
+      return value >= expected - 1 && value <= expected + 1;
+    };
+    return close(p[0], 220) && close(p[1], 120) && close(p[2], 20) &&
+           p[3] >= 254u;
+  };
+  for (const uint32_t y : {0u, 540u, 1079u}) {
+    if (!isProgram(0u, y) || !isProgram(960u, y) || !isProgram(1919u, y)) {
+      fail("4K program must fill the 1920x1080 frame (same aspect, no bars)");
+    }
+  }
+
+  running.store(false);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  server.join();
+  serverLog.reset();
+}
+
 }  // namespace
 
 int main() {
@@ -572,6 +651,7 @@ int main() {
   }
 
   assertPortraitProgramIsPillarboxed();
+  assertUhdProgramIsFitted();
 
 #if defined(_WIN32)
   WSACleanup();

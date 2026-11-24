@@ -254,6 +254,7 @@ std::string keyerMetricsJson(const KeyerMetrics &metrics) {
          << ",\"program_frame_interval_ms\":" << metricNumber(metrics.programFrameIntervalMs)
          << ",\"program_frame_ms\":" << metricNumber(metrics.programFrameMs)
          << ",\"recorder_ms\":" << metricNumber(metrics.recorderMs)
+         << ",\"preview_downscale_ms\":" << metricNumber(metrics.previewDownscaleMs)
          << ",\"mjpeg_encode_ms\":" << metricNumber(metrics.mjpegEncodeMs)
          << ",\"vcam_publish_ms\":" << metricNumber(metrics.vcamPublishMs)
          << ",\"keyer_fps\":" << metricNumber(metrics.keyerFps)

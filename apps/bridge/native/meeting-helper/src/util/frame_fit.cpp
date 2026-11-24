@@ -146,10 +146,60 @@ void scaleBilinearScalar(const uint8_t *source,
 
 FrameGeometry vcamOutputGeometry(uint32_t programWidth,
                                  uint32_t programHeight) {
-  if (programHeight > programWidth) {
+  if (programHeight > programWidth || programHeight > kPreviewMaxShortEdge) {
     return FrameGeometry{kVcamPortraitFitWidth, kVcamPortraitFitHeight};
   }
   return FrameGeometry{programWidth, programHeight};
+}
+
+FrameGeometry previewOutputGeometry(uint32_t programWidth,
+                                    uint32_t programHeight) {
+  if (std::min(programWidth, programHeight) > kPreviewMaxShortEdge &&
+      programWidth % 2u == 0u && programHeight % 2u == 0u) {
+    return FrameGeometry{programWidth / 2u, programHeight / 2u};
+  }
+  return FrameGeometry{programWidth, programHeight};
+}
+
+bool downscaleRgbaHalf(const uint8_t *source,
+                       uint32_t sourceWidth,
+                       uint32_t sourceHeight,
+                       size_t sourceStride,
+                       uint8_t *destination,
+                       size_t destinationStride) {
+  if (source == nullptr || destination == nullptr || sourceWidth == 0u ||
+      sourceHeight == 0u || sourceWidth % 2u != 0u ||
+      sourceHeight % 2u != 0u ||
+      sourceStride < static_cast<size_t>(sourceWidth) * 4u ||
+      destinationStride < static_cast<size_t>(sourceWidth / 2u) * 4u) {
+    return false;
+  }
+  const uint32_t destinationWidth = sourceWidth / 2u;
+  const uint32_t destinationHeight = sourceHeight / 2u;
+  // Destination pixel x averages bytes 8x..8x+3 and 8x+4..8x+7 of both
+  // source rows, channel by channel; the fixed four-channel inner loop is
+  // unrolled and vectorised by the compiler.
+  // The rows are declared non-overlapping (__restrict): uint8_t stores may
+  // alias anything, and without it the compiler reloads the source after
+  // every store instead of vectorising (4.3 ms instead of 1.7 ms for
+  // 3840x2160 on an M1 Pro).
+  for (uint32_t y = 0; y < destinationHeight; ++y) {
+    const uint8_t *__restrict top =
+        source + static_cast<size_t>(y) * 2u * sourceStride;
+    const uint8_t *__restrict bottom = top + sourceStride;
+    uint8_t *__restrict out =
+        destination + static_cast<size_t>(y) * destinationStride;
+    for (uint32_t x = 0; x < destinationWidth; ++x) {
+      for (uint32_t channel = 0; channel < 4u; ++channel) {
+        const size_t left = static_cast<size_t>(x) * 8u + channel;
+        const uint32_t sum = static_cast<uint32_t>(top[left]) +
+                             top[left + 4u] + bottom[left] + bottom[left + 4u];
+        out[static_cast<size_t>(x) * 4u + channel] =
+            static_cast<uint8_t>((sum + 2u) >> 2u);
+      }
+    }
+  }
+  return true;
 }
 
 FitRect containRect(uint32_t sourceWidth,

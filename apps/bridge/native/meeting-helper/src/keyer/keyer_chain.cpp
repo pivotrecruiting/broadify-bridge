@@ -327,6 +327,7 @@ void updateMeetingKeyerStatus(MeetingState &state, const KeyerStatus &rawStatus)
   mergedMetrics.keyerPublishToProgramMs = state.keyerMetrics.keyerPublishToProgramMs;
   mergedMetrics.programFrameIntervalMs = state.keyerMetrics.programFrameIntervalMs;
   mergedMetrics.programFrameMs = state.keyerMetrics.programFrameMs;
+  mergedMetrics.previewDownscaleMs = state.keyerMetrics.previewDownscaleMs;
   mergedMetrics.mjpegEncodeMs = state.keyerMetrics.mjpegEncodeMs;
   mergedMetrics.programFps = state.keyerMetrics.programFps;
   mergedMetrics.cameraTextureUploads = state.keyerMetrics.cameraTextureUploads;

@@ -478,6 +478,7 @@ int main() {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.keyerMetrics.vcamPublishMs = 1.25;
     state.keyerMetrics.vcamPublishDropped = 7u;
+    state.keyerMetrics.previewDownscaleMs = 1.75;
 #if defined(_WIN32)
     state.keyerMetrics.cameraUploadMs = 0.33;
     state.keyerMetrics.frameOverheadMs = 4.5;
@@ -490,10 +491,11 @@ int main() {
       rpc("{\"id\":\"5\",\"method\":\"keyer.get\"}");
   if (!contains(keyer, "\"vcam_publish_ms\":1.250000") ||
       !contains(keyer, "\"vcam_publish_dropped\":7") ||
+      !contains(keyer, "\"preview_downscale_ms\":1.750000") ||
       !contains(keyer, "\"empty_valid\":true") ||
       !contains(keyer, "\"no_subject\":true")) {
     stopServer();
-    fail("keyer.get did not include vcam publish/no-subject fields");
+    fail("keyer.get did not include vcam publish/preview downscale/no-subject fields");
   }
   // No backend has checked a model hash yet (CoreML/Vision on macOS never do):
   // the flag must be null, not a misleading "false" (= hash mismatch).

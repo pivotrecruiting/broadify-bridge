@@ -35,6 +35,9 @@ struct KeyerMetrics {
   // Wall time of the recorder tap in the last program tick (both platforms;
   // on macOS this is the mailbox copy only, the encoder runs on its thread).
   double recorderMs = -1.0;
+  // Wall time of the last 2:1 preview downscale of a program above 1080
+  // lines (the 4K program); -1 while the program is not downscaled.
+  double previewDownscaleMs = -1.0;
   double mjpegEncodeMs = -1.0;
   double vcamPublishMs = -1.0;
   double keyerFps = -1.0;

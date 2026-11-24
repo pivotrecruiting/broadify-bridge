@@ -27,6 +27,7 @@
 #include "preview/vcam_shm_publisher.h"
 #endif
 #include "recorder/meeting_recorder.h"
+#include "util/frame_fit.h"
 #include "util/helper_event_log.h"
 #include "util/json_utils.h"
 #include "util/win_qos.h"
@@ -1932,6 +1933,22 @@ void runFramePipeline(const Options &options,
       std::chrono::duration<double>(1.0 / static_cast<double>(targetFps)));
   auto nextFrameAt = std::chrono::steady_clock::now();
   PreviewPublishGate previewPublishGate(frameInterval, outputDivisor(targetFps));
+  // What PreviewFrameStore carries (ADR-0010, addendum "4K nur ohne
+  // Keying"): the program up to 1080 lines; the 4K program downscaled once,
+  // exactly 2:1, into previewFrame, so the virtual camera, the WebRTC program
+  // stream and the MJPEG preview get 1920x1080 as at 1080p. The recorder
+  // still gets every program frame at full size.
+  const FrameGeometry previewGeometry =
+      previewOutputGeometry(options.width, options.height);
+  const bool downscalePreview = previewGeometry.width != options.width ||
+                                previewGeometry.height != options.height;
+  std::vector<uint8_t> previewFrame(
+      downscalePreview ? static_cast<size_t>(previewGeometry.width) *
+                             previewGeometry.height * 4u
+                       : 0u);
+  // Wall time of the last preview downscale (-1 while there is none):
+  // keyer.get metrics preview_downscale_ms.
+  double lastPreviewDownscaleMs = -1.0;
   uint64_t frameIndex = 0;
   std::vector<uint8_t> programFrame;
 #if defined(_WIN32)
@@ -3678,11 +3695,36 @@ void runFramePipeline(const Options &options,
           !programFrame.empty() &&
           previewPublishGate.shouldPublish(shouldRenderProgram,
                                            previewConsumerActive, programStart);
+      if (shouldPublishPreview && downscalePreview) {
+        // Only while a preview consumer is active and the gate publishes:
+        // at most 30 downscales per second.
+        const auto downscaleStart = std::chrono::steady_clock::now();
+        const bool downscaled =
+            programFrame.size() ==
+                static_cast<size_t>(options.width) * options.height * 4u &&
+            downscaleRgbaHalf(programFrame.data(), options.width,
+                              options.height,
+                              static_cast<size_t>(options.width) * 4u,
+                              previewFrame.data(),
+                              static_cast<size_t>(previewGeometry.width) * 4u);
+        lastPreviewDownscaleMs =
+            elapsedMs(downscaleStart, std::chrono::steady_clock::now());
+        // A program frame of another size cannot be halved; it is not
+        // published rather than handed out at a size the consumers were
+        // not set up for.
+        shouldPublishPreview = downscaled;
+      }
       if (shouldPublishPreview) {
 #if defined(_WIN32)
         const auto stagePreviewStart = std::chrono::steady_clock::now();
 #endif
-        previewFrames.publish(options.width, options.height, programFrame.data(), programFrame.size());
+        if (downscalePreview) {
+          previewFrames.publish(previewGeometry.width, previewGeometry.height,
+                                previewFrame.data(), previewFrame.size());
+        } else {
+          previewFrames.publish(options.width, options.height,
+                                programFrame.data(), programFrame.size());
+        }
 #if defined(_WIN32)
         stagePreviewMs =
             elapsedMs(stagePreviewStart, std::chrono::steady_clock::now());
@@ -3791,6 +3833,7 @@ void runFramePipeline(const Options &options,
 #endif
         state.keyerMetrics.programFrameMs = programFrameMs;
         state.keyerMetrics.recorderMs = stageRecorderMs;
+        state.keyerMetrics.previewDownscaleMs = lastPreviewDownscaleMs;
         state.keyerMetrics.cameraCopyMs = cameraCopyMs;
         state.keyerMetrics.programFps = programRate.value(programEnd);
         state.keyerMetrics.programFrameIntervalMs = programFrameIntervalMs;
