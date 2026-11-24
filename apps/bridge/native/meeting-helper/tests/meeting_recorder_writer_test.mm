@@ -33,6 +33,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -61,6 +62,7 @@ using broadify::meeting::recorderVideoBitrateBps;
 using broadify::meeting::recorderVideoDataRateBps;
 using broadify::meeting::recordingContainerName;
 using broadify::meeting::recordingProbeHasEncoder;
+using broadify::meeting::recordingProbeHasUhdEncoder;
 
 namespace {
 
@@ -688,21 +690,39 @@ CodecExpectation codecExpectation(RecordingCodec codec) {
   return {"avc1", "avcC", 100};
 }
 
+// Program format of one codec case: the 1080p25 clip every codec writes, and
+// the 4K30 clip of the 4K program (ADR-0010, addendum "4K nur ohne Keying").
+struct CodecCaseSize {
+  uint32_t width = 1920;
+  uint32_t height = 1080;
+  uint32_t fps = 25;
+  const char *tag = "1080p25";
+  // Offer the frames at the program rate on the wall clock, as the program
+  // loop does, instead of as fast as the worker takes them. Unpaced, the 4K
+  // encoder's input queue is full now and then and the worker drops a frame
+  // ("cfr_drop: encoder busy"), which says nothing about a real recording.
+  bool realTime = false;
+};
+
+constexpr CodecCaseSize kCodecCase1080p25{1920, 1080, 25, "1080p25", false};
+constexpr CodecCaseSize kCodecCase4k30{3840, 2160, 30, "2160p30", true};
+
 // One codec of the recording format, end to end: factory settings, a short
-// 1080p25 clip through the production worker with interleaved microphone
-// audio, finalize, and the finished file read back. Without a hardware
-// encoder for the codec the factory must refuse it instead.
+// clip (two seconds) through the production worker with interleaved
+// microphone audio, finalize, and the finished file read back. Without a
+// hardware encoder for the codec the factory must refuse it instead.
 bool runCodecCase(NSString *dir, const RecordingCodecFormat &format,
-                  bool hasHardwareEncoder) {
+                  bool hasHardwareEncoder,
+                  const CodecCaseSize &size = kCodecCase1080p25) {
   bool ok = true;
-  constexpr uint32_t kCodecWidth = 1920;
-  constexpr uint32_t kCodecHeight = 1080;
-  constexpr uint32_t kCodecFps = 25;
-  constexpr uint32_t kCodecFrames = 2u * kCodecFps;
-  const std::string name = format.name;
+  const uint32_t kCodecWidth = size.width;
+  const uint32_t kCodecHeight = size.height;
+  const uint32_t kCodecFps = size.fps;
+  const uint32_t kCodecFrames = 2u * kCodecFps;
+  const std::string name = std::string(format.name) + " " + size.tag;
   const auto label = [&name](const char *what) { return name + ": " + what; };
   const std::string finalPath = std::string([dir UTF8String]) + "/codec-" +
-                                name + "." +
+                                format.name + "-" + size.tag + "." +
                                 recordingContainerName(format.container);
   const std::string sidecarPath = recorderSidecarPath(finalPath);
   RecorderWriterBundle bundle = makeRecorderWriter(
@@ -797,6 +817,7 @@ bool runCodecCase(NSString *dir, const RecordingCodecFormat &format,
       static_cast<size_t>(kCodecWidth) * kCodecHeight * 4u;
   std::vector<uint8_t> rgba(frameBytes);
   uint64_t audioFramesWritten = 0;
+  const auto offerStart = std::chrono::steady_clock::now();
   for (uint32_t frame = 0; frame < kCodecFrames; ++frame) {
     ok &= appendSilentAudioUpTo(
         bundle.audioInput, audioFormat, sessionStart,
@@ -811,11 +832,20 @@ bool runCodecCase(NSString *dir, const RecordingCodecFormat &format,
          worker.counters().queuedFrames > 0u && spins < 50000; ++spins) {
       usleep(100);
     }
+    if (size.realTime) {
+      std::this_thread::sleep_until(
+          offerStart + std::chrono::nanoseconds(nsForFrame(frame + 1u, kCodecFps)));
+    }
   }
   worker.stop();
   CFRelease(audioFormat);
   const RecorderVideoWorker::Counters counters = worker.counters();
   ok &= expect(counters.videoFrames > 0u, label("frames were written").c_str());
+  if (size.realTime) {
+    std::cout << "meeting_recorder_writer_test: " << name << " offered "
+              << counters.offered << ", written " << counters.videoFrames
+              << ", dropped " << counters.droppedFrames << std::endl;
+  }
   ok &= expect(worker.lastError().empty(),
                label(("no writer error (" + worker.lastError() + ")").c_str())
                    .c_str());
@@ -879,10 +909,10 @@ bool runCodecCase(NSString *dir, const RecordingCodecFormat &format,
       CMVideoFormatDescriptionGetDimensions(videoDescription);
   ok &= expect(dimensions.width == static_cast<int32_t>(kCodecWidth) &&
                    dimensions.height == static_cast<int32_t>(kCodecHeight),
-               label("encoded track is 1920x1080").c_str());
+               label("encoded track has the program size").c_str());
   ok &= expect(std::fabs(videoTracks[0].nominalFrameRate -
                          static_cast<float>(kCodecFps)) <= 0.5f,
-               label("nominal frame rate is 25 fps").c_str());
+               label("nominal frame rate is the program rate").c_str());
   const auto hasColorTag = [videoDescription](CFStringRef key,
                                               CFStringRef value) {
     CFTypeRef tag = CMFormatDescriptionGetExtension(videoDescription, key);
@@ -997,6 +1027,18 @@ int main() {
     for (const RecordingCodecFormat &format : kRecordingCodecFormats) {
       ok &= runCodecCase(dir, format,
                          recordingProbeHasEncoder(probe, format.codec));
+    }
+    // The 4K program: every codec whose hardware encoder the probe found
+    // able to take 3840x2160 writes a 4K30 file of that size (synthetic
+    // frames, no camera).
+    for (const RecordingCodecFormat &format : kRecordingCodecFormats) {
+      if (!recordingProbeHasUhdEncoder(probe, format.codec)) {
+        std::cout << "meeting_recorder_writer_test: " << format.name
+                  << " has no 4K hardware encoder here, the 4K case is skipped"
+                  << std::endl;
+        continue;
+      }
+      ok &= runCodecCase(dir, format, true, kCodecCase4k30);
     }
     ok &= runHardwareRequirementCase(dir);
 
