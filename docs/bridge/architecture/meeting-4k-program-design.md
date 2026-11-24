@@ -1,6 +1,8 @@
 # Meeting: 4K-Programm ohne Keying (macOS), Entwurf
 
-Status: Entwurf vom 2026-11-24, nicht umgesetzt. Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
+Status: Entwurf vom 2026-11-24; Bridge-Seite umgesetzt am 2026-11-24 (Branch `feature/meeting-recording-4k`, nicht
+gepusht), `uhd` nur mit `BRIDGE_MEETING_UHD=1`, am Gerät nicht gemessen. Abweichungen vom Entwurf: Abschnitt 11.
+Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
 Basis: der Stapel Fähigkeiten → Codecs → 50/60 fps → Aufnahme-Upload (ADR-0010, ADR-0011). Gegenstück in der Web-App:
 `docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
 
@@ -206,12 +208,14 @@ Arbeitsbilder und Metal-Texturen im Helper rund +300 MB, Aufnahme-Postfach und P
 
 Regel in `helper_common/recording_encode_policy.h`, Spiegel in der Web-App (`estimateRecordingGigabytesPerHour`):
 
-- H.264: 0,35 bit/px; Deckel `40 Mbit/s × max(1, Pixel / (1920×1080))`. Bis 1080 Zeilen unverändert; die
+- H.264: 0,35 bit/px; Deckel `40 Mbit/s × Pixel / (1920×1080)`, aber nur über 1080 Zeilen (kurze Kante,
+  `recorderMaxBitrateBps`); jedes Bild bis 1080 Zeilen behält 40 Mbit/s, auch ein breiteres (2560×1080). Die
   PGM-Aufnahme bleibt unverändert, weil `selectRecordingTarget` auf 1080 Zeilen begrenzt (Test als Gegenprobe).
 - HEVC: 60 % von H.264 (unverändert).
-- ProRes: bis 1080 Zeilen unverändert (Apples 1080p-Zielraten, linear in Pixeln und Bildrate). Ab 2160 Zeilen Apples
-  UHD-Zielraten bei 29,97 fps, linear in der Bildrate: LT 328, 422 471, HQ 707 Mbit/s (Apple ProRes White Paper,
-  Tabelle 3840×2160; **vor dem Bau gegen das Dokument prüfen**). Linear aus 1080p wären es 408/588/880.
+- ProRes: unverändert linear in Pixeln und Bildrate aus Apples 1080p-Zielraten. Geprüft gegen das Apple ProRes
+  White Paper (April 2022, „Target Data Rates", 3840 x 2160): bei 30p LT 410, 422 589, HQ 884 Mbit/s; linear ergibt
+  408/588/880. Die im ersten Entwurf genannten 328/471/707 sind die **24p**-Zeile der Tabelle; ein eigener UHD-Anker
+  entfällt.
 - Encoder-Einstellungen: H.264 High `AutoLevel` (4K30 → Level 5.1, 4K60 → 5.2), HEVC Main `AutoLevel`, `hvc1`;
   unverändert in `recorder_writer_factory.mm`.
 
@@ -221,15 +225,15 @@ Video-Datenrate und Datenmenge je Stunde (GB = 10⁹ Byte; 50/60 nur nach Freiga
 |---|---|---|---|---|
 | H.264 | 72,6 Mbit/s · 33 GB | 87,1 · 39 | 145,2 · 65 | 160 (Deckel) · 72 |
 | HEVC | 43,5 · 20 | 52,3 · 24 | 87,1 · 39 | 96,0 · 43 |
-| ProRes 422 LT | 273 · 123 | 328 · 148 | 547 · 246 | 656 · 295 |
-| ProRes 422 | 393 · 177 | 471 · 212 | 785 · 353 | 942 · 424 |
-| ProRes 422 HQ | 589 · 265 | 707 · 318 | 1178 · 530 | 1414 · 636 |
+| ProRes 422 LT | 340 · 153 | 408 · 184 | 680 · 306 | 816 · 367 |
+| ProRes 422 | 490 · 221 | 588 · 265 | 980 · 441 | 1176 · 529 |
+| ProRes 422 HQ | 733 · 330 | 880 · 396 | 1467 · 660 | 1760 · 792 |
 
 Zum Vergleich 1080p30: H.264 21,8 Mbit/s (10 GB/h), ProRes 422 HQ 220 Mbit/s (99 GB/h).
 
 - Freier Speicher beim Start (fünf Minuten zur erwarteten Rate, unverändert): 4K30 H.264 3,3 GB, HEVC 2,0 GB,
-  ProRes 422 HQ 26,5 GB.
-- Schreibrate: ProRes 422 HQ 4K30 rund 88 MB/s. Interne SSD unkritisch; eine externe Festplatte kann das nicht halten
+  ProRes 422 HQ 33 GB.
+- Schreibrate: ProRes 422 HQ 4K30 rund 110 MB/s. Interne SSD unkritisch; eine externe Festplatte kann das nicht halten
   (Risiko, Abschnitt 9).
 - Upload (ADR-0011): Grenze 50 GiB je Aufnahme (`MAX_RECORDING_BYTES`, Bridge und Plattform). H.264 4K30 erreicht sie
   nach rund 1 h 22 min, HEVC 4K30 nach rund 2 h 17 min; danach `recording_too_large`. Offene Frage 3.
@@ -347,3 +351,31 @@ Ergebnis in ADR-0010 (Status) und `meeting-recording.md`; danach entfällt `BRID
    zeigen (Vorschlag), oder Grenze anheben (Speicher- und Kostenfrage)?
 4. 4K im Hochformat nicht in v1: bestätigen.
 5. Welche 4K-Kamera steht für den Gerätetest bereit?
+
+## 11. Umsetzung (2026-11-24) und Abweichungen
+
+Bridge-Seite umgesetzt in kleinen Commits auf `feature/meeting-recording-4k` (Protokoll, Fähigkeiten und
+Keying-Grenze, Grafik, Datenraten, Probe, Vorschau, Kamera, Writer-Test, Doku). Ohne Gerät geprüft: jest, ctest des
+Meeting-Helpers, Typprüfung, Lint. Abweichungen vom Entwurf:
+
+- **ProRes:** kein UHD-Anker, siehe Abschnitt 5 (der Entwurf hatte die 24p-Zeile gelesen). Die Tabellen in Abschnitt 5
+  sind korrigiert.
+- **H.264-Deckel:** wächst nur über 1080 Zeilen kurzer Kante, damit „bis 1080 Zeilen unverändert" auch für breitere
+  Bilder gilt.
+- **Renderer:** `resolveRenderScale` wird nicht exportiert. Der vorhandene Test-Aufbau von
+  `electron-renderer-entry.test.ts` startet den Renderer mit einer 3840×2160-Meeting-Ebene und prüft Fenstergröße,
+  Bildgröße und `renderScale: 1`; der Renderer bleibt unverändert.
+- **Vorwärmen:** nur über 1080 Zeilen mit der Programmgröße; bis 1080 Zeilen bleibt die bisherige Regel (1920×1080,
+  Hochformat: Engine-Größe), damit sich dort nichts ändert.
+- **Vorschau:** Ein Programmbild, das sich nicht exakt halbieren lässt, wird nicht veröffentlicht (kann bei geraden
+  Kanten nicht auftreten). `previewOutputGeometry` halbiert nur bei geraden Kanten über 1080 Zeilen.
+- **Kamera-Preset:** bei einer 4K-Anfrage `AVCaptureSessionPreset3840x2160`, sonst `1920x1080` (vorher immer
+  `1920x1080`); `activeFormat` gewinnt wie bisher.
+- **Metrik:** `preview_downscale_ms` steht in `KeyerMetrics` (`keyer/keyer.h`), nicht in `meeting_state.h`, und wird
+  wie die übrigen Programm-Metriken in `applyKeyerStatus` (`keyer_chain.cpp`) über die Keyer-Werte gelegt.
+- **Writer-Test:** die 4K-Fälle bieten die Bilder im Programmtakt an; ohne Takt fand der Worker den H.264-Encoder bei
+  4K gelegentlich belegt und verwarf ein Bild (Testartefakt). Mit Takt: 60 von 60 Bildern je Codec, drei Läufe.
+
+Gemessen ohne Gerät (M1 Pro): Probe mit 4K-Prüfung 0,2 bis 0,6 s, alle fünf Codecs `uhd: true`; die Prüfung lehnt
+nicht unterstützte Größen ab (8192×8192 für H.264 und ProRes: −12903). `downscaleRgbaHalf` 3840×2160 → 1920×1080:
+Median 1,7 ms.

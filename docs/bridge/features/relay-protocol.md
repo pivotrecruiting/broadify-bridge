@@ -184,7 +184,14 @@ außerhalb davon antwortet die Bridge mit
 höchste Programm-Bildrate, bei der Keying läuft (heute 30);
 `meeting_keyer_configure` mit `enabled: true` auf einem schnelleren Programm
 wird mit `meeting_keyer_fps_unsupported` und
-`data { program_fps, keyer_max_fps }` abgelehnt. `recording_probe` (optional) – Zustand
+`data { program_fps, keyer_max_fps }` abgelehnt. Darin außerdem
+`keyer_max_height` (optional, 1080) – die längste kurze Programmkante, bei der
+Keying läuft; darüber antwortet `meeting_keyer_configure` mit `enabled: true`
+mit `meeting_keyer_resolution_unsupported` und
+`data { program_height, keyer_max_height }` (vor der Bildraten-Prüfung) – und
+`uhd` (optional, nur macOS, bis zum Gerätetest nur mit `BRIDGE_MEETING_UHD=1`)
+– das 4K-Programm `{ width: 3840, height: 2160, fps: [25, 30] }`, nur
+Querformat, nie mit Keying. `recording_probe` (optional) – Zustand
 der Encoder-Probe des Helpers: `pending`, `done` oder `failed`. `recording`
 (optional) – Codecs, die der Meeting-Recorder auf diesem Rechner mit
 Hardware-Encoder schreiben kann; steht genau bei `recording_probe: "done"`.
@@ -352,7 +359,8 @@ Wichtige Bridge-Events:
   hat (z. B. `meeting_recording_codec_unsupported` bei einer REC-Taste, deren
   eingestellter Codec gerade nicht aufgenommen werden kann, oder
   `meeting_keyer_fps_unsupported` bei einer Taste, die Keying bei 50/60 fps
-  einschaltet). Die Web-App
+  einschaltet, `meeting_keyer_resolution_unsupported` bei einer Taste, die
+  Keying bei einem 4K-Programm einschaltet). Die Web-App
   übersetzt nach `error_code`, wo sie ihn kennt. Fehlt auf älteren Bridges.
   Eine Taste, die in einem früher gespeicherten Mapping noch an einen
   entfernten `conference_*`-Command gebunden ist, meldet

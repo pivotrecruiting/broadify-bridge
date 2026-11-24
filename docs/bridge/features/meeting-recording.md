@@ -467,7 +467,23 @@ At 50 and 60 fps (macOS, see
 | `prores_422` | 294 Mbit/s | 132 GB | 245 Mbit/s | 110 GB |
 | `prores_422_hq` | 440 Mbit/s | 198 GB | 367 Mbit/s | 165 GB |
 
-- H.264: 0.35 bit/px, clamped to 2-40 Mbit/s (`recorderVideoBitrateBps`,
+At 3840x2160 (the 4K program, macOS, see [4K program](#4k-program-macos-without-keying)):
+
+| `codec` | 4K30 | per hour | 4K25 | per hour |
+| --- | --- | --- | --- | --- |
+| `h264` | 87.1 Mbit/s | 39 GB | 72.6 Mbit/s | 33 GB |
+| `hevc` | 52.3 Mbit/s | 24 GB | 43.5 Mbit/s | 20 GB |
+| `prores_422_lt` | 408 Mbit/s | 184 GB | 340 Mbit/s | 153 GB |
+| `prores_422` | 588 Mbit/s | 265 GB | 490 Mbit/s | 221 GB |
+| `prores_422_hq` | 880 Mbit/s | 396 GB | 733 Mbit/s | 330 GB |
+
+- H.264: 0.35 bit/px, clamped to 2-40 Mbit/s up to 1080 lines; above 1080
+  lines (shorter edge) the cap grows with the pixel count relative to
+  1920x1080 (`recorderMaxBitrateBps`: 160 Mbit/s at 4K, so 4K60 would be
+  held to 160 instead of 174). Every frame of up to 1080 lines keeps the
+  40 Mbit/s cap, however wide, so every 1080p value and the PGM recording
+  (capped at 1080 lines by `selectRecordingTarget`) are unchanged
+  (`recorderVideoBitrateBps`,
   shared with the PGM recording since ADR-0006 and unchanged by the codecs:
   `recording_encode_policy_test` pins that the H.264 rate by codec equals that
   function value for value). The 40 Mbit/s cap stays for 50/60 fps: 1080p50
@@ -479,10 +495,13 @@ At 50 and 60 fps (macOS, see
   verification tests measured about half the bitrate at equal quality, for
   offline encoders with B-frames and look-ahead; the recorder runs a
   real-time hardware encoder without frame reordering, so the policy keeps a
-  margin instead of the full 50 %. It inherits the H.264 clamp (no higher
-  resolution cap yet; that comes with 4K).
+  margin instead of the full 50 %. It inherits the H.264 clamp, including the
+  larger 4K cap.
 - ProRes: Apple's targets at 1920x1080 29.97 fps (102 / 147 / 220 Mbit/s),
-  scaled with pixels and frame rate.
+  scaled with pixels and frame rate. The white paper's own 4K table (April
+  2022, "Target Data Rates", 3840 x 2160 30p: 410 / 589 / 884 Mbit/s for
+  LT / 422 / HQ) confirms the linear rule at 4K within 0.5 % (408 / 588 /
+  880), so 4K needs no separate anchor.
 
 ### Free disk space
 
@@ -499,6 +518,9 @@ a take; the floor is a start check, not a forecast for the whole recording.
 | `prores_422_lt` | 3.8 GB | 3.2 GB | 7.7 GB | 6.4 GB |
 | `prores_422` | 5.5 GB | 4.6 GB | 11 GB | 9.2 GB |
 | `prores_422_hq` | 8.3 GB | 6.9 GB | 16.5 GB | 13.8 GB |
+
+At 4K30: `h264` 3.3 GB, `hevc` 2.0 GB, `prores_422_lt` 15.3 GB, `prores_422`
+22 GB, `prores_422_hq` 33 GB.
 
 The refusal carries `data { required_bytes, free_bytes }`. The helper reports
 the numbers in `recording.disk_space_low`; the bridge reads them from
@@ -589,7 +611,11 @@ hold:
 
 So a Mac without ProRes hardware reports `h264` and `hevc` only, and Windows
 reports `h264` even with an HEVC encoder. `container` comes from the codec
-table. `max_height` is that of `program_formats`; `max_fps` is the lower of
+table. `max_height` is that of `program_formats` (1080), or 2160 where the
+platform reports the 4K program (`program_formats.uhd`) and the probe found
+a hardware encoder of that codec that takes 3840x2160 (its `uhd` flag); a
+codec without one is refused for a 4K program with
+`program_format_exceeded`. `max_fps` is the lower of
 the platform's highest program frame rate and the codec's own cap in
 `MEETING_RECORDER_CODEC_MAX_FPS` (macOS: 60 for every codec; Windows: 30 for
 `h264`). That table is the one place to lower when a device measurement
@@ -773,6 +799,51 @@ camera in Teams/Zoom, and screen capture without a camera at 60 fps (the
 loop holds an absolute frame grid only with a camera or with no source; with
 screen capture alone it wakes on every new screen frame, so its ticks follow
 the screen source).
+
+## 4K program (macOS, without keying)
+
+ADR-0010, addendum "4K nur ohne Keying, macOS" (owner's decision
+2026-11-24); design and device-test plan in
+`docs/bridge/architecture/meeting-4k-program-design.md`. **Implemented, not
+measured on a device; reported only with `BRIDGE_MEETING_UHD=1`** until the
+device test has passed.
+
+- **Contract:** `program_formats.uhd { width: 3840, height: 2160, fps: [25,
+  30] }` (macOS only) and `program_formats.keyer_max_height: 1080` (every
+  platform). `meeting_engine_start` takes exactly 3840x2160 in landscape at
+  25 or 30 fps; portrait 4K, 4K50/60 and sizes in between are
+  `meeting_program_format_unsupported`. A resolution change is an engine
+  restart like any format change.
+- **Never with keying:** `meeting_keyer_configure` with `enabled: true` on a
+  4K program is refused with `meeting_keyer_resolution_unsupported` and
+  `data { program_height, keyer_max_height }`, checked before the frame-rate
+  limit, before the helper is asked. Crash recovery replays keying off.
+  Lowering to 1080p is the web app's job (one format switch, then keying,
+  then a lasting hint); the Stream Deck key flashes red with the code.
+- **Recording:** every program frame at 3840x2160 through the same recorder
+  (size comes from the request). Data rates above; codecs per `max_height`.
+  `meeting_recorder_writer_test` writes a 4K30 file per codec from synthetic
+  frames, offered at the program rate (M1 Pro: 60 of 60 frames, no drop).
+- **Previews stay 1080p:** right before `PreviewFrameStore.publish` the
+  program loop downscales a frame above 1080 lines once, exactly 2:1
+  (`downscaleRgbaHalf`, `util/frame_fit`), into a fixed 1920x1080 buffer, only
+  while a preview consumer is active and the gate publishes. Virtual camera,
+  WebRTC program stream and MJPEG get what they get at 1080p;
+  `ProgramStreamConfig` and the raw-frame handshake use the preview size
+  (`previewOutputGeometry`). `keyer.get` metrics: `preview_downscale_ms`
+  (median 1.7 ms on an M1 Pro, CPU only; `vImageScale`, the `fitContainRgba`
+  path, takes 12 ms).
+- **Camera:** requests 3840x2160 (`AVCaptureSessionPreset3840x2160` where the
+  camera has it); a camera without a 4K mode delivers its next size and the
+  program stays 4K. `meeting_camera_list` carries `uhd_fps` per camera.
+- **Graphics:** planes at 3840x2160 (pre-warmed at that size), drawn without
+  supersampling (render scale 1); internal content layers keep the 1920x1080
+  stage with `layout.scale = 2`.
+- **Upload:** the 50 GiB limit per recording (ADR-0011) is reached after
+  about 1 h 22 min of H.264 4K30 and 2 h 17 min of HEVC 4K30.
+- **Not measured:** a real 4K camera, the program tick and memory at 4K,
+  moving pictures through each encoder, graphics sharpness, Teams/Zoom on a
+  4K program, the probe's 4K check on other Macs (field checklist).
 
 ### Audio track starts about 0.1 s after the video (macOS)
 

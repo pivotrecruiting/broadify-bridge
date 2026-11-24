@@ -11,6 +11,7 @@ Endnutzer- und Support-Dokumentation für die macOS-Virtual-Camera. Entwickler-D
 - Nach der Aktivierung muss die Erweiterung einmalig freigegeben werden: **Systemeinstellungen → Allgemein → Anmeldeobjekte & Erweiterungen → Kamera-Erweiterungen → broadify Virtual Camera**. Bei einem Extension-Upgrade kann macOS diese Freigabe erneut verlangen.
 - Die Kamera meldet Meeting-Apps fest `1920x1080` BGRA bei 30 fps, passend zur Programmgeometrie. Es gibt keine Formatliste mit alternativen Auflösungen.
 - Läuft das Meeting-Programm im Hochformat (z. B. 1080×1920, ADR-0007), bleibt die Kamera bei `1920x1080`: der Meeting-Helper setzt das Hochkant-Bild mittig mit schwarzen Balken links und rechts ein. Die Erweiterung selbst ist unverändert.
+- Läuft das Meeting-Programm in 4K (3840×2160, nur ohne Keying, ADR-0010 Nachtrag „4K nur ohne Keying, macOS"), bleibt die Kamera ebenfalls bei `1920x1080`: die Programmschleife rechnet das Bild einmal exakt 2:1 herunter, bevor es in den Vorschau-Speicher geht, und der Rohbild-Strom meldet im Handshake `1920x1080`. Teams und Zoom sehen also dasselbe wie bei einem 1080p-Programm; die Aufnahme hat die volle Größe. Die Erweiterung ist unverändert.
 
 ## Fehlercodes (Bridge-Status `meeting_output_configure` → `data.code`)
 

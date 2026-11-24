@@ -3,8 +3,8 @@
 - Status: akzeptiert (Fähigkeitsmodell, Probe, Neustart-Regel, die Codecs des macOS-Recorders und 50/60 fps unter
   macOS umgesetzt; HEVC unter Windows, 4K und 50/60 fps unter Windows folgen in eigenen Schritten; der Windows-Teil
   von Probe und Recorder ist nicht auf Windows-Hardware geprüft, 50/60 fps sind am Gerät noch nicht gemessen; 4K ohne
-  Keying unter macOS ist entworfen, nicht umgesetzt, siehe Nachtrag vom 2026-11-24; Grafik-Formatwächter umgesetzt,
-  siehe Nachtrag vom 2026-11-26)
+  Keying unter macOS ist umgesetzt, aber nur mit `BRIDGE_MEETING_UHD=1` gemeldet und am Gerät nicht gemessen, siehe
+  Nachtrag vom 2026-11-24; Grafik-Formatwächter umgesetzt, siehe Nachtrag vom 2026-11-26)
 - Datum: 2026-11-22
 - Nachtrag: Conference removed 2026-12 – den unten erwähnten Conference-Modus gibt es nicht mehr.
 
@@ -234,8 +234,10 @@ Nicht gemessen: der Keyer mit einer echten 50/60-fps-Kamera, die Encoder unter v
 schwarz), die virtuelle Kamera in Teams und Zoom.
 
 ## Nachtrag: 4K nur ohne Keying, macOS (Entwurf, 2026-11-24)
-Status: **entworfen, nicht umgesetzt.** Pipeline, Datenraten, Dateiliste und Testplan stehen in
-`docs/bridge/architecture/meeting-4k-program-design.md`; offene Fragen an den Auftraggeber stehen dort in Abschnitt 10.
+Status: **umgesetzt (Bridge, 2026-11-24), am Gerät nicht gemessen;** `uhd` wird bis zum Gerätetest nur mit
+`BRIDGE_MEETING_UHD=1` gemeldet. Pipeline, Datenraten, Dateiliste, Testplan und die Abweichungen der Umsetzung stehen
+in `docs/bridge/architecture/meeting-4k-program-design.md` (Abschnitt 11); offene Fragen an den Auftraggeber stehen
+dort in Abschnitt 10.
 
 Vorgabe des Auftraggebers (2026-11-24): 4K gibt es im Meeting-Modus nur für Programm und Aufnahme **ohne Keying**. Mit
 Keying bleibt das Programm bei höchstens 1080p (und wie bisher bei höchstens 30 fps). Teams und Zoom bekommen weiter
@@ -289,10 +291,11 @@ Keying bleibt das Programm bei höchstens 1080p (und wie bisher bei höchstens 3
   FrameBus-Bereiche werden viermal so groß. Vorlagen sind für 1920×1080 gebaut: Die Box einer Ebene bleibt die
   1080p-Fläche, das Layout skaliert sie mit k = 2 auf das Programm (Web-App: Hintergrund und Inhalt; Bridge: interne
   Inhalts-Ebenen). Bei 1080p ändert sich nichts.
-- **Datenrate.** H.264 bleibt bei 0,35 bit/px; der Deckel von 40 Mbit/s wächst über 1080p mit der Pixelzahl (4K:
-  160 Mbit/s). Bis 1080 Zeilen ändert sich nichts, auch nicht für die PGM-Aufnahme (ohnehin auf 1080 Zeilen
-  begrenzt). HEVC bleibt bei 60 %. ProRes folgt ab 2160 Zeilen Apples UHD-Zielraten statt der linearen Regel (die
-  läge dort rund 25 % zu hoch).
+- **Datenrate.** H.264 bleibt bei 0,35 bit/px; der Deckel von 40 Mbit/s wächst über 1080 Zeilen (kurze Kante) mit
+  der Pixelzahl (4K: 160 Mbit/s). Bis 1080 Zeilen ändert sich nichts, auch nicht für breitere Bilder und die
+  PGM-Aufnahme (ohnehin auf 1080 Zeilen begrenzt). HEVC bleibt bei 60 %. ProRes bleibt linear in Pixeln und Bildrate:
+  Apples Tabelle für 3840 x 2160 bei 30p (410/589/884 Mbit/s für LT/422/HQ) bestätigt die Regel (408/588/880); die
+  im Entwurf zunächst genannten Werte 328/471/707 sind die 24p-Zeile.
 - **Freischaltung nach Messung.** Bis der Gerätetest trägt, meldet die Bridge `uhd` nur mit `BRIDGE_MEETING_UHD=1`;
   danach unter macOS ohne Schalter.
 
