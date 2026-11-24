@@ -28,6 +28,8 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -41,7 +43,9 @@
 using broadify::meeting::finalizeRecorderWriter;
 using broadify::meeting::kRecorderFinalizeTimeoutMs;
 using broadify::meeting::kRecordingCodecFormats;
+using broadify::meeting::kRecorderDiskFullError;
 using broadify::meeting::kRecordingCodecUnsupportedError;
+using broadify::meeting::listRecordingEncoders;
 using broadify::meeting::makeRecorderWriter;
 using broadify::meeting::probeRecordingEncoders;
 using broadify::meeting::RecorderFinalizeOutcome;
@@ -61,6 +65,7 @@ using broadify::meeting::recorderStartWritingError;
 using broadify::meeting::recorderVideoBitrateBps;
 using broadify::meeting::recorderVideoDataRateBps;
 using broadify::meeting::recordingContainerName;
+using broadify::meeting::recordingEncoderTakesSize;
 using broadify::meeting::recordingProbeHasEncoder;
 using broadify::meeting::recordingProbeHasUhdEncoder;
 
@@ -666,6 +671,95 @@ std::string majorBrand(const std::string &path) {
   return std::string(static_cast<const char *>([head bytes]) + 8, 4);
 }
 
+// Whether the level an H.264 (avcC) or HEVC (hvcC) stream is coded with
+// covers its picture size, rate and configured bitrate (H.264 Table A-1 with
+// the High profile's bitrate factor 1.25; H.265 Table A.8 and A.9, Main or
+// High tier as coded). VideoToolbox picks the level (AutoLevel); a level too
+// low for the stream makes strict decoders and players refuse the file.
+// Review 2026-11-24: H.264 4K30 came out as High@5.1, HEVC 4K30 as
+// Main@5.2, 1080p25 as level 4.0 for both.
+struct CodedLevel {
+  bool sufficient = false;
+  std::string text;
+};
+
+CodedLevel checkCodedLevel(RecordingCodec codec, NSData *configuration,
+                           uint32_t width, uint32_t height, uint32_t fps,
+                           uint64_t bitrateBps) {
+  const auto *bytes = static_cast<const uint8_t *>([configuration bytes]);
+  if (codec == RecordingCodec::H264) {
+    if ([configuration length] < 4) {
+      return {false, "avcC too short"};
+    }
+    struct H264Level {
+      uint8_t idc;
+      uint64_t maxMbps;
+      uint64_t maxFs;
+      uint64_t maxBrKbps;
+    };
+    static constexpr H264Level kLevels[] = {
+        {30, 40500, 1620, 10000},       {31, 108000, 3600, 14000},
+        {32, 216000, 5120, 20000},      {40, 245760, 8192, 20000},
+        {41, 245760, 8192, 50000},      {42, 522240, 8704, 50000},
+        {50, 589824, 22080, 135000},    {51, 983040, 36864, 240000},
+        {52, 2073600, 36864, 240000},   {60, 4177920, 139264, 240000},
+        {61, 8355840, 139264, 480000},  {62, 16711680, 139264, 800000},
+    };
+    const uint8_t idc = bytes[3];
+    const uint64_t macroblocks =
+        static_cast<uint64_t>((width + 15u) / 16u) * ((height + 15u) / 16u);
+    const std::string text = "High level " + std::to_string(idc / 10) + "." +
+                             std::to_string(idc % 10);
+    for (const H264Level &level : kLevels) {
+      if (level.idc == idc) {
+        return {macroblocks <= level.maxFs &&
+                    macroblocks * fps <= level.maxMbps &&
+                    bitrateBps <= level.maxBrKbps * 1250u,
+                text};
+      }
+    }
+    return {false, text + " (not in the table)"};
+  }
+  if ([configuration length] < 13) {
+    return {false, "hvcC too short"};
+  }
+  struct HevcLevel {
+    uint8_t idc;
+    uint64_t maxLumaPs;
+    uint64_t maxLumaSr;
+    uint64_t maxBrMainKbps;
+    uint64_t maxBrHighKbps;
+  };
+  static constexpr HevcLevel kLevels[] = {
+      {90, 552960, 16588800, 6000, 6000},
+      {93, 983040, 33177600, 10000, 10000},
+      {120, 2228224, 66846720, 12000, 30000},
+      {123, 2228224, 133693440, 20000, 50000},
+      {150, 8912896, 267386880, 25000, 100000},
+      {153, 8912896, 534773760, 40000, 160000},
+      {156, 8912896, 1069547520, 60000, 240000},
+      {180, 35651584, 1069547520, 60000, 240000},
+      {183, 35651584, 2139095040, 120000, 480000},
+      {186, 35651584, 4278190080, 240000, 800000},
+  };
+  const bool highTier = (bytes[1] & 0x20u) != 0;
+  const uint8_t idc = bytes[12];
+  const uint64_t lumaPs = static_cast<uint64_t>(width) * height;
+  const std::string text = std::string(highTier ? "High" : "Main") +
+                           " tier level " + std::to_string(idc / 30) + "." +
+                           std::to_string((idc % 30) / 3);
+  for (const HevcLevel &level : kLevels) {
+    if (level.idc == idc) {
+      const uint64_t maxBrKbps =
+          highTier ? level.maxBrHighKbps : level.maxBrMainKbps;
+      return {lumaPs <= level.maxLumaPs && lumaPs * fps <= level.maxLumaSr &&
+                  bitrateBps <= maxBrKbps * 1000u,
+              text};
+    }
+  }
+  return {false, text + " (not in the table)"};
+}
+
 struct CodecExpectation {
   const char *videoSampleEntry;
   // Decoder configuration box and the profile it must name (avcC: profile_idc
@@ -904,6 +998,17 @@ bool runCodecCase(NSString *dir, const RecordingCodecFormat &format,
                      expected.profile,
                  label(("profile (got " + std::to_string(profile) + ")").c_str())
                      .c_str());
+    const CodedLevel level = checkCodedLevel(
+        format.codec, configuration, kCodecWidth, kCodecHeight, kCodecFps,
+        recorderVideoDataRateBps(format.codec, kCodecWidth, kCodecHeight,
+                                 kCodecFps));
+    std::cout << "meeting_recorder_writer_test: " << name << " coded as "
+              << level.text << std::endl;
+    ok &= expect(level.sufficient,
+                 label(("coded level covers size, rate and bitrate (" +
+                        level.text + ")")
+                           .c_str())
+                     .c_str());
   }
   const CMVideoDimensions dimensions =
       CMVideoFormatDescriptionGetDimensions(videoDescription);
@@ -1002,6 +1107,399 @@ bool runHardwareRequirementCase(NSString *dir) {
   return ok;
 }
 
+// Starts a small H.264 writer with a session for the worker cases below.
+// The caller finalizes or cancels it.
+bool startSmallH264Writer(const std::string &sidecarPath, uint32_t fps,
+                          RecorderWriterBundle &bundle, CMTime &sessionStart,
+                          const char *name) {
+  bundle = makeRecorderWriter(sidecarPath, kWidth, kHeight, fps,
+                              RecordingCodec::H264);
+  if (!expect(bundle.writer != nil,
+              (std::string(name) + ": writer builds").c_str())) {
+    return false;
+  }
+  if (!expect([bundle.writer startWriting],
+              (std::string(name) + ": startWriting succeeds").c_str())) {
+    return false;
+  }
+  sessionStart = CMClockGetTime(CMClockGetHostTimeClock());
+  [bundle.writer startSessionAtSourceTime:sessionStart];
+  return true;
+}
+
+RecorderVideoWorker::Config workerConfigFor(const RecorderWriterBundle &bundle,
+                                            CMTime sessionStart,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t fps) {
+  RecorderVideoWorker::Config config;
+  config.writer = bundle.writer;
+  config.videoInput = bundle.videoInput;
+  config.videoAdaptor = bundle.videoAdaptor;
+  config.sessionStart = sessionStart;
+  config.width = width;
+  config.height = height;
+  config.fps = fps;
+  config.cfrEnabled = true;
+  return config;
+}
+
+// Offers one frame and waits until the worker took it from the mailbox, so
+// none is replaced (the 1080p codec cases pace the same way).
+void offerPaced(RecorderVideoWorker &worker, std::vector<uint8_t> &rgba,
+                uint32_t width, uint32_t height, uint64_t captureNs,
+                int fill) {
+  std::memset(rgba.data(), fill, rgba.size());
+  worker.offer(rgba.data(), width, height, captureNs);
+  for (int spins = 0; worker.counters().queuedFrames > 0u && spins < 50000;
+       ++spins) {
+    usleep(100);
+  }
+}
+
+double millisecondsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+// Review 2026-11-24: every recording start ran the probe's 4K check of all
+// five encoders (74 to 150 ms on an M1 Pro), also at 1080p. The start gate
+// now reads the plain list (no encoder instantiated, uhd false) and asks
+// for the size only above 1080 lines, for the requested codec.
+bool runEncoderListCase(NSString *dir, const RecordingProbeResult &probe) {
+  bool ok = true;
+  const auto timeList = [] {
+    const auto start = std::chrono::steady_clock::now();
+    const RecordingProbeResult list = listRecordingEncoders();
+    return std::make_pair(millisecondsSince(start), list);
+  };
+  std::vector<double> listMs;
+  RecordingProbeResult list;
+  for (int run = 0; run < 5; ++run) {
+    auto [ms, result] = timeList();
+    listMs.push_back(ms);
+    list = std::move(result);
+  }
+  std::sort(listMs.begin(), listMs.end());
+  const auto probeStart = std::chrono::steady_clock::now();
+  (void)probeRecordingEncoders();
+  const double probeMs = millisecondsSince(probeStart);
+  std::cout << "meeting_recorder_writer_test: encoder list median "
+            << listMs[2] << " ms, probe with 4K check " << probeMs << " ms"
+            << std::endl;
+
+  ok &= expect(list.ok == probe.ok && list.backend == probe.backend,
+               "encoder list: same enumeration as the probe");
+  bool sameEncoders = list.encoders.size() == probe.encoders.size();
+  for (size_t index = 0; sameEncoders && index < list.encoders.size();
+       ++index) {
+    sameEncoders = list.encoders[index].codec == probe.encoders[index].codec &&
+                   list.encoders[index].name == probe.encoders[index].name;
+  }
+  ok &= expect(sameEncoders, "encoder list: same encoders as the probe");
+  ok &= expect(std::none_of(list.encoders.begin(), list.encoders.end(),
+                            [](const auto &encoder) { return encoder.uhd; }),
+               "encoder list: no size check ran (uhd false everywhere)");
+  // The bound sits far below the probe's 74 ms (warm) to 150 ms (cold).
+  ok &= expect(listMs[2] < 20.0,
+               ("encoder list: a registry read, not an encoder check (median " +
+                std::to_string(listMs[2]) + " ms)")
+                   .c_str());
+
+  for (const RecordingCodecFormat &format : kRecordingCodecFormats) {
+    if (!recordingProbeHasEncoder(probe, format.codec)) {
+      continue;
+    }
+    ok &= expect(recordingEncoderTakesSize(format.codec, 3840, 2160) ==
+                     recordingProbeHasUhdEncoder(probe, format.codec),
+                 (std::string(format.name) +
+                  ": the size check agrees with the probe's 4K flag")
+                     .c_str());
+  }
+  if (recordingProbeHasEncoder(probe, RecordingCodec::H264)) {
+    ok &= expect(!recordingEncoderTakesSize(RecordingCodec::H264, 8192, 8192),
+                 "H.264 hardware encoder does not take 8192x8192");
+    // Above 1080 lines the start gate asks for the size: refused with the
+    // codec token before a file exists.
+    const std::string finalPath =
+        std::string([dir UTF8String]) + "/too-large.mp4";
+    const std::string sidecarPath = recorderSidecarPath(finalPath);
+    const RecorderWriterBundle bundle = makeRecorderWriter(
+        sidecarPath, 8192, 8192, 30, RecordingCodec::H264);
+    ok &= expect(bundle.writer == nil &&
+                     bundle.error == kRecordingCodecUnsupportedError,
+                 ("writer: a size no encoder takes is the codec token (got '" +
+                  bundle.error + "')")
+                     .c_str());
+    ok &= expect(!fileExists(sidecarPath), "writer: no file for that size");
+  }
+  return ok;
+}
+
+// Review 2026-11-24: the worker held its lock while it waited for a busy
+// encoder (up to one frame interval per sample), and recording.status asked
+// counters() under the recorder mutex the program tick needs, so a busy
+// encoder stalled the tick for up to ~133 ms. Here the encoder input never
+// reports ready (videoInputReadyOverride): the worker spends its whole wait
+// budget (200 ms at 5 fps) in the wait, and counters() and lastError() must
+// answer at once meanwhile.
+bool runCountersWhileEncoderBusyCase(NSString *dir) {
+  bool ok = true;
+  constexpr uint32_t kSlowFps = 5;
+  const std::string finalPath =
+      std::string([dir UTF8String]) + "/encoder-busy.mp4";
+  const std::string sidecarPath = recorderSidecarPath(finalPath);
+  RecorderWriterBundle bundle;
+  CMTime sessionStart = kCMTimeInvalid;
+  if (!startSmallH264Writer(sidecarPath, kSlowFps, bundle, sessionStart,
+                            "encoder busy")) {
+    return false;
+  }
+  RecorderVideoWorker::Config config =
+      workerConfigFor(bundle, sessionStart, kWidth, kHeight, kSlowFps);
+  std::atomic<int> readyPolls{0};
+  config.videoInputReadyOverride = [&readyPolls] {
+    readyPolls.fetch_add(1);
+    return false;
+  };
+  RecorderVideoWorker worker(config);
+  worker.start();
+  std::vector<uint8_t> rgba(static_cast<size_t>(kWidth) * kHeight * 4u, 90u);
+  // Frame index 3: the worker plans four samples and waits for the first.
+  worker.offer(rgba.data(), kWidth, kHeight, nsForFrame(3, kSlowFps));
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  double slowestMs = 0.0;
+  for (int call = 0; call < 5; ++call) {
+    const auto start = std::chrono::steady_clock::now();
+    (void)worker.counters();
+    (void)worker.lastError();
+    slowestMs = std::max(slowestMs, millisecondsSince(start));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ok &= expect(slowestMs < 20.0,
+               ("encoder busy: counters() and lastError() do not wait for the "
+                "encoder (slowest " +
+                std::to_string(slowestMs) + " ms of a 200 ms wait)")
+                   .c_str());
+  ok &= expect(readyPolls.load() > 10,
+               "encoder busy: the worker was in its wait meanwhile");
+  worker.stop();
+  const RecorderVideoWorker::Counters counters = worker.counters();
+  ok &= expect(counters.videoFrames == 0u && counters.droppedFrames == 4u,
+               ("encoder busy: the four planned samples are dropped (written=" +
+                std::to_string(counters.videoFrames) +
+                " dropped=" + std::to_string(counters.droppedFrames) + ")")
+                   .c_str());
+  [bundle.writer cancelWriting];
+  [[NSFileManager defaultManager]
+      removeItemAtPath:[NSString stringWithUTF8String:sidecarPath.c_str()]
+                 error:nil];
+  return ok;
+}
+
+// REC-02 while recording (review 2026-11-24): the free-space floor was only
+// checked at start, and a writer that hit a full disk failed and lost the
+// whole file. Below Config::diskStopBytes the worker stops appending, says
+// "disk_full", and the file written so far finalizes intact. Unknown free
+// space (the query fails) never stops a recording.
+bool runDiskSpaceStopCase(NSString *dir) {
+  bool ok = true;
+  const std::string finalPath =
+      std::string([dir UTF8String]) + "/disk-space-stop.mp4";
+  const std::string sidecarPath = recorderSidecarPath(finalPath);
+  RecorderWriterBundle bundle;
+  CMTime sessionStart = kCMTimeInvalid;
+  if (!startSmallH264Writer(sidecarPath, kFps, bundle, sessionStart,
+                            "disk space")) {
+    return false;
+  }
+  std::atomic<bool> volumeFull{false};
+  std::atomic<int> checks{0};
+  RecorderVideoWorker::Config config =
+      workerConfigFor(bundle, sessionStart, kWidth, kHeight, kFps);
+  config.freeDiskBytes = [&]() -> std::optional<uint64_t> {
+    checks.fetch_add(1);
+    return volumeFull.load() ? 10ull * 1024ull * 1024ull
+                             : 100ull * 1024ull * 1024ull * 1024ull;
+  };
+  config.diskStopBytes = 256ull * 1024ull * 1024ull;
+  config.diskCheckInterval = std::chrono::milliseconds(0);
+  RecorderVideoWorker worker(config);
+  worker.start();
+  std::vector<uint8_t> rgba(static_cast<size_t>(kWidth) * kHeight * 4u);
+  constexpr uint32_t kBeforeFull = 10;
+  constexpr uint32_t kOffered = 30;
+  for (uint32_t frame = 0; frame < kOffered; ++frame) {
+    if (frame == kBeforeFull) {
+      volumeFull.store(true);
+    }
+    offerPaced(worker, rgba, kWidth, kHeight, nsForFrame(frame, kFps),
+               static_cast<int>(30u + frame * 5u));
+  }
+  worker.stop();
+  const RecorderVideoWorker::Counters counters = worker.counters();
+  ok &= expect(checks.load() > 0, "disk space: the volume was checked");
+  ok &= expect(worker.writingHalted(), "disk space: writing stopped");
+  ok &= expect(worker.lastError() == kRecorderDiskFullError,
+               ("disk space: reported as disk_full (got '" +
+                worker.lastError() + "')")
+                   .c_str());
+  ok &= expect(counters.videoFrames > 0u && counters.videoFrames <= kBeforeFull,
+               ("disk space: only the frames before the floor are written "
+                "(written=" +
+                std::to_string(counters.videoFrames) + ")")
+                   .c_str());
+  ok &= expect(counters.offered == kOffered,
+               "disk space: later frames are still taken, not queued");
+  const RecorderFinalizeResult result = finalizeRecorderWriter(
+      bundle.writer, bundle.videoInput, bundle.audioInput, counters.videoFrames,
+      sidecarPath, finalPath, kRecorderFinalizeTimeoutMs);
+  ok &= expect(result.outcome == RecorderFinalizeOutcome::Completed,
+               ("disk space: the file written so far finalizes (error=" +
+                result.error + ")")
+                   .c_str());
+  ok &= expect(countVideoSamples(finalPath) ==
+                   static_cast<int64_t>(counters.videoFrames),
+               "disk space: the file holds the written frames");
+
+  // Unknown free space: nothing is decided, the recording goes on.
+  const std::string unknownFinal =
+      std::string([dir UTF8String]) + "/disk-space-unknown.mp4";
+  const std::string unknownSidecar = recorderSidecarPath(unknownFinal);
+  RecorderWriterBundle unknownBundle;
+  CMTime unknownStart = kCMTimeInvalid;
+  if (!startSmallH264Writer(unknownSidecar, kFps, unknownBundle, unknownStart,
+                            "disk space unknown")) {
+    return false;
+  }
+  RecorderVideoWorker::Config unknownConfig =
+      workerConfigFor(unknownBundle, unknownStart, kWidth, kHeight, kFps);
+  unknownConfig.freeDiskBytes = []() -> std::optional<uint64_t> {
+    return std::nullopt;
+  };
+  unknownConfig.diskStopBytes = 256ull * 1024ull * 1024ull;
+  unknownConfig.diskCheckInterval = std::chrono::milliseconds(0);
+  RecorderVideoWorker unknownWorker(unknownConfig);
+  unknownWorker.start();
+  for (uint32_t frame = 0; frame < 10u; ++frame) {
+    offerPaced(unknownWorker, rgba, kWidth, kHeight, nsForFrame(frame, kFps),
+               static_cast<int>(frame * 7u));
+  }
+  unknownWorker.stop();
+  ok &= expect(!unknownWorker.writingHalted() &&
+                   unknownWorker.lastError().empty() &&
+                   unknownWorker.counters().videoFrames == 10u,
+               "disk space: unknown free space does not stop the recording");
+  const RecorderFinalizeResult unknownResult = finalizeRecorderWriter(
+      unknownBundle.writer, unknownBundle.videoInput, unknownBundle.audioInput,
+      unknownWorker.counters().videoFrames, unknownSidecar, unknownFinal,
+      kRecorderFinalizeTimeoutMs);
+  ok &= expect(unknownResult.outcome == RecorderFinalizeOutcome::Completed,
+               "disk space unknown: finalizes");
+  return ok;
+}
+
+// Review 2026-11-24: the 4K codec cases offer each frame on the wall clock
+// and only once the worker took the previous one, which hides how H.264 4K
+// takes the bursts production produces: after a stall of the program tick
+// the frame-rate filler appends four copies of one frame back to back, and
+// the next frame is already waiting in the mailbox. Modelled here at the
+// program rate: every fifth frame comes three slots late (four copies) and
+// the frame after it right behind, without waiting for the worker. A slot
+// whose sample is dropped is filled by the next frame (the CFR clock
+// retries it), so the file keeps every slot; the drops stay within a bound,
+// and counters() never waits for the busy encoder meanwhile. A fully
+// unpaced run (three times real time) drops about a third and is no
+// production case.
+bool runUhdBurstCase(NSString *dir) {
+  bool ok = true;
+  constexpr uint32_t kUhdWidth = 3840;
+  constexpr uint32_t kUhdHeight = 2160;
+  constexpr uint32_t kUhdFps = 30;
+  constexpr uint32_t kOffered = 60;
+  const std::string finalPath =
+      std::string([dir UTF8String]) + "/uhd-burst-h264.mp4";
+  const std::string sidecarPath = recorderSidecarPath(finalPath);
+  RecorderWriterBundle bundle = makeRecorderWriter(
+      sidecarPath, kUhdWidth, kUhdHeight, kUhdFps, RecordingCodec::H264);
+  ok &= expect(bundle.writer != nil, "4K burst: writer builds");
+  if (bundle.writer == nil || !expect([bundle.writer startWriting],
+                                      "4K burst: startWriting succeeds")) {
+    return false;
+  }
+  const CMTime sessionStart = CMClockGetTime(CMClockGetHostTimeClock());
+  [bundle.writer startSessionAtSourceTime:sessionStart];
+  RecorderVideoWorker worker(workerConfigFor(bundle, sessionStart, kUhdWidth,
+                                             kUhdHeight, kUhdFps));
+  worker.start();
+
+  std::atomic<bool> polling{true};
+  double slowestCountersMs = 0.0;
+  std::thread poller([&] {
+    while (polling.load()) {
+      const auto start = std::chrono::steady_clock::now();
+      (void)worker.counters();
+      slowestCountersMs = std::max(slowestCountersMs, millisecondsSince(start));
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  std::vector<uint8_t> rgba(static_cast<size_t>(kUhdWidth) * kUhdHeight * 4u);
+  uint64_t lastSlot = 0;
+  const auto offerStart = std::chrono::steady_clock::now();
+  for (uint32_t frame = 0; frame < kOffered; ++frame) {
+    lastSlot = frame + 3u * (frame / 5u);
+    // The frame after a late one follows right behind (back to back).
+    if (frame % 5u != 1u) {
+      std::this_thread::sleep_until(
+          offerStart + std::chrono::nanoseconds(nsForFrame(lastSlot, kUhdFps)));
+    }
+    std::memset(rgba.data(), static_cast<int>(frame * 4u), rgba.size());
+    worker.offer(rgba.data(), kUhdWidth, kUhdHeight,
+                 nsForFrame(lastSlot, kUhdFps));
+  }
+  worker.stop();
+  polling.store(false);
+  poller.join();
+  const RecorderVideoWorker::Counters counters = worker.counters();
+  const uint64_t slots = lastSlot + 1u;
+  std::cout << "meeting_recorder_writer_test: H.264 2160p30 burst: slots "
+            << slots << ", written " << counters.videoFrames
+            << " (duplicated " << counters.duplicatedFrames << "), dropped "
+            << counters.droppedFrames << ", slowest counters() "
+            << slowestCountersMs << " ms" << std::endl;
+  ok &= expect(counters.offered == kOffered, "4K burst: every frame offered");
+  ok &= expect(counters.duplicatedFrames > 0u,
+               "4K burst: the filler appended copies back to back");
+  // Bound: one in ten slots (measured on an M1 Pro: see the output line).
+  ok &= expect(counters.droppedFrames * 10u <= slots,
+               ("4K burst: drops stay within a tenth of the slots (dropped=" +
+                std::to_string(counters.droppedFrames) + " of " +
+                std::to_string(slots) + ")")
+                   .c_str());
+  ok &= expect(counters.videoFrames + 1u >= slots,
+               ("4K burst: the file keeps every slot (written=" +
+                std::to_string(counters.videoFrames) + " of " +
+                std::to_string(slots) + ")")
+                   .c_str());
+  ok &= expect(slowestCountersMs < 20.0,
+               ("4K burst: counters() does not wait for the encoder (slowest " +
+                std::to_string(slowestCountersMs) + " ms)")
+                   .c_str());
+  ok &= expect(worker.lastError().empty(),
+               ("4K burst: no writer error (" + worker.lastError() + ")").c_str());
+  const RecorderFinalizeResult result = finalizeRecorderWriter(
+      bundle.writer, bundle.videoInput, bundle.audioInput, counters.videoFrames,
+      sidecarPath, finalPath, kRecorderFinalizeTimeoutMs);
+  ok &= expect(result.outcome == RecorderFinalizeOutcome::Completed,
+               ("4K burst: finalize completes (error=" + result.error + ")")
+                   .c_str());
+  ok &= expect(countVideoSamples(finalPath) ==
+                   static_cast<int64_t>(counters.videoFrames),
+               "4K burst: the file holds the reported frames");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1041,12 +1539,18 @@ int main() {
       ok &= runCodecCase(dir, format, true, kCodecCase4k30);
     }
     ok &= runHardwareRequirementCase(dir);
+    ok &= runEncoderListCase(dir, probe);
 
     if (recordingProbeHasEncoder(probe, RecordingCodec::H264)) {
       ok &= runLongRecordingCase(dir);
       ok &= runNoFramesCase(dir);
       ok &= runWorkerBurstCase(dir);
       ok &= runPortraitCase(dir);
+      ok &= runCountersWhileEncoderBusyCase(dir);
+      ok &= runDiskSpaceStopCase(dir);
+      if (recordingProbeHasUhdEncoder(probe, RecordingCodec::H264)) {
+        ok &= runUhdBurstCase(dir);
+      }
     } else {
       std::cout << "meeting_recorder_writer_test: no hardware H.264 encoder on "
                    "this machine, the H.264 writer cases are skipped"

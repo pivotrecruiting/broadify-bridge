@@ -2,6 +2,7 @@
 
 #include "recorder/recording_codec.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -63,7 +64,23 @@ bool recordingProbeHasUhdEncoder(const RecordingProbeResult &result,
 // no frame is encoded and no device is opened. On macOS each hardware encoder
 // found is additionally asked whether it takes 3840x2160
 // (VTCopySupportedPropertyDictionaryForEncoder, which briefly instantiates
-// the encoder).
+// the encoder). Meant for `--probe-recording`, once per bridge run.
 RecordingProbeResult probeRecordingEncoders();
+
+#if defined(__APPLE__)
+// The VideoToolbox encoder list of probeRecordingEncoders without its 4K
+// check: every entry reports uhd false and no encoder is instantiated (a
+// registry read, well under a millisecond). The recorder's start gate uses
+// this; the 4K check of all five encoders took 74 to 150 ms on an M1 Pro and
+// would slow down every recording start, 1080p included (review 2026-11-24).
+RecordingProbeResult listRecordingEncoders();
+
+// Whether a hardware encoder of the codec takes a picture of this size
+// (the check of probeRecordingEncoders for one codec and any size). Stops at
+// the first encoder that does, so it instantiates one encoder in the usual
+// case. The recorder asks it only for a recording above 1080 lines.
+bool recordingEncoderTakesSize(RecordingCodec codec, uint32_t width,
+                               uint32_t height);
+#endif
 
 }  // namespace broadify::meeting

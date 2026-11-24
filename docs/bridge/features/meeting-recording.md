@@ -211,7 +211,7 @@ than ~8 s died at a fragment commit while the same configuration survives
 isolated stress runs — the pre-fragment configuration has hours of successful
 field recordings. Recorder incidents (`writer_failed`, `finish_failed`,
 `finalize_timeout`, `rename_failed`, `no_frames`, `mailbox_replaced`,
-`cfr_drop`, `cfr_discontinuity`, `completed`) are emitted as
+`cfr_drop`, `cfr_discontinuity`, `disk_space_low`, `completed`) are emitted as
 `{"type":"meeting_recorder",...}` events through the helper event log
 (`util/helper_event_log`): stdout plus the `--event-log` sidecar file
 (`meeting-helper-events.log` in the bridge user-data dir). The sidecar matters
@@ -258,6 +258,27 @@ recorder now splits the work:
   cannot keep up. `keyer.get.metrics.recorder_ms` reports the tick-side cost
   of the recorder tap on both platforms (macOS: the mailbox copy only;
   Windows additionally in the `keyer_budget_overrun` event as `recorder_ms`).
+- No lock across the encoder wait (review 2026-11-24): the worker's counters
+  are atomics and its one mutex only guards the error text, so
+  `counters()`/`lastError()` never wait while the worker waits up to one
+  frame interval per sample for a busy encoder. `MeetingRecorder::status()`
+  copies the worker pointer under the recorder mutex and reads the counters
+  outside it. Before, the 2 s `recording.status` poll could hold the
+  recorder mutex for up to ~133 ms behind a busy encoder and with it the
+  program tick (`appendVideoFrame`) and the microphone callback.
+  `meeting_recorder_writer_test` holds the worker in that wait
+  (`videoInputReadyOverride`) and requires both calls to answer in under
+  20 ms (the old code took 215 ms).
+- A slot whose sample is dropped (`cfr_drop`) is retried by the next frame:
+  the CFR clock commits only what was written, so the next plan covers the
+  dropped slots again (up to four copies). `dropped_frames` therefore counts
+  samples not written at their own time; the file still has every slot
+  unless the program stalls for more than four frames. The writer test's 4K
+  burst case (H.264 2160p30, every fifth frame three slots late and the next
+  one right behind, as after a stall of the program tick) keeps drops at or
+  below a tenth of the slots and every slot in the file (M1 Pro: 0 dropped
+  of 93, three runs); a fully unpaced run at three times real time drops
+  about a third and is no production case.
 
 ### Empty or failed recordings (`no_frames`, Nov 2026)
 
@@ -525,17 +546,38 @@ At 4K30: `h264` 3.3 GB, `hevc` 2.0 GB, `prores_422_lt` 15.3 GB, `prores_422`
 The refusal carries `data { required_bytes, free_bytes }`. The helper reports
 the numbers in `recording.disk_space_low`; the bridge reads them from
 `recording.status` after the refused start (best effort: if that read fails,
-the `errorCode` comes without `data`). A disk that fills up during a
-recording still surfaces through `recording.last_error` (REC-02).
+the `errorCode` comes without `data`).
+
+**While recording** (review 2026-11-24): the start check runs once, and a
+writer that runs into a full disk fails and its `.part` file is deleted -
+for ProRes 422 HQ 4K30 (396 GB/h) the 33 GB floor is five minutes, an hour
+of recording lost at once. The video worker therefore asks the volume every
+2 s (`statvfs`, `Config::freeDiskBytes`) and stops writing for good below
+`recorderStopFreeDiskBytes`: 30 s at the expected data rate, at least
+256 MiB, at most half the start floor (H.264 1080p30 256 MiB, ProRes 422 HQ
+1080p30 0.8 GB, H.264 4K30 0.33 GB, ProRes 422 HQ 4K30 3.3 GB). From then on
+neither video nor microphone samples are appended, `recording.last_error` is
+`disk_full` (the token web apps already map to "not enough free disk space
+for the recording") and a `disk_space_low` recorder event is logged; the
+recording stays active until it is stopped, and the file written so far is
+finished intact. Free space that cannot be read decides nothing. A disk
+that fails otherwise still surfaces the writer error through
+`recording.last_error` (REC-02).
 
 ### Hardware encoders only
 
 A recording never runs on a software encoder (ADR-0010, the doctrine of
 ADR-0002/0006/0009). On macOS two things hold that:
 
-1. `makeRecorderWriter` asks the VideoToolbox encoder list (the same
-   enumeration as `--probe-recording`) and refuses a codec without a hardware
-   encoder with `meeting_recording_codec_unsupported` before a file exists.
+1. `makeRecorderWriter` asks the VideoToolbox encoder list
+   (`listRecordingEncoders`: the enumeration of `--probe-recording` without
+   its 4K check, a registry read of about 0.2 ms) and refuses a codec without
+   a hardware encoder with `meeting_recording_codec_unsupported` before a
+   file exists. Only a recording above 1080 lines also asks whether an
+   encoder of its codec takes its size (`recordingEncoderTakesSize`, one
+   encoder instantiated). Before (review 2026-11-24) every start ran the
+   probe's 4K check of all five encoders, 74 to 150 ms on the control
+   thread, also at 1080p.
 2. Every video input carries
    `kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder` in
    `AVVideoEncoderSpecificationKey`. AVAssetWriter evaluates it in
@@ -824,7 +866,12 @@ device test has passed.
 - **Recording:** every program frame at 3840x2160 through the same recorder
   (size comes from the request). Data rates above; codecs per `max_height`.
   `meeting_recorder_writer_test` writes a 4K30 file per codec from synthetic
-  frames, offered at the program rate (M1 Pro: 60 of 60 frames, no drop).
+  frames, offered at the program rate (M1 Pro: 60 of 60 frames, no drop),
+  and checks that the coded level covers size, rate and bitrate (H.264 Table
+  A-1, H.265 Table A.8/A.9; M1 Pro: H.264 4K30 High 5.1, HEVC 4K30 Main tier
+  5.2, both 1080p25 at 4.0). Before 4K50/60: HEVC 4K60 at 96 Mbit/s is above
+  what Main tier allows at levels 5.2 and 6.0 (60 Mbit/s); level and tier
+  have to be checked first.
 - **Previews stay 1080p:** right before `PreviewFrameStore.publish` the
   program loop downscales a frame above 1080 lines once, exactly 2:1
   (`downscaleRgbaHalf`, `util/frame_fit`), into a fixed 1920x1080 buffer, only

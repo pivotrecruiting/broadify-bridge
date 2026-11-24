@@ -119,6 +119,30 @@ inline uint64_t recorderMinFreeDiskBytes(RecordingCodec codec, uint32_t width,
          kRecorderMinFreeDiskMinutes;
 }
 
+// Free disk space below which a running recording stops writing (REC-02,
+// review 2026-11-24): the start check above runs once, and a writer that
+// then hits a full disk fails and its ".part" file is deleted - a whole
+// ProRes 422 HQ 4K30 recording (396 GB/h) lost at once. The recorder checks
+// the volume every few seconds while recording and stops appending below
+// this floor, so the file written so far is finished intact on stop: room
+// for this many seconds at the expected data rate (finishing the file,
+// another process writing meanwhile), at least
+// kRecorderMinStopFreeDiskBytes, but never more than half the start floor,
+// so a recording that may start does not stop at once (HEVC 720p25 starts
+// with 181 MB free and stops below 91 MB).
+constexpr uint32_t kRecorderStopFreeDiskSeconds = 30;
+constexpr uint64_t kRecorderMinStopFreeDiskBytes = 256ull * 1024ull * 1024ull;
+
+inline uint64_t recorderStopFreeDiskBytes(RecordingCodec codec, uint32_t width,
+                                          uint32_t height, uint32_t fps) {
+  const uint64_t floor = std::max(
+      kRecorderMinStopFreeDiskBytes,
+      recorderVideoDataRateBps(codec, width, height, fps) / 8ull *
+          kRecorderStopFreeDiskSeconds);
+  return std::min(floor,
+                  recorderMinFreeDiskBytes(codec, width, height, fps) / 2ull);
+}
+
 inline uint32_t recorderKeyframeInterval(uint32_t fps) {
   const uint32_t safeFps = fps > 0 ? fps : 30;
   return safeFps * 2u;

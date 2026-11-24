@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <tuple>
 
 using broadify::helper::kRecorderBitsPerPixel;
 using broadify::helper::kRecorderFinalizeTimeoutMs;
@@ -18,6 +19,9 @@ using broadify::helper::RecordingCodec;
 using broadify::helper::recorderKeyframeInterval;
 using broadify::helper::recorderMaxBitrateBps;
 using broadify::helper::recorderMinFreeDiskBytes;
+using broadify::helper::recorderStopFreeDiskBytes;
+using broadify::helper::kRecorderMinStopFreeDiskBytes;
+using broadify::helper::kRecorderStopFreeDiskSeconds;
 using broadify::helper::recorderVideoBitrateBps;
 using broadify::helper::recorderVideoDataRateBps;
 
@@ -187,6 +191,33 @@ int main() {
                "HEVC 4K30 needs about 2.0 GB");
   ok &= expect(recorderMinFreeDiskBytes(RecordingCodec::ProRes422Hq, 3840, 2160, 30) == 33'000'000'000ull,
                "ProRes 422 HQ 4K30 needs 33 GB");
+
+  // Stop-writing floor while recording: 30 s at the expected data rate, at
+  // least 256 MiB, at most half the start floor.
+  ok &= expect(kRecorderStopFreeDiskSeconds == 30, "stop floor is 30 seconds");
+  ok &= expect(kRecorderMinStopFreeDiskBytes == 268'435'456ull, "stop floor is at least 256 MiB");
+  ok &= expect(recorderStopFreeDiskBytes(RecordingCodec::H264, 1920, 1080, 30) == 268'435'456ull,
+               "H.264 1080p30 stops below 256 MiB (30 s would be 82 MB)");
+  ok &= expect(recorderStopFreeDiskBytes(RecordingCodec::ProRes422Hq, 1920, 1080, 30) == 825'000'000ull,
+               "ProRes 422 HQ 1080p30 stops below 0.8 GB");
+  ok &= expect(recorderStopFreeDiskBytes(RecordingCodec::H264, 3840, 2160, 30) == 326'592'000ull,
+               "H.264 4K30 stops below 0.3 GB");
+  ok &= expect(recorderStopFreeDiskBytes(RecordingCodec::ProRes422Hq, 3840, 2160, 30) == 3'300'000'000ull,
+               "ProRes 422 HQ 4K30 stops below 3.3 GB");
+  ok &= expect(recorderStopFreeDiskBytes(RecordingCodec::Hevc, 1280, 720, 25) == 90'720'000ull,
+               "HEVC 720p25 stops below half its 181 MB start floor");
+  for (const RecordingCodec codec :
+       {RecordingCodec::H264, RecordingCodec::Hevc, RecordingCodec::ProRes422Lt,
+        RecordingCodec::ProRes422, RecordingCodec::ProRes422Hq}) {
+    for (const auto &[width, height, fps] :
+         {std::tuple<uint32_t, uint32_t, uint32_t>{1280, 720, 25},
+          {1920, 1080, 30}, {1080, 1920, 30}, {1920, 1080, 60}, {3840, 2160, 25},
+          {3840, 2160, 30}}) {
+      ok &= expect(recorderStopFreeDiskBytes(codec, width, height, fps) <
+                       recorderMinFreeDiskBytes(codec, width, height, fps),
+                   "a recording that may start does not stop at once");
+    }
+  }
 
   if (!ok) {
     return 1;
