@@ -16,6 +16,7 @@ using broadify::meeting::CaptureFormatCandidate;
 using broadify::meeting::CaptureFormatMatch;
 using broadify::meeting::CaptureFormatSelection;
 using broadify::meeting::CaptureFormatTarget;
+using broadify::meeting::cameraUhdFrameRates;
 using broadify::meeting::captureFormatMatchName;
 using broadify::meeting::kFpsTolerance;
 using broadify::meeting::selectCaptureFormat;
@@ -436,6 +437,48 @@ int main() {
         selectCaptureFormat(camLinkFormats(), {1920, 1080, 0.0});
     ok &= expect(selection.match == CaptureFormatMatch::None,
                  ("zero target fps yields none: " + describe(selection)).c_str());
+  }
+
+  // 4K frame rates for the camera list (ADR-0010, addendum "4K nur ohne
+  // Keying"): the program rates a camera delivers at 3840x2160 or more.
+  {
+    using Rates = std::vector<uint32_t>;
+    // A 4K60 USB camera with one continuous range per format.
+    ok &= expect(cameraUhdFrameRates({
+                     candidate(1920, 1080, "420v", {{1.0, 60.0}}),
+                     candidate(3840, 2160, "420v", {{1.0, 60.0}}),
+                 }) == Rates({25u, 30u, 50u, 60u}),
+                 "4K60 camera delivers every program rate in 4K");
+    // The Cam Link 4K: discrete 25 / 30.00003 / 50 / 60.00024, within the
+    // selection's tolerance.
+    ok &= expect(cameraUhdFrameRates(camLinkFormats()) == Rates({25u, 30u, 50u, 60u}),
+                 "Cam Link 4K float noise counts as the nominal rates");
+    // A 4K30 capture card that reports 30 with float noise and 25.
+    ok &= expect(cameraUhdFrameRates({
+                     candidate(1920, 1080, "420v", {{25.0, 25.0}, {30.0, 60.0}}),
+                     candidate(3840, 2160, "420v",
+                               {{25.0, 25.0}, {30.00003000003, 30.00003000003}}),
+                 }) == Rates({25u, 30u}),
+                 "4K30 card: 50/60 only below 4K do not count");
+    // 29.97 is outside the tolerance, as in the selection.
+    ok &= expect(cameraUhdFrameRates({candidate(3840, 2160, "420v",
+                                                {{29.97002997, 29.97002997}})})
+                     .empty(),
+                 "29.97 in 4K is not 30");
+    // A DCI 4K mode counts (at least 3840x2160); a 1440p mode does not.
+    ok &= expect(cameraUhdFrameRates({candidate(4096, 2160, "420v", {{24.0, 30.0}})}) ==
+                     Rates({25u, 30u}),
+                 "4096x2160 counts as 4K");
+    ok &= expect(cameraUhdFrameRates({candidate(2560, 1440, "420v", {{1.0, 60.0}}),
+                                      candidate(3840, 1600, "420v", {{1.0, 60.0}})})
+                     .empty(),
+                 "modes smaller than 3840x2160 in either edge do not count");
+    // A 1080p-only camera (built-in FaceTime HD) and an empty list.
+    ok &= expect(cameraUhdFrameRates({candidate(1280, 720, "420v", {{1.0, 30.0}}),
+                                      candidate(1920, 1080, "420v", {{1.0, 30.0}})})
+                     .empty(),
+                 "a 1080p camera has no 4K rates");
+    ok &= expect(cameraUhdFrameRates({}).empty(), "no formats, no 4K rates");
   }
 
   ok &= expect(std::string(captureFormatMatchName(CaptureFormatMatch::Exact)) == "exact" &&

@@ -457,6 +457,10 @@ class AvFoundationCameraSource final : public CameraSource {
                                    info.label.find("iPhone") != std::string::npos;
         info.available = true;
         info.active = isRunning() && activeCameraIndex() == info.cameraIndex;
+        // Read-only property access (ADR-0010, addendum "4K nur ohne
+        // Keying"): no capture session, no lockForConfiguration, no
+        // activeFormat change, so a running camera is left alone.
+        info.uhdFps = cameraUhdFrameRates(captureFormatCandidates(device.formats));
         cameras.push_back(info);
       }
       setError("", "authorized");
@@ -922,11 +926,21 @@ class AvFoundationCameraSource final : public CameraSource {
       return nullptr;
     }
     [session addInput:input];
-    AVCaptureSessionPreset requestedPreset =
-        width <= 1280u && height <= 720u ? AVCaptureSessionPreset1280x720
-                                         : AVCaptureSessionPreset1920x1080;
-    if ([session canSetSessionPreset:requestedPreset]) {
-      session.sessionPreset = requestedPreset;
+    // A 4K request (shorter edge of 2160 lines, ADR-0010 addendum "4K nur
+    // ohne Keying") asks for the 3840x2160 preset where the camera has it and
+    // for 1920x1080 otherwise. The activeFormat chosen below wins either way.
+    NSArray<AVCaptureSessionPreset> *requestedPresets =
+        width <= 1280u && height <= 720u
+            ? @[ AVCaptureSessionPreset1280x720 ]
+            : std::min(width, height) >= kUhdCaptureHeight
+                  ? @[ AVCaptureSessionPreset3840x2160,
+                       AVCaptureSessionPreset1920x1080 ]
+                  : @[ AVCaptureSessionPreset1920x1080 ];
+    for (AVCaptureSessionPreset requestedPreset in requestedPresets) {
+      if ([session canSetSessionPreset:requestedPreset]) {
+        session.sessionPreset = requestedPreset;
+        break;
+      }
     }
     // Device format + frame rate: after addInput and after the preset (see
     // applyCaptureFormat). The former order (configure before addInput, preset

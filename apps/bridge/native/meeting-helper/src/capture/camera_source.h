@@ -24,6 +24,10 @@ struct CameraInfo {
   bool continuityCandidate = false;
   bool available = true;
   bool active = false;
+  // Program frame rates the camera delivers in 4K (cameraUhdFrameRates),
+  // ascending; empty = no 4K mode. Unset on backends that do not read the
+  // device formats (Windows, stub): `uhd_fps` is then left out of the JSON.
+  std::optional<std::vector<uint32_t>> uhdFps;
 };
 
 // Capture format of the program camera: what the device reports as active

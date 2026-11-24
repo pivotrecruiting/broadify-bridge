@@ -262,6 +262,27 @@ std::string sendRpc(const std::string &endpoint, const std::string &request) {
 
 int main() {
   {
+    // Camera list entry: uhd_fps (ADR-0010, addendum "4K nur ohne Keying")
+    // is written where the backend read the device formats - a list, empty
+    // for a camera without 4K - and left out where it did not.
+    CameraInfo camera;
+    camera.cameraIndex = 0;
+    camera.label = "Camera";
+    if (contains(broadify::meeting::cameraToJson(camera), "uhd_fps")) {
+      fail("camera without read formats must not carry uhd_fps");
+    }
+    camera.uhdFps = std::vector<uint32_t>{};
+    if (!contains(broadify::meeting::cameraToJson(camera),
+                  ",\"active\":false,\"uhd_fps\":[]}")) {
+      fail("camera without 4K must report an empty uhd_fps");
+    }
+    camera.uhdFps = std::vector<uint32_t>{25u, 30u, 60u};
+    if (!contains(broadify::meeting::cameraToJson(camera),
+                  ",\"uhd_fps\":[25,30,60]}")) {
+      fail("camera with 4K must list its uhd_fps");
+    }
+  }
+  {
     // Recording status: the audio counters are additive and optional. A
     // recorder that fills them (Windows) serializes numbers, one that does
     // not (macOS, stub) serializes null so the keys are always present.

@@ -19,7 +19,15 @@ std::string cameraToJson(const CameraInfo &camera) {
       << ",\"is_virtual_camera_candidate\":" << (camera.virtualCandidate ? "true" : "false")
       << ",\"is_continuity_camera_candidate\":" << (camera.continuityCandidate ? "true" : "false")
       << ",\"available\":" << (camera.available ? "true" : "false")
-      << ",\"active\":" << (camera.active ? "true" : "false") << "}";
+      << ",\"active\":" << (camera.active ? "true" : "false");
+  if (camera.uhdFps) {
+    out << ",\"uhd_fps\":[";
+    for (size_t i = 0; i < camera.uhdFps->size(); ++i) {
+      out << (i > 0 ? "," : "") << (*camera.uhdFps)[i];
+    }
+    out << "]";
+  }
+  out << "}";
   return out.str();
 }
 
