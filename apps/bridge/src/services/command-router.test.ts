@@ -294,6 +294,7 @@ describe("command-router", () => {
             },
             // No platform address in this test's bridge context.
             recording_upload: false,
+            graphics_format_guard: true,
           },
         }),
       });
