@@ -180,12 +180,31 @@ std::string keyerConfigSignature(const MeetingState &state) {
   return signature.str();
 }
 
-int resolveCameraIndex(CameraSource &camera, const std::string &stableKey,
+// The camera list of one RPC, enumerated on first use and at most once: an
+// enumeration is a device query (on macOS it can reach the camera permission
+// check), and connection flows of other clients repeat camera.start often.
+class CameraListOnce {
+ public:
+  explicit CameraListOnce(CameraSource &camera) : camera_(camera) {}
+
+  const std::vector<CameraInfo> &get() {
+    if (!cameras_) {
+      cameras_ = camera_.listCameras();
+    }
+    return *cameras_;
+  }
+
+ private:
+  CameraSource &camera_;
+  std::optional<std::vector<CameraInfo>> cameras_;
+};
+
+int resolveCameraIndex(CameraListOnce &listed, const std::string &stableKey,
                        int fallbackIndex) {
   if (stableKey.empty()) {
     return fallbackIndex;
   }
-  const std::vector<CameraInfo> cameras = camera.listCameras();
+  const std::vector<CameraInfo> &cameras = listed.get();
   const auto match = std::find_if(
       cameras.begin(), cameras.end(), [&stableKey](const CameraInfo &info) {
         return info.stableKey == stableKey || info.cameraId == stableKey;
@@ -193,8 +212,8 @@ int resolveCameraIndex(CameraSource &camera, const std::string &stableKey,
   return match == cameras.end() ? -1 : match->cameraIndex;
 }
 
-bool activeCameraMatches(CameraSource &camera, const std::string &stableKey,
-                         int cameraIndex) {
+bool activeCameraMatches(CameraSource &camera, CameraListOnce &listed,
+                         const std::string &stableKey, int cameraIndex) {
   if (!camera.isRunning()) {
     return false;
   }
@@ -215,7 +234,7 @@ bool activeCameraMatches(CameraSource &camera, const std::string &stableKey,
   if (stableKey.empty()) {
     return activeIndex == cameraIndex;
   }
-  const std::vector<CameraInfo> cameras = camera.listCameras();
+  const std::vector<CameraInfo> &cameras = listed.get();
   const auto match = std::find_if(
       cameras.begin(), cameras.end(), [activeIndex](const CameraInfo &info) {
         return info.cameraIndex == activeIndex;
@@ -297,6 +316,21 @@ void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &pla
   state.programCameraPlan = plan;
 }
 
+// The reason each camera of an open set gives on its own (its own plan), for
+// the status of whichever camera is in the program: a conference set is
+// opened at one size, planned for its first camera, and a 1080p-only camera
+// cut to the program after a 4K one has `camera_size`, not `device`.
+void rememberCameraPlanReasons(MeetingState &state, const Options &options,
+                               const std::vector<CameraInfo> &cameras,
+                               const std::vector<int> &indices) {
+  std::map<int, CameraUpscaleReason> reasons;
+  for (const int index : indices) {
+    reasons[index] = planProgramCamera(state, options, cameras, index).reason;
+  }
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.cameraPlanReasonByIndex = std::move(reasons);
+}
+
 // Whether the program camera was opened with another size than `plan` asks
 // for (nothing to compare before the first plan).
 bool programCameraPlanChanges(MeetingState &state, const CameraCapturePlan &plan) {
@@ -309,16 +343,26 @@ bool programCameraPlanChanges(MeetingState &state, const CameraCapturePlan &plan
 // Opens the cameras that are open again in the size of `plan`, program camera
 // first so it stays the program feed. The backend's reopen where it has one
 // (Windows), a fresh start of the same set otherwise (macOS).
-bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
-                           const CameraCapturePlan &plan, uint32_t fps) {
+// The open cameras, program camera first (it stays the program feed of a
+// fresh startSet).
+std::vector<int> openCamerasProgramFirst(CameraSource &camera) {
   std::vector<int> openSet = camera.activeCameraSet();
-  if (openSet.empty()) {
-    return false;
-  }
   const auto program =
       std::find(openSet.begin(), openSet.end(), camera.activeCameraIndex());
   if (program != openSet.end()) {
     std::rotate(openSet.begin(), program, program + 1);
+  }
+  return openSet;
+}
+
+// Opens `openSet` (program camera first) in the size of `plan`: the
+// backend's reopen where it has one (Windows), a fresh start of the set
+// otherwise (macOS, which stops the set first).
+bool reopenCameraSetWithPlan(CameraSource &camera, MeetingState &state,
+                             const std::vector<int> &openSet,
+                             const CameraCapturePlan &plan, uint32_t fps) {
+  if (openSet.empty()) {
+    return false;
   }
   const bool reopened = camera.reopen(plan.width, plan.height, fps) ||
                         camera.startSet(openSet, plan.width, plan.height, fps);
@@ -333,6 +377,12 @@ bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
     rememberProgramCameraPlan(state, plan);
   }
   return reopened;
+}
+
+bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
+                           const CameraCapturePlan &plan, uint32_t fps) {
+  return reopenCameraSetWithPlan(camera, state, openCamerasProgramFirst(camera),
+                                 plan, fps);
 }
 
 // camera_format of state.get with how the program draws it; caller holds
@@ -350,6 +400,13 @@ std::optional<CameraCaptureFormat> programCaptureFormatLocked(
     input.programHeight = options.height;
     input.programFps = options.fps;
     plan = planCameraCapture(input);
+  }
+  // Another camera of the set in the program: its own reason first (the set
+  // was planned for the first camera).
+  const auto ownReason = state.cameraPlanReasonByIndex.find(state.activeCameraIndex);
+  if (ownReason != state.cameraPlanReasonByIndex.end() &&
+      ownReason->second != CameraUpscaleReason::None) {
+    plan.reason = ownReason->second;
   }
   const auto rotationEntry = state.cameraRotationByIndex.find(state.activeCameraIndex);
   const uint32_t rotation =
@@ -791,8 +848,9 @@ std::string handleRpc(const std::string &line,
 
   if (method == "camera.select") {
     const std::string stableKey = extractStringField(line, "stable_key");
+    CameraListOnce listed(camera);
     const int cameraIndex = resolveCameraIndex(
-        camera, stableKey, extractIntField(line, "camera_index", 0));
+        listed, stableKey, extractIntField(line, "camera_index", 0));
     if (cameraIndex < 0) {
       return errorResponse(id, "camera_select_failed",
                            "Requested camera stable_key is not available.");
@@ -806,8 +864,9 @@ std::string handleRpc(const std::string &line,
 
   if (method == "camera.start") {
     const std::string stableKey = extractStringField(line, "stable_key");
+    CameraListOnce listed(camera);
     int cameraIndex = resolveCameraIndex(
-        camera, stableKey, extractIntField(line, "camera_index", camera.activeCameraIndex()));
+        listed, stableKey, extractIntField(line, "camera_index", camera.activeCameraIndex()));
     if (cameraIndex < 0 && stableKey.empty()) {
       // Defensive fallback for an index-less start: a fresh machine's setup
       // page can issue camera.start before any camera is selected
@@ -816,7 +875,7 @@ std::string handleRpc(const std::string &line,
       // most machines) instead of camera_start_failed. A concrete stable_key
       // that does not resolve is still a hard error (below) — never silently
       // open a different camera than the one that was asked for.
-      const std::vector<CameraInfo> cameras = camera.listCameras();
+      const std::vector<CameraInfo> &cameras = listed.get();
       const auto firstAvailable = std::find_if(
           cameras.begin(), cameras.end(),
           [](const CameraInfo &info) { return info.available; });
@@ -836,23 +895,23 @@ std::string handleRpc(const std::string &line,
       std::lock_guard<std::mutex> lock(state.mutex);
       cameraStalled = state.cameraStalled;
     }
-    // Capture size from the plan (planCameraCapture): the program size in
-    // landscape; in portrait 1920x1080, or 3840x2160 from an upright camera
-    // with 4K at the program rate where the host allows it.
-    const std::vector<CameraInfo> cameras = camera.listCameras();
-    const CameraCapturePlan plan =
-        planProgramCamera(state, options, cameras, cameraIndex);
-    if (!cameraStalled && activeCameraMatches(camera, stableKey, cameraIndex)) {
+    if (!cameraStalled && activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
       // Same camera again: no reopen (connection flows of other clients
-      // start it repeatedly). `recapture` (e.g. "Restart camera" after keying
-      // was turned off) opens it again when the plan asks for another size.
-      if (extractBoolField(line, "recapture", false) &&
-          programCameraPlanChanges(state, plan)) {
-        if (!reopenCamerasWithPlan(camera, state, plan, options.fps)) {
-          return errorResponse(id, "camera_start_failed", camera.lastError());
+      // start it repeatedly), and no enumeration for the plan either.
+      // `recapture` (e.g. "Restart camera" after keying was turned off) opens
+      // it again when the plan asks for another size.
+      if (extractBoolField(line, "recapture", false)) {
+        const CameraCapturePlan plan =
+            planProgramCamera(state, options, listed.get(), cameraIndex);
+        if (programCameraPlanChanges(state, plan)) {
+          if (!reopenCamerasWithPlan(camera, state, plan, options.fps)) {
+            return errorResponse(id, "camera_start_failed", camera.lastError());
+          }
+          rememberCameraPlanReasons(state, options, listed.get(),
+                                    camera.activeCameraSet());
+          refreshCameraRotationIndex(state, listed.get());
+          return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
         }
-        refreshCameraRotationIndex(state, cameras);
-        return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
       }
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = true;
@@ -860,9 +919,16 @@ std::string handleRpc(const std::string &line,
       state.cameraStalled = false;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
+    // Capture size from the plan (planCameraCapture): the program size in
+    // landscape; in portrait 1920x1080, or 3840x2160 from an upright camera
+    // with 4K at the program rate where the host allows it.
+    const std::vector<CameraInfo> &cameras = listed.get();
+    const CameraCapturePlan plan =
+        planProgramCamera(state, options, cameras, cameraIndex);
     const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
     if (started) {
       rememberProgramCameraPlan(state, plan);
+      rememberCameraPlanReasons(state, options, cameras, {cameraIndex});
       refreshCameraRotationIndex(state, cameras);
     }
     {
@@ -931,10 +997,15 @@ std::string handleRpc(const std::string &line,
       }
       markProgramDirty(state);
     }
-    const std::vector<CameraInfo> cameras = camera.listCameras();
-    refreshCameraRotationIndex(state, cameras);
     bool reopened = false;
+    // Without a running camera only the map changes: the bridge replays every
+    // stored rotation into a new helper before it reports it running, and an
+    // enumeration there could wait on the camera permission prompt (macOS,
+    // not yet determined). Every camera start rebuilds the index map.
     if (camera.isRunning()) {
+      const std::vector<CameraInfo> cameras = camera.listCameras();
+      refreshCameraRotationIndex(state, cameras);
+      rememberCameraPlanReasons(state, options, cameras, camera.activeCameraSet());
       const CameraInfo *program = findCameraByIndex(cameras, camera.activeCameraIndex());
       if (program != nullptr &&
           (program->stableKey == stableKey || program->cameraId == stableKey)) {
@@ -1129,6 +1200,7 @@ std::string handleRpc(const std::string &line,
   // "camera_indices":[0,1,2] — the first becomes the program feed. The others
   // stay running so program_select can cut between them with no reopen.
   if (method == "camera.open_set") {
+    CameraListOnce listed(camera);
     std::vector<int> indices;
     const std::string key = "\"camera_indices\"";
     const size_t keyPos = line.find(key);
@@ -1161,7 +1233,7 @@ std::string handleRpc(const std::string &line,
       for (size_t i = 0; i < stableKeys.size(); ++i) {
         const int fallback =
             i < indices.size() ? indices[i] : -1;
-        const int index = resolveCameraIndex(camera, stableKeys[i], fallback);
+        const int index = resolveCameraIndex(listed, stableKeys[i], fallback);
         if (index >= 0) {
           resolved.push_back(index);
         }
@@ -1169,12 +1241,13 @@ std::string handleRpc(const std::string &line,
       indices = std::move(resolved);
     }
     // One size for the whole set, planned for the program camera (the first).
-    const std::vector<CameraInfo> cameras = camera.listCameras();
+    const std::vector<CameraInfo> &cameras = listed.get();
     const CameraCapturePlan plan = planProgramCamera(
         state, options, cameras, indices.empty() ? -1 : indices.front());
     const bool started = camera.startSet(indices, plan.width, plan.height, options.fps);
     if (started) {
       rememberProgramCameraPlan(state, plan);
+      rememberCameraPlanReasons(state, options, cameras, indices);
       refreshCameraRotationIndex(state, cameras);
     }
     {
@@ -1205,8 +1278,9 @@ std::string handleRpc(const std::string &line,
   // Conference: cut the program feed to an already-open camera (seamless).
   if (method == "camera.program_select") {
     const std::string stableKey = extractStringField(line, "stable_key");
+    CameraListOnce listed(camera);
     const int cameraIndex =
-        resolveCameraIndex(camera, stableKey, extractIntField(line, "camera_index", 0));
+        resolveCameraIndex(listed, stableKey, extractIntField(line, "camera_index", 0));
     if (cameraIndex < 0) {
       return errorResponse(id, "camera_program_select_failed",
                            "Requested camera stable_key is not available.");
@@ -1295,7 +1369,30 @@ std::string handleRpc(const std::string &line,
         lowers = state.programCameraPlanned &&
                  keyedPlan.height < state.programCameraPlan.height;
       }
-      if (lowers && reopenCamerasWithPlan(camera, state, keyedPlan, options.fps)) {
+      if (lowers) {
+        CameraCapturePlan runningPlan;
+        {
+          std::lock_guard<std::mutex> lock(state.mutex);
+          runningPlan = state.programCameraPlan;
+        }
+        const std::vector<int> openSet = openCamerasProgramFirst(camera);
+        if (!reopenCameraSetWithPlan(camera, state, openSet, keyedPlan, options.fps)) {
+          // The set could not be opened at 1080p (macOS stops it first).
+          // Keying stays off and the same cameras go back to the size they
+          // ran at; the caller gets an error instead of `ok` over a dark
+          // camera.
+          const std::string reopenError = camera.lastError();
+          const bool restored = reopenCameraSetWithPlan(camera, state, openSet,
+                                                        runningPlan, options.fps);
+          // Not restored: the state says the camera is off (cameraRunning
+          // false), the web app offers to start it again.
+          return errorResponse(
+              id, "camera_reopen_failed",
+              "The camera could not be opened at 1080p for keying" +
+                  std::string(restored ? "; it runs at its former size again"
+                                       : " and is off") +
+                  (reopenError.empty() ? std::string(".") : ": " + reopenError));
+        }
         cameraReopened = true;
         emitHelperEvent("{\"type\":\"camera_capture_lowered\",\"reason\":\"keyer\"}");
       }

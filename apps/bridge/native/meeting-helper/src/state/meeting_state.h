@@ -97,6 +97,10 @@ struct MeetingState {
   // reopen for the size to ask for again.
   bool programCameraPlanned = false;
   CameraCapturePlan programCameraPlan;
+  // The reason each camera of the open set gives on its own plan, by camera
+  // index (rememberCameraPlanReasons): state.get names it for the camera in
+  // the program; the requested size stays the one the set was opened at.
+  std::map<int, CameraUpscaleReason> cameraPlanReasonByIndex;
   bool cameraRunning = false;
   bool cameraStalled = false;
   int activeCameraIndex = -1;
