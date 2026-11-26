@@ -171,21 +171,38 @@ let graphicsOutputsQueue: Promise<void> = Promise.resolve();
 let requestedGraphicsPlaneSize: { width: number; height: number } | null = null;
 
 /**
- * Meeting graphics plane size for a requested format. The native compositor
- * cover-scales each plane onto the canvas, so a plane in the other orientation
- * would lose most of its picture (a 1920x1080 plane on a 1080x1920 canvas
- * keeps ~32% of its width). When the orientation of the request differs from
- * the running engine, the planes take the engine geometry instead; requests in
- * the engine's orientation pass through unchanged.
+ * Meeting graphics plane format for a `meeting_graphics_configure_outputs`
+ * request (ADR-0010, addendum 2026-11-26). While the engine runs the planes
+ * always take its width, height and frame rate: the native compositor
+ * cover-scales each plane onto the canvas, so a plane in the other
+ * orientation would lose most of its picture (a 1920x1080 plane on a
+ * 1080x1920 canvas keeps ~32% of its width), and a client with a stale
+ * program format of the same orientation (1920x1080 on a 3840x2160 program)
+ * would shrink the planes to a quarter. Planes and program have the same
+ * size in every format the web app starts (1080p, portrait, 4K). Without a
+ * running engine the request applies.
  */
-function resolveMeetingGraphicsPlaneSize(
-  requested: { width: number; height: number },
-  engine: { width: number; height: number } | null,
-): { width: number; height: number } {
-  if (engine && isPortraitGeometry(requested) !== isPortraitGeometry(engine)) {
-    return { width: engine.width, height: engine.height };
+function resolveMeetingGraphicsPlaneFormat(
+  requested: MeetingProgramFormatT,
+  engine: MeetingProgramFormatT | null,
+): MeetingProgramFormatT {
+  if (engine) {
+    return { width: engine.width, height: engine.height, fps: engine.fps };
   }
-  return { width: requested.width, height: requested.height };
+  return { width: requested.width, height: requested.height, fps: requested.fps };
+}
+
+/**
+ * Plane format the engine start pre-warms the graphics renderers with: the
+ * program itself, which is what `meeting_graphics_configure_outputs`
+ * configures while the engine runs (`resolveMeetingGraphicsPlaneFormat`), so
+ * the web app's later call is a cache hit and the renderers never start cold
+ * a second time.
+ */
+function resolveMeetingGraphicsPrewarmFormat(
+  program: MeetingProgramFormatT,
+): MeetingProgramFormatT {
+  return resolveMeetingGraphicsPlaneFormat(program, program);
 }
 
 /**
@@ -693,23 +710,19 @@ export async function handleMeetingCommand(
       // Pre-warm the graphics renderers in the background: the Electron
       // processes take seconds to spawn, and doing it now means toggling a
       // background later only costs a layer send instead of a cold start.
-      // Format must match what the web app sends (the plane size of
-      // MEETING_GRAPHICS_FORMAT at the program's frame rate) so the later
-      // configure call is a cache hit. A portrait engine pre-warms the planes
-      // at its own canvas size instead.
+      // The planes are pre-warmed at the program format, which is what any
+      // later configure call resolves to while the engine runs, so that call
+      // is a cache hit (resolveMeetingGraphicsPrewarmFormat).
       // Auto-arm the virtual camera with the engine so "Broadify Camera"
       // exists in Teams/Zoom without the live-test click. Fire-and-forget:
       // failures surface as meeting error events with the stable vcam codes
       // (W1) instead of failing the engine start.
       autoArmVirtualCamera();
-      const prewarmPlane = resolveMeetingGraphicsPlaneSize(
-        DEFAULT_MEETING_GRAPHICS_FORMAT,
-        requestedFormat,
-      );
+      const prewarmPlane = resolveMeetingGraphicsPrewarmFormat(requestedFormat);
       configureMeetingGraphicsOutputs(
         prewarmPlane.width,
         prewarmPlane.height,
-        requestedFormat.fps,
+        prewarmPlane.fps,
       ).completion.catch((error: unknown) => {
         console.warn(
           `[meeting] graphics renderer pre-warm failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -1271,15 +1284,16 @@ export async function handleMeetingCommand(
       const {
         width: requestedWidth = 1280,
         height: requestedHeight = 720,
-        fps = 30,
+        fps: requestedFps = 30,
       } = parseRelayPayload(
         MeetingGraphicsConfigureOutputsSchema,
         payload ?? {},
         "Invalid payload for meeting_graphics_configure_outputs",
       );
-      // The response reports the size that was actually configured.
-      const { width, height } = resolveMeetingGraphicsPlaneSize(
-        { width: requestedWidth, height: requestedHeight },
+      // The response reports the format that was actually configured: the
+      // running engine's, whatever a (possibly stale) client asked for.
+      const { width, height, fps } = resolveMeetingGraphicsPlaneFormat(
+        { width: requestedWidth, height: requestedHeight, fps: requestedFps },
         meetingHelperManager.getProgramFormat(),
       );
       const outputsConfiguration = configureMeetingGraphicsOutputs(width, height, fps);

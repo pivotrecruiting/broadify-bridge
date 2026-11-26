@@ -330,9 +330,21 @@ Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
   `meeting_program_format_unsupported`, `meeting_engine_restart_required`)
   aendert nichts: Engine, Aufnahme, Grafik-FrameBus, Renderer und
   Grafik-Ebenen bleiben, wie sie sind.
-- `meeting_graphics_configure_outputs` folgt der Engine-Geometrie, wenn die
-  Ausrichtung der Anfrage von der laufenden Engine abweicht; `data.width` /
-  `data.height` nennen die tatsaechlich konfigurierte Groesse.
+- `meeting_graphics_configure_outputs` folgt der laufenden Engine (ADR-0010,
+  Nachtrag 2026-11-26): Laeuft sie, nehmen beide Grafik-Ebenen immer Breite,
+  Hoehe und Bildrate von `program_format`, egal was die Anfrage sagt (ein
+  Client mit altem Format kann die Ebenen nicht mehr umstellen, auch nicht in
+  gleicher Ausrichtung, z. B. 1080p an einem 4K-Programm). Ohne laufende
+  Engine gilt die Anfrage. `data.width` / `data.height` / `data.fps` nennen
+  das tatsaechlich konfigurierte Format. Der Vorwaerm-Lauf beim Engine-Start
+  nutzt dasselbe Format.
+- `get_status.capabilities.meeting.graphics_format_guard` (`true` auf allen
+  Plattformen, fehlt auf aelteren Bridges): `graphics_send` mit
+  `rejectFormatMismatch: true` lehnt eine Meeting-Ebene, deren
+  `manifest.render` in Breite oder Hoehe vom laufenden `program_format`
+  abweicht, mit `errorCode` `graphics_program_format_mismatch` und `data`
+  `{ expected, got, plane }` ab (`GraphicsProgramFormatMismatchDataT`). Nur
+  Bildrate verschieden: keine Ablehnung. Details: `graphics-commands.md`.
 - `content_source.*`-Bruchteile beziehen sich im Hochformat auf die
   Hochformat-Buehne (Groesse der Grafik-Ebenen), im Querformat wie bisher auf
   `1920x1080`.
@@ -398,7 +410,8 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
     ],
     "upload_copy": false // boolean, reserviert fuer die Upload-Kopie eines ProRes-Masters; heute immer false
   },
-  "recording_upload": true // boolean, optional, seit Nov 2026 (ADR-0011); Bridge kann fertige H.264/HEVC-Aufnahmen zur Plattform hochladen
+  "recording_upload": true, // boolean, optional, seit Nov 2026 (ADR-0011); Bridge kann fertige H.264/HEVC-Aufnahmen zur Plattform hochladen
+  "graphics_format_guard": true // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
 }
 ```
 
