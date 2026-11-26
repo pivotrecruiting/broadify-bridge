@@ -1275,8 +1275,16 @@ std::string handleRpc(const std::string &line,
     // again at the plan's 1080p, then turns keying on. The picture stands
     // still for the reopen; a running recording repeats the last frame.
     bool cameraReopened = false;
-    if (hasField(line, "enabled") && extractBoolField(line, "enabled", false) &&
-        camera.isRunning()) {
+    bool cameraAboveKeyerSize = false;
+    {
+      // Only a camera opened above 1080 lines can need it; this keeps the
+      // device enumeration off every other (idempotent) keyer patch.
+      std::lock_guard<std::mutex> lock(state.mutex);
+      cameraAboveKeyerSize = state.programCameraPlanned &&
+                             state.programCameraPlan.height > 1080u;
+    }
+    if (cameraAboveKeyerSize && hasField(line, "enabled") &&
+        extractBoolField(line, "enabled", false) && camera.isRunning()) {
       const CameraCapturePlan keyedPlan = planProgramCamera(
           state, options, camera.listCameras(), camera.activeCameraIndex(), true);
       bool lowers = false;
