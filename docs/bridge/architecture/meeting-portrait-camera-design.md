@@ -223,6 +223,10 @@ Geprüft in dieser Reihenfolge, der erste zutreffende gilt:
 - Mehr je Kamerabild: rund 3,5 ms auf dem Programm-Thread, rund 0,6 ms auf dem Kamera-Thread. Bei 30 fps rund 105 ms
   je Sekunde. Speicherverkehr der Kamera rund 130 MB je Bild statt 33, bei 30 fps rund 4 GB/s zusätzlich (das
   1080p30-Programm braucht heute rund 3,7 GB/s; das 4K-Programm 14,6 GB/s).
+- Gemessen nach dem Review (2026-11-26, M1 Pro, Wanduhr über `renderProgramFrameMetal`, GPU-Takt nicht festgesetzt):
+  1080p-Kamera in einem 3840×2160-Programm (Faktor 2) mit Catmull-Rom und Schärfen rund 0,6 bis 3 ms mehr je Bild als
+  bilinear; Catmull-Rom und Schärfen bei 1080×1920 0,1 bis 0,4 ms mehr. Das 4K-Programm läuft bis 30 fps, das passt
+  ins Budget; es ist der Fall, für den der Skalierer gedacht ist (Vergrößern), deshalb bleibt er dort an.
 - Spätere Option (nicht v1, erst messen): Ohne Keying und ohne Sprecher-Layout ist nur der mittlere Streifen sichtbar;
   `replaceRegion` nur für 1215 der 3840 Spalten senkt den Upload auf rund 1 ms.
 - 4K-Kamerabild bei 50/60 fps (USB-Kamera mit 4K60): v1 nicht freigegeben (`program_fps`), erst nach Messung.
@@ -283,7 +287,11 @@ export type MeetingCameraRotationT = 0 | 90 | 180 | 270;
 Siehe 3.1: Im Hochformat fordert eine um 90°/270° gedrehte Kamera 1920×1080 an; gedreht sind das genau 1080×1920,
 Faktor 1,0, kein Neuberechnen der Bildpunkte (Catmull-Rom und bilinear sind an ganzzahligen Positionen exakt; der
 Skalierer wird bei Faktor 1 trotzdem umgangen). Mit 4K-Programm im Querformat und gedrehter Kamera bleibt die
-Anforderung 3840×2160 (Programmgröße).
+Anforderung 3840×2160 (Programmgröße). Nach dem Review bewusst so belassen: Die Drehung kostet dort 3,1 ms je Bild
+(p90 4,9 ms) auf dem Programm-Thread und einen zweiten 33-MB-Puffer, gezeigt wird eine 1215×2160-Säule mit Faktor
+0,5625 (Catmull-Rom ohne Vorfilter, leichtes Aliasing möglich). Eine 1080p-Anforderung bräuchte 1,125-faches
+Vergrößern und meldete dafür einen Grund (`camera_size`), der für eine 4K-Kamera falsch wäre; das 4K-Programm läuft bis
+30 fps, die Kosten passen. Erst nach dem Gerätetest neu entscheiden.
 
 ### 4.4 Querformat mit gedrehter Kamera: Säulen links und rechts
 
@@ -530,4 +538,50 @@ Entwurf:
   Dazu `compositor_camera_fit_test` (GPU und CPU über `renderProgramFrame`).
 - Keying an mit 4K-Kamerabild: geöffnet wird nur, wenn der Plan mit Keying kleiner ist als der laufende; die Antwort
   von `keyer.configure` trägt immer `camera_reopened` (true/false).
+
+### 13.1 Nachtrag nach dem Review (2026-11-26)
+
+- **Drehungen beim Helper-Start:** `camera.rotation.set` ohne laufende Kamera speichert nur die Karte und zählt keine
+  Kameras auf. Vorher listete jeder eingespielte Eintrag (bis 32) die Kameras, bevor die Bridge `running` meldete; unter
+  macOS kann das an der Kamera-Rückfrage hängen (`not_determined`, `DISPATCH_TIME_FOREVER`), also genau am Weg, den
+  `listCamerasWithPermissionGate` vermeidet. Jeder Kamerastart baut die Index-Karte ohnehin neu.
+- **Eine Aufzählung je RPC** (`CameraListOnce` im Control-Server): `camera.start` der laufenden Kamera ohne
+  `recapture` zählt per Index gar nicht, per `stable_key` einmal auf (vorher bis zu dreimal, einmal für einen Plan,
+  den der Kurzweg nie nutzte); `camera.open_set` einmal statt einmal je Schlüssel.
+- **Keying an, Senken scheitert:** `keyer.configure` antwortet `camera_reopen_failed`, lässt Keying aus und öffnet
+  dieselben Kameras in der vorherigen Größe wieder; die Meldung sagt, ob das gelang („runs at its former size again"
+  bzw. „and is off", dann meldet der Zustand die Kamera aus). Vorher kam `ok` mit `camera_reopened: false` über einer
+  dunklen Kamera.
+- **Absturz-Neustart:** Die Bridge spielt die Keyer-Einstellung vor den Kamera-Aufrufen ein; eine aufrecht montierte
+  4K-Kamera im Hochformat mit Keying öffnet so einmal in 1080p statt in 4K und gleich wieder in 1080p.
+- **Kein Schärfen beim gekeyten Sprecher:** `cameraSamplingFor(..., keyed)` gibt für den gekeyten Weg Catmull-Rom ohne
+  Schärfen (die Maske bleibt bilinear, Schärfen würde den echten Hintergrund der Kamera an der Haarkante steiler
+  machen, Halo-Gefahr). Bis zum Gerätetest so.
+- **Conference-Satz:** Der Satz öffnet weiter in einer Größe, geplant für die erste Kamera. `state.get` nennt aber den
+  Grund der Kamera im Programm aus ihrem eigenen Plan (`cameraPlanReasonByIndex`): Eine 1080p-Kamera, die nach einer
+  4K-Kamera ins Programm geschnitten wird, ist `camera_size`, nicht `device`. Eine gedrehte zweite Kamera in einem für
+  4K geplanten Satz wird weiter in 4K angefordert und gedreht (rund 3 ms je Bild); seltener Aufbau, nicht geändert.
+- **4K nur bei einer anderen Rate** (29,97, 59,94, 24): `CameraInfo.hasUhdMode` (nur intern, nicht im JSON), der Plan
+  nennt dann `camera_fps` statt `camera_size`. Die Web-App hat dafür den Satz `reason.camera_fps_other`.
+- **Metrik:** `camera_copy_ms` enthält die Drehung nicht mehr; sie steht in `keyer.get.metrics.camera_rotate_ms`
+  (-1, solange keine offene Kamera gedreht ist). Die Verdrahtung (Index-Karte, ein gemeinsamer Zwischenpuffer für
+  Programm- und PiP-Kamera, Tausch) ist als `cameraRotationForIndex` + `turnCameraFrameInPlace` in `util/frame_rotate`
+  getestet.
+- **Kamerapuffer unter macOS:** `handleSampleBuffer` schreibt jedes Bild in den Puffer des vorletzten Bilds
+  (`CameraFrameRecycler`) statt je Bild 33 MB (4K) neu anzulegen und zu nullen; rund 1 GB/s weniger frischer Speicher
+  bei 4K30.
+- **Drehung gespeichert, Neu-Öffnen gescheitert:** Die Bridge veröffentlicht den Zustand auch dann
+  (`camera_rotation_set`); die Web-App zeigt den gespeicherten Wert, liest die Kameraliste neu und sagt „gespeichert,
+  Kamera neu starten" statt „nicht gespeichert". Der Rotationsspeicher schreibt Änderungen nacheinander (zwei
+  gleichzeitige Drehungen behalten beide Einträge).
+- **Formatwächter beim Start:** Während ein Start läuft (Neustart eines Formatwechsels, Absturz-Neustart), prüft der
+  Wächter gegen das Format dieses Starts (`getPendingStart().format`); vorher ließ er in diesem Fenster alles durch.
+- **Auslieferung des Wächters ohne 4K:** Branch `fix/meeting-graphics-format-guard` (von `origin/dev` rc.25) trägt nur
+  Wächter, Ebenen-Regel, Start-Fenster und einen ADR-Nachtrag (Cherry-Picks mit aufgelösten Konflikten), damit der
+  zweite Schutz im nächsten RC kommen kann, ohne das 4K-Kamerabild mitzunehmen.
+- **Nicht geändert, bewusst:** Hochkant-Quellen, die selbst Hochformat liefern (Handy-Webcam 1080×1920), werden im
+  Querformat ebenfalls ganz gezeigt (`contain`) statt auf einen 1,78-fach vergrößerten Mittelstreifen beschnitten
+  (der Kopf fiele heraus); der D3D11-Shader behält die enge Randprüfung (dunkle Randzeile beim Vergrößern unter Windows,
+  wie in rc.25; ohne Windows-Gerät nicht prüfbar); die gemeinsamen Native-Dateien sind unter Windows nicht gebaut
+  (`pgm-windows-native.yml` baut sie beim Push).
 
