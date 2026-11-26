@@ -768,6 +768,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     )
     target_include_directories(compositor_background_render_test PRIVATE src)
     target_link_libraries(compositor_background_render_test PRIVATE helper_common
+      "-framework Accelerate"
       "-framework CoreGraphics"
       "-framework CoreVideo"
       "-framework Foundation"
@@ -779,6 +780,46 @@ if(MEETING_HELPER_BUILD_TESTS)
     set_tests_properties(compositor_background_render_cpu_test PROPERTIES
       ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0"
     )
+    # Camera fit through the production compositor (ADR-0010 addendum
+    # 2026-11-26): a turned camera in a landscape program is contained, the
+    # CPU path resamples an enlarged picture. GPU and CPU path, like above.
+    add_executable(compositor_camera_fit_test
+      tests/compositor_camera_fit_test.cpp
+      src/compose/background_image_cache.cpp
+      src/compose/compositor.cpp
+      src/compose/fitted_image.cpp
+      src/compose/media_page_cache.cpp
+      src/compose/metal_compositor.mm
+      src/compose/metal_device.mm
+    )
+    target_include_directories(compositor_camera_fit_test PRIVATE src)
+    target_link_libraries(compositor_camera_fit_test PRIVATE helper_common
+      "-framework Accelerate"
+      "-framework CoreGraphics"
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework ImageIO"
+      "-framework Metal"
+    )
+    add_test(NAME compositor_camera_fit_test COMMAND compositor_camera_fit_test)
+    add_test(NAME compositor_camera_fit_cpu_test COMMAND compositor_camera_fit_test)
+    set_tests_properties(compositor_camera_fit_cpu_test PROPERTIES
+      ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0"
+    )
+    # Catmull-Rom camera scaler and sharpening of the Metal compositor on a
+    # synthetic texture against a CPU reference (skips without Metal).
+    add_executable(metal_camera_scaler_test
+      tests/metal_camera_scaler_test.cpp
+      src/compose/metal_compositor.mm
+      src/compose/metal_device.mm
+    )
+    target_include_directories(metal_camera_scaler_test PRIVATE src)
+    target_link_libraries(metal_camera_scaler_test PRIVATE helper_common
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework Metal"
+    )
+    add_test(NAME metal_camera_scaler_test COMMAND metal_camera_scaler_test)
     # Regression for the program-stream pixel buffer overflow: drives the
     # production pool + RGBA->BGRA copy without WebRTC (run it under
     # -fsanitize=address to see the pre-fix write past the buffer).

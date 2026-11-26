@@ -14,12 +14,14 @@
 #include <cctype>
 #include <cstdint>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -753,6 +755,40 @@ void drawCamera(std::vector<uint8_t> &frame,
   const int maxX = std::min(static_cast<int>(width), rect.x + rect.width);
   const int maxY = std::min(static_cast<int>(height), rect.y + rect.height);
   const SourceRect source = coverSourceRect(cameraFrame->width, cameraFrame->height, rect.width, rect.height);
+#if defined(__APPLE__)
+  // CPU fallback (macOS without Metal): a scaled picture is resampled once
+  // with vImage (Lanczos, kvImageHighQualityResampling) to the target size
+  // and drawn 1:1, instead of nearest-neighbour per pixel (ADR-0010 addendum
+  // 2026-11-26). Same picture area and mirroring as the loop below.
+  if (source.width != static_cast<uint32_t>(rect.width) ||
+      source.height != static_cast<uint32_t>(rect.height)) {
+    thread_local std::vector<uint8_t> scaled;
+    scaled.resize(static_cast<size_t>(rect.width) * rect.height * 4u);
+    vImage_Buffer sourceBuffer;
+    sourceBuffer.data = const_cast<uint8_t *>(cameraFrame->rgba.data()) +
+        (static_cast<size_t>(source.y) * cameraFrame->width + source.x) * 4u;
+    sourceBuffer.width = source.width;
+    sourceBuffer.height = source.height;
+    sourceBuffer.rowBytes = static_cast<size_t>(cameraFrame->width) * 4u;
+    vImage_Buffer scaledBuffer;
+    scaledBuffer.data = scaled.data();
+    scaledBuffer.width = static_cast<vImagePixelCount>(rect.width);
+    scaledBuffer.height = static_cast<vImagePixelCount>(rect.height);
+    scaledBuffer.rowBytes = static_cast<size_t>(rect.width) * 4u;
+    if (vImageScale_ARGB8888(&sourceBuffer, &scaledBuffer, nullptr,
+                             kvImageHighQualityResampling) == kvImageNoError) {
+      for (int y = minY; y < maxY; ++y) {
+        const uint8_t *row = scaled.data() + static_cast<size_t>(y - rect.y) * rect.width * 4u;
+        for (int x = minX; x < maxX; ++x) {
+          const int dx = mirror ? rect.width - 1 - (x - rect.x) : x - rect.x;
+          const uint8_t *pixel = row + static_cast<size_t>(dx) * 4u;
+          blendPixel(frame, width, height, x, y, pixel[0], pixel[1], pixel[2], pixel[3]);
+        }
+      }
+      return;
+    }
+  }
+#endif
   for (int y = minY; y < maxY; ++y) {
     const uint32_t sy = std::min(
         cameraFrame->height - 1u,
@@ -1171,6 +1207,38 @@ MetalLayerMapping coverMapping(const VideoFrame &frame, uint32_t canvasWidth, ui
   return mapping;
 }
 
+// Mapping of the un-keyed camera picture onto the canvas: cover, or contain
+// for a portrait picture (camera mounted upright, turned back by the
+// pipeline) in a landscape program (cameraFitMode, ADR-0010 addendum
+// 2026-11-26). Outside the contained picture the shader's source-bounds
+// check leaves the program background standing.
+MetalLayerMapping cameraLayerMapping(const VideoFrame &frame, uint32_t canvasWidth,
+                                     uint32_t canvasHeight) {
+  if (cameraFitMode(frame.width, frame.height, canvasWidth, canvasHeight) !=
+      CameraFit::Contain) {
+    return coverMapping(frame, canvasWidth, canvasHeight);
+  }
+  const CameraContainRect rect =
+      cameraContainRect(frame.width, frame.height, canvasWidth, canvasHeight);
+  const double scaleX = static_cast<double>(frame.width) / std::max(1.0, rect.width);
+  const double scaleY = static_cast<double>(frame.height) / std::max(1.0, rect.height);
+  MetalLayerMapping mapping;
+  mapping.present = true;
+  mapping.scaleX = static_cast<float>(scaleX);
+  mapping.scaleY = static_cast<float>(scaleY);
+  mapping.biasX = static_cast<float>(-rect.x * scaleX - 0.5);
+  mapping.biasY = static_cast<float>(-rect.y * scaleY - 0.5);
+  mapping.mirrorConst = static_cast<float>(frame.width) - 1.0f;
+  return mapping;
+}
+
+// Scaler switches of the device A/B (read once per helper process).
+const CameraScalerSettings &cameraScalerSettings() {
+  static const CameraScalerSettings settings = parseCameraScalerSettings(
+      std::getenv("BROADIFY_MEETING_CAMERA_SCALER"),
+      std::getenv("BROADIFY_MEETING_CAMERA_SHARPEN"));
+  return settings;
+}
 
 // Inverse homography (dest px -> uv in [0,1]) for a projected quad whose
 // corners correspond to uv (0,0),(1,0),(1,1),(0,1). Same math as the CPU
@@ -1465,16 +1533,24 @@ bool tryRenderProgramFrameGpu(const Options &options,
         // camera instead of dropping the presenter entirely.
         plan.media.belowCamera = false;
         plan.cameraFrame = cameraFrame;
-        plan.camera = coverMapping(*cameraFrame, plan.width, plan.height);
+        plan.camera = cameraLayerMapping(*cameraFrame, plan.width, plan.height);
         plan.camera.keyed = false;
         plan.camera.mirror = snapshot.cameraRender.mirror;
       }
 #endif
     } else {
       plan.cameraFrame = cameraFrame;
-      plan.camera = coverMapping(*cameraFrame, plan.width, plan.height);
+      plan.camera = cameraLayerMapping(*cameraFrame, plan.width, plan.height);
       plan.camera.keyed = false;
       plan.camera.mirror = snapshot.cameraRender.mirror;
+    }
+    // Catmull-Rom while the picture is scaled, sharpening while enlarged
+    // (the source-pixels-per-program-pixel step is the inverse draw scale).
+    if (plan.camera.present && plan.camera.scaleX > 0.0f) {
+      const CameraSampling sampling = cameraSamplingFor(
+          1.0 / static_cast<double>(plan.camera.scaleX), cameraScalerSettings());
+      plan.cameraBicubic = sampling.bicubic;
+      plan.cameraSharpen = sampling.sharpen;
     }
   }
 
@@ -1640,11 +1716,25 @@ void renderProgramFrame(const Options &options,
     // whose plan sets media.belowCamera = keyedCameraFrame (KEY-01: the CPU
     // path used to skip fullscreen media entirely in this branch).
     if (snapshot.cameraRender.enabled) {
+      // A portrait picture (turned camera) in a landscape program is shown
+      // whole between columns of the background (cameraFitMode), like the
+      // GPU plan; everything else fills the frame.
+      Rect cameraRect = fullFrame;
+      if (cameraFrame != nullptr &&
+          cameraFitMode(cameraFrame->width, cameraFrame->height, options.width,
+                        options.height) == CameraFit::Contain) {
+        const CameraContainRect contain = cameraContainRect(
+            cameraFrame->width, cameraFrame->height, options.width, options.height);
+        cameraRect = Rect{static_cast<int>(std::lround(contain.x)),
+                          static_cast<int>(std::lround(contain.y)),
+                          std::max(1, static_cast<int>(std::lround(contain.width))),
+                          std::max(1, static_cast<int>(std::lround(contain.height)))};
+      }
       drawCamera(
           output,
           options.width,
           options.height,
-          fullFrame,
+          cameraRect,
           cameraFrame,
           snapshot.cameraRender.mirror);
     }
