@@ -3,6 +3,7 @@
 #include "capture/camera_source.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 
 namespace broadify::meeting {
@@ -40,6 +41,21 @@ inline bool cameraRotationSwapsEdges(CameraRotation rotation) {
 // other platform the scalar path.
 bool rotateRgbaFrame(const VideoFrame &in, CameraRotation rotation,
                      VideoFrame &out);
+
+// Rotation of the camera at `cameraIndex` from a degrees-by-index map
+// (MeetingState::cameraRotationByIndex as the pipeline copies it per tick);
+// None for a camera without an entry or with an invalid value.
+CameraRotation cameraRotationForIndex(
+    const std::map<int, uint32_t> &rotationByIndex, int cameraIndex);
+
+// The pipeline step for a freshly copied camera frame (program camera and
+// PiP camera alike): turns `frame` by `rotation` into `scratch` and swaps the
+// two, so `frame` holds the turned picture and `scratch` the former buffer,
+// which the next turn writes into (one scratch serves both cameras, and a
+// steady stream allocates nothing). False, with both untouched, when there is
+// nothing to turn.
+bool turnCameraFrameInPlace(VideoFrame &frame, CameraRotation rotation,
+                            VideoFrame &scratch);
 
 // Scalar reference of rotateRgbaFrame (32x32 tiles): `dst` must hold
 // width * height * 4 bytes. Exposed so the test compares both paths.

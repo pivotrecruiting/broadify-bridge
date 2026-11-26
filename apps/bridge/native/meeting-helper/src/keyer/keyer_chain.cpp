@@ -318,6 +318,7 @@ void updateMeetingKeyerStatus(MeetingState &state, const KeyerStatus &rawStatus)
   state.modelHashOk = status.modelHashOk;
   KeyerMetrics mergedMetrics = status.metrics;
   mergedMetrics.cameraCopyMs = state.keyerMetrics.cameraCopyMs;
+  mergedMetrics.cameraRotateMs = state.keyerMetrics.cameraRotateMs;
   mergedMetrics.cameraUploadMs = state.keyerMetrics.cameraUploadMs;
   mergedMetrics.frameOverheadMs = state.keyerMetrics.frameOverheadMs;
   mergedMetrics.budgetThresholdMs = state.keyerMetrics.budgetThresholdMs;

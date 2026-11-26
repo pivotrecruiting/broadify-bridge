@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
@@ -112,6 +113,24 @@ bool rotateRgbaFrame(const VideoFrame &in, CameraRotation rotation,
 #endif
   rotateRgbaPixelsScalar(in.rgba.data(), in.width, in.height, rotation,
                          out.rgba.data());
+  return true;
+}
+
+CameraRotation cameraRotationForIndex(
+    const std::map<int, uint32_t> &rotationByIndex, int cameraIndex) {
+  const auto entry = rotationByIndex.find(cameraIndex);
+  if (entry == rotationByIndex.end()) {
+    return CameraRotation::None;
+  }
+  return cameraRotationFromDegrees(entry->second).value_or(CameraRotation::None);
+}
+
+bool turnCameraFrameInPlace(VideoFrame &frame, CameraRotation rotation,
+                            VideoFrame &scratch) {
+  if (!rotateRgbaFrame(frame, rotation, scratch)) {
+    return false;
+  }
+  std::swap(frame, scratch);
   return true;
 }
 

@@ -788,11 +788,7 @@ struct PipelineRuntimeState {
 // Rotation of the camera at `cameraIndex` for this tick.
 CameraRotation runtimeCameraRotation(const PipelineRuntimeState &runtime,
                                      int cameraIndex) {
-  const auto entry = runtime.cameraRotationByIndex.find(cameraIndex);
-  if (entry == runtime.cameraRotationByIndex.end()) {
-    return CameraRotation::None;
-  }
-  return cameraRotationFromDegrees(entry->second).value_or(CameraRotation::None);
+  return cameraRotationForIndex(runtime.cameraRotationByIndex, cameraIndex);
 }
 
 bool hasActiveOutputConsumer(const PipelineRuntimeState &runtime) {
@@ -2148,6 +2144,8 @@ void runFramePipeline(const Options &options,
           : -1.0;
       previousProgramStartNs = programStartNs;
       const auto cameraCopyStart = std::chrono::steady_clock::now();
+      // Time spent turning program and PiP camera pictures in this tick.
+      double cameraRotateMs = 0.0;
       // Copy straight into latestCameraFrame: the intermediate local frame
       // cost an extra full-frame copy (~3.7 MB) per camera frame.
       const bool hasNewCameraFrame = runtime.cameraRunning &&
@@ -2160,11 +2158,14 @@ void runFramePipeline(const Options &options,
       if (hasNewCameraFrame) {
         // A camera mounted upright: turn its picture back once per new frame,
         // before keyer, compositor and every sink (ADR-0010 addendum
-        // 2026-11-26). The timestamp is carried over.
-        if (rotateRgbaFrame(latestCameraFrame,
-                            runtimeCameraRotation(runtime, camera.activeCameraIndex()),
-                            rotatedCameraScratch)) {
-          std::swap(latestCameraFrame, rotatedCameraScratch);
+        // 2026-11-26). The timestamp is carried over. Timed apart from the
+        // copy (camera_rotate_ms), so camera_copy_ms keeps its meaning.
+        const auto rotateStart = std::chrono::steady_clock::now();
+        if (turnCameraFrameInPlace(
+                latestCameraFrame,
+                runtimeCameraRotation(runtime, camera.activeCameraIndex()),
+                rotatedCameraScratch)) {
+          cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
         }
         lastCameraTimestampNs = latestCameraFrame.timestampNs;
         lastCameraFrameAt = programStart;
@@ -2253,11 +2254,14 @@ void runFramePipeline(const Options &options,
       if (pipActive) {
         const bool hasNewPipFrame = camera.copyLatestFrameFrom(
             runtime.pipCameraIndex, lastPipCameraTimestampNs, latestPipFrame);
-        if (hasNewPipFrame &&
-            rotateRgbaFrame(latestPipFrame,
-                            runtimeCameraRotation(runtime, runtime.pipCameraIndex),
-                            rotatedCameraScratch)) {
-          std::swap(latestPipFrame, rotatedCameraScratch);
+        if (hasNewPipFrame) {
+          const auto rotateStart = std::chrono::steady_clock::now();
+          if (turnCameraFrameInPlace(
+                  latestPipFrame,
+                  runtimeCameraRotation(runtime, runtime.pipCameraIndex),
+                  rotatedCameraScratch)) {
+            cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
+          }
         }
         if (!latestPipFrame.rgba.empty()) {
           lastPipCameraTimestampNs = latestPipFrame.timestampNs;
@@ -3801,7 +3805,8 @@ void runFramePipeline(const Options &options,
 
       const auto programEnd = std::chrono::steady_clock::now();
       const double programFrameMs = elapsedMs(programStart, programEnd);
-      const double cameraCopyMs = elapsedMs(cameraCopyStart, cameraCopyEnd);
+      const double cameraCopyMs =
+          std::max(0.0, elapsedMs(cameraCopyStart, cameraCopyEnd) - cameraRotateMs);
 #if defined(_WIN32)
       const double cameraUploadMs = d3d11CompositorCameraUploadMs();
       if (fusedInferenceRanThisFrame && fusedInferenceSessionRunMs > 0.0) {
@@ -3880,6 +3885,8 @@ void runFramePipeline(const Options &options,
         state.keyerMetrics.recorderMs = stageRecorderMs;
         state.keyerMetrics.previewDownscaleMs = lastPreviewDownscaleMs;
         state.keyerMetrics.cameraCopyMs = cameraCopyMs;
+        state.keyerMetrics.cameraRotateMs =
+            runtime.cameraRotationByIndex.empty() ? -1.0 : cameraRotateMs;
         state.keyerMetrics.programFps = programRate.value(programEnd);
         state.keyerMetrics.programFrameIntervalMs = programFrameIntervalMs;
 #if defined(_WIN32)

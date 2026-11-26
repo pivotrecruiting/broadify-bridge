@@ -418,6 +418,7 @@ std::string keyerMetricsJson(const KeyerMetrics &metrics) {
          << ",\"vcam_publish_dropped\":" << metrics.vcamPublishDropped
          << ",\"camera_texture_uploads\":" << metrics.cameraTextureUploads
          << ",\"staging_readback_depth\":" << metrics.stagingReadbackDepth
+         << ",\"camera_rotate_ms\":" << metricNumber(metrics.cameraRotateMs)
          << "}";
   return result.str();
 }

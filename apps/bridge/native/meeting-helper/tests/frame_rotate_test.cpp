@@ -7,14 +7,17 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <vector>
 
 using broadify::meeting::CameraRotation;
 using broadify::meeting::VideoFrame;
+using broadify::meeting::cameraRotationForIndex;
 using broadify::meeting::cameraRotationFromDegrees;
 using broadify::meeting::cameraRotationSwapsEdges;
 using broadify::meeting::rotateRgbaFrame;
 using broadify::meeting::rotateRgbaPixelsScalar;
+using broadify::meeting::turnCameraFrameInPlace;
 
 #define CHECK(expr)                                                     \
   do {                                                                  \
@@ -167,6 +170,54 @@ int main() {
     const uint8_t *data = out.rgba.data();
     CHECK(rotateRgbaFrame(in, CameraRotation::Clockwise270, out));
     CHECK(out.rgba.data() == data);
+  }
+
+  // Pipeline wiring: the rotation comes from the per-index map the pipeline
+  // copies each tick; unknown index or a stray value is no turn.
+  {
+    const std::map<int, uint32_t> byIndex = {{0, 90u}, {1, 270u}, {2, 45u}};
+    CHECK(cameraRotationForIndex(byIndex, 0) == CameraRotation::Clockwise90);
+    CHECK(cameraRotationForIndex(byIndex, 1) == CameraRotation::Clockwise270);
+    CHECK(cameraRotationForIndex(byIndex, 2) == CameraRotation::None);
+    CHECK(cameraRotationForIndex(byIndex, 3) == CameraRotation::None);
+    CHECK(cameraRotationForIndex({}, -1) == CameraRotation::None);
+
+    // Program camera (index 0) and PiP camera (index 1) share one scratch
+    // frame in a tick, as in the pipeline: each is turned in place by its own
+    // rotation, and the buffers circulate instead of being allocated.
+    const VideoFrame programIn = patternFrame(4u, 2u);
+    const VideoFrame pipIn = patternFrame(2u, 4u);  // same pixel count
+    VideoFrame program = programIn;
+    VideoFrame pip = pipIn;
+    VideoFrame scratch;
+    const uint8_t *programBuffer = program.rgba.data();
+    CHECK(turnCameraFrameInPlace(program, cameraRotationForIndex(byIndex, 0), scratch));
+    CHECK(program.width == 2u && program.height == 4u);
+    CHECK(program.timestampNs == programIn.timestampNs);
+    CHECK(pixelAt(program, 0, 0) == pixelId(0, 1) && pixelAt(program, 1, 0) == pixelId(0, 0));
+    CHECK(scratch.rgba.data() == programBuffer);  // the former buffer is the next scratch
+    const uint8_t *pipBuffer = pip.rgba.data();
+    CHECK(turnCameraFrameInPlace(pip, cameraRotationForIndex(byIndex, 1), scratch));
+    CHECK(pip.width == 4u && pip.height == 2u);
+    CHECK(pip.rgba.data() == programBuffer);      // written into the shared scratch
+    CHECK(scratch.rgba.data() == pipBuffer);
+    for (uint32_t oy = 0; oy < pip.height; ++oy) {
+      for (uint32_t ox = 0; ox < pip.width; ++ox) {
+        uint32_t sx = 0;
+        uint32_t sy = 0;
+        expectedSource(CameraRotation::Clockwise270, 2u, 4u, ox, oy, sx, sy);
+        CHECK(pixelAt(pip, ox, oy) == pixelId(sx, sy));
+      }
+    }
+    // The program picture is still the turned program picture.
+    CHECK(pixelAt(program, 0, 3) == pixelId(3, 1) && pixelAt(program, 1, 3) == pixelId(3, 0));
+
+    // A camera without a rotation is left alone, scratch included.
+    VideoFrame upright = patternFrame(4u, 2u);
+    const uint8_t *uprightBuffer = upright.rgba.data();
+    CHECK(!turnCameraFrameInPlace(upright, cameraRotationForIndex(byIndex, 3), scratch));
+    CHECK(upright.width == 4u && upright.rgba.data() == uprightBuffer);
+    CHECK(scratch.rgba.data() == pipBuffer);
   }
 
   std::cout << "frame_rotate_test passed\n";
