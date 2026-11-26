@@ -1000,11 +1000,27 @@ export class MeetingHelperManager {
    * restarted helper. Best effort: a failed replay is logged, not fatal -
    * the operator can still fix it manually, which without this would be the
    * only option.
+   *
+   * The keyer goes first: the helper plans the camera capture with keying in
+   * mind (keying runs up to 1080p), so a camera replayed before it would be
+   * opened in 4K (portrait from an upright 4K camera) and at once opened
+   * again at 1080p by the keyer patch.
    */
   private async restoreRuntimeConfig(): Promise<void> {
     const client = this.client;
     if (!client) {
       return;
+    }
+    const keyerConfig = this.resolveKeyerRestoreConfig();
+    if (keyerConfig) {
+      try {
+        await client.keyerConfigure(keyerConfig);
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        getLogger().warn(
+          `[Meeting] Restore of keyer config after helper restart failed: ${message}`,
+        );
+      }
     }
     for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
       const options = this.restorableCameraCalls.get(method);
@@ -1027,17 +1043,6 @@ export class MeetingHelperManager {
         const message = error instanceof Error ? error.message : String(error);
         getLogger().warn(
           `[Meeting] Restore of virtual camera after helper restart failed: ${message}`,
-        );
-      }
-    }
-    const keyerConfig = this.resolveKeyerRestoreConfig();
-    if (keyerConfig) {
-      try {
-        await client.keyerConfigure(keyerConfig);
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        getLogger().warn(
-          `[Meeting] Restore of keyer config after helper restart failed: ${message}`,
         );
       }
     }

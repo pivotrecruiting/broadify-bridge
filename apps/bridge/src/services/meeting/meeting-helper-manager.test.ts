@@ -903,6 +903,38 @@ describe("meeting-helper-manager", () => {
       });
     });
 
+    it("replays the keyer before the cameras, so a keyed camera opens once at 1080p", async () => {
+      const manager = new MeetingHelperManager();
+      const calls: string[] = [];
+      const client = {
+        keyerConfigure: jest.fn(async () => {
+          calls.push("keyerConfigure");
+        }),
+        cameraStart: jest.fn(async () => {
+          calls.push("cameraStart");
+        }),
+        virtualCameraStart: jest.fn(async () => {
+          calls.push("virtualCameraStart");
+        }),
+      };
+      const internals = manager as unknown as {
+        client: typeof client;
+        state: string;
+        lastStartOptions: { fps?: number; width?: number; height?: number };
+        restoreRuntimeConfig: () => Promise<void>;
+      };
+      internals.client = client;
+      internals.state = "running";
+      internals.lastStartOptions = { width: 1080, height: 1920, fps: 30 };
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-a" });
+      manager.noteVirtualCameraStarted();
+      manager.noteKeyerConfigured({ enabled: true });
+
+      await internals.restoreRuntimeConfig();
+
+      expect(calls).toEqual(["keyerConfigure", "cameraStart", "virtualCameraStart"]);
+    });
+
     describe("keyer replay after a crash restart", () => {
       type InternalsT = {
         client: { keyerConfigure: jest.Mock };
