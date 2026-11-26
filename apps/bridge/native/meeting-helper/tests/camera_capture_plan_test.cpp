@@ -82,6 +82,21 @@ int main() {
     CHECK(planCameraCapture(input).reason == CameraUpscaleReason::CameraSize);
   }
 
+  // 4K only at a rate no program uses (29.97 / 59.94, 24): the camera has 4K,
+  // so camera_fps ("not at this rate"), never camera_size ("no 4K"); 1080p.
+  {
+    CameraCapturePlanInput input = portrait30();
+    input.cameraUhdFps = std::vector<uint32_t>{};
+    input.cameraHasUhdMode = true;
+    const CameraCapturePlan plan = planCameraCapture(input);
+    CHECK(requests(plan, 1920u, 1080u));
+    CHECK(!plan.uhdPortrait);
+    CHECK(plan.reason == CameraUpscaleReason::CameraFps);
+    // The host gate still comes first.
+    input.uhdPortraitMaxFps = 0u;
+    CHECK(planCameraCapture(input).reason == CameraUpscaleReason::Host);
+  }
+
   // The bridge did not pass the option (Windows, Intel Mac, < 16 GB, switch off): host.
   {
     CameraCapturePlanInput input = portrait30();

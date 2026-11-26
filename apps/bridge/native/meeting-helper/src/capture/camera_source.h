@@ -28,6 +28,9 @@ struct CameraInfo {
   // ascending; empty = no 4K mode. Unset on backends that do not read the
   // device formats (Windows, stub): `uhd_fps` is then left out of the JSON.
   std::optional<std::vector<uint32_t>> uhdFps;
+  // Any mode of at least 3840x2160, at any rate (cameraHasUhdMode); only for
+  // the capture plan's reason, not in the JSON.
+  bool hasUhdMode = false;
 };
 
 // Capture format of the program camera: what the device reports as active

@@ -16,6 +16,7 @@ using broadify::meeting::CaptureFormatCandidate;
 using broadify::meeting::CaptureFormatMatch;
 using broadify::meeting::CaptureFormatSelection;
 using broadify::meeting::CaptureFormatTarget;
+using broadify::meeting::cameraHasUhdMode;
 using broadify::meeting::cameraUhdFrameRates;
 using broadify::meeting::captureFormatMatchName;
 using broadify::meeting::kFpsTolerance;
@@ -479,6 +480,19 @@ int main() {
                      .empty(),
                  "a 1080p camera has no 4K rates");
     ok &= expect(cameraUhdFrameRates({}).empty(), "no formats, no 4K rates");
+
+    // Any 4K mode, also at a rate no program uses: the plan then names the
+    // frame rate, not the size, as the reason.
+    ok &= expect(cameraHasUhdMode({candidate(3840, 2160, "420v",
+                                             {{29.97002997, 29.97002997}})}),
+                 "4K at 29.97 is a 4K mode");
+    ok &= expect(cameraHasUhdMode(camLinkFormats()), "the Cam Link 4K has a 4K mode");
+    ok &= expect(!cameraHasUhdMode({candidate(2560, 1440, "420v", {{1.0, 60.0}}),
+                                    candidate(1920, 1080, "420v", {{1.0, 60.0}})}),
+                 "1440p is no 4K mode");
+    ok &= expect(!cameraHasUhdMode({candidate(3840, 2160, "420v", {})}),
+                 "a 4K format without a frame rate is no 4K mode");
+    ok &= expect(!cameraHasUhdMode({}), "no formats, no 4K mode");
   }
 
   ok &= expect(std::string(captureFormatMatchName(CaptureFormatMatch::Exact)) == "exact" &&

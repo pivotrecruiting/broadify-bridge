@@ -48,12 +48,14 @@ CameraCapturePlan planCameraCapture(const CameraCapturePlanInput &input) {
   // Portrait program from an upright landscape camera: the visible strip is
   // only 9/16 of the picture width, so a 1080p camera is enlarged 1.78x.
   const bool cameraHasUhd =
-      input.cameraUhdFps.has_value() && !input.cameraUhdFps->empty();
+      (input.cameraUhdFps.has_value() && !input.cameraUhdFps->empty()) ||
+      input.cameraHasUhdMode;
   if (!cameraHasUhd) {
     plan.reason = CameraUpscaleReason::CameraSize;
   } else if (input.uhdPortraitMaxFps == 0u) {
     plan.reason = CameraUpscaleReason::Host;
-  } else if (!containsRate(*input.cameraUhdFps, input.programFps)) {
+  } else if (!input.cameraUhdFps.has_value() ||
+             !containsRate(*input.cameraUhdFps, input.programFps)) {
     plan.reason = CameraUpscaleReason::CameraFps;
   } else if (input.programFps > input.uhdPortraitMaxFps) {
     plan.reason = CameraUpscaleReason::ProgramFps;

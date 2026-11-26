@@ -286,6 +286,7 @@ CameraCapturePlan planProgramCamera(MeetingState &state, const Options &options,
   }
   if (info != nullptr) {
     input.cameraUhdFps = info->uhdFps;
+    input.cameraHasUhdMode = info->hasUhdMode;
   }
   return planCameraCapture(input);
 }

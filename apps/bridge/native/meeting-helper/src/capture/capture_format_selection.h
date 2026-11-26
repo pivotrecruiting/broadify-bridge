@@ -92,4 +92,11 @@ constexpr uint32_t kUhdCaptureHeight = 2160u;
 std::vector<uint32_t> cameraUhdFrameRates(
     const std::vector<CaptureFormatCandidate> &candidates);
 
+// Whether the camera has any mode of at least kUhdCaptureWidth x
+// kUhdCaptureHeight at any rate, also one no program uses (29.97, 24). Lets
+// the capture plan say `camera_fps` ("4K, not at this rate") instead of
+// `camera_size` ("no 4K") for a camera whose 4K rates are all outside
+// `uhd_fps`.
+bool cameraHasUhdMode(const std::vector<CaptureFormatCandidate> &candidates);
+
 }  // namespace broadify::meeting

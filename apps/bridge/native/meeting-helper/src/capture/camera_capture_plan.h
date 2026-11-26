@@ -47,6 +47,9 @@ struct CameraCapturePlanInput {
   // CameraInfo::uhdFps of the camera (program rates it delivers in 4K);
   // nullopt on backends that do not read the device formats (treated as no 4K).
   std::optional<std::vector<uint32_t>> cameraUhdFps;
+  // CameraInfo::hasUhdMode: 4K at some rate, maybe none in cameraUhdFps
+  // (29.97). Such a camera gets CameraFps, not CameraSize.
+  bool cameraHasUhdMode = false;
 };
 
 // What to ask the camera for. A camera only offers landscape modes, so the

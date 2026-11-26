@@ -461,7 +461,10 @@ class AvFoundationCameraSource final : public CameraSource {
         // Read-only property access (ADR-0010, addendum "4K nur ohne
         // Keying"): no capture session, no lockForConfiguration, no
         // activeFormat change, so a running camera is left alone.
-        info.uhdFps = cameraUhdFrameRates(captureFormatCandidates(device.formats));
+        const std::vector<CaptureFormatCandidate> candidates =
+            captureFormatCandidates(device.formats);
+        info.uhdFps = cameraUhdFrameRates(candidates);
+        info.hasUhdMode = cameraHasUhdMode(candidates);
         cameras.push_back(info);
       }
       setError("", "authorized");

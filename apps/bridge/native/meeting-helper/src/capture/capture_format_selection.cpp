@@ -234,6 +234,19 @@ std::vector<uint32_t> cameraUhdFrameRates(
   return rates;
 }
 
+bool cameraHasUhdMode(const std::vector<CaptureFormatCandidate> &candidates) {
+  return std::any_of(candidates.begin(), candidates.end(),
+                     [](const CaptureFormatCandidate &candidate) {
+                       return candidate.width >= kUhdCaptureWidth &&
+                              candidate.height >= kUhdCaptureHeight &&
+                              std::any_of(candidate.frameRateRanges.begin(),
+                                          candidate.frameRateRanges.end(),
+                                          [](const CaptureFrameRateRange &range) {
+                                            return range.maxFps > 0.0;
+                                          });
+                     });
+}
+
 const char *captureFormatMatchName(CaptureFormatMatch match) {
   switch (match) {
     case CaptureFormatMatch::Exact:
