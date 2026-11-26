@@ -127,6 +127,7 @@ describe("registerServerRoutes", () => {
     expect(capabilities.meeting).toEqual({
       program_portrait: process.platform === "darwin",
       layer_canvas: true,
+      graphics_format_guard: true,
       program_formats: {
         max_width: 1920,
         max_height: 1080,
