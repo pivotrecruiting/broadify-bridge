@@ -2,6 +2,7 @@
 
 #if defined(__APPLE__)
 
+#include "capture/camera_frame_recycler.h"
 #include "capture/capture_format_selection.h"
 #include "macos/macos_app.h"
 #include "util/helper_event_log.h"
@@ -729,7 +730,18 @@ class AvFoundationCameraSource final : public CameraSource {
     frame.width = static_cast<uint32_t>(width);
     frame.height = static_cast<uint32_t>(height);
     frame.timestampNs = nowNs();
-    frame.rgba.resize(width * height * 4u);
+    {
+      // The buffer of the frame before last: a steady stream allocates and
+      // zero-fills nothing (CameraFrameRecycler).
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto stream = streams_.find(cameraIndex);
+      if (stream == streams_.end()) {
+        CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+        return;  // Stream was torn down before delivery.
+      }
+      frame.rgba = CameraFrameRecycler::takeBuffer(stream->second->spareRgba,
+                                                   width * height * 4u);
+    }
     // SIMD-accelerated BGRA->RGBA swizzle; the scalar per-pixel loop cost
     // several milliseconds per frame at 30fps.
     vImage_Buffer sourceBuffer;
@@ -755,7 +767,8 @@ class AvFoundationCameraSource final : public CameraSource {
     if (it == streams_.end()) {
       return;  // Stream was torn down between delivery and lock.
     }
-    it->second->latestFrame = std::move(frame);
+    CameraFrameRecycler::publish(it->second->latestFrame, it->second->spareRgba,
+                                 std::move(frame));
     it->second->hasFrame = true;
   }
 
@@ -888,6 +901,9 @@ class AvFoundationCameraSource final : public CameraSource {
     BroadifyCameraFrameDelegate *delegate = nil;
     dispatch_queue_t queue = nil;
     VideoFrame latestFrame;
+    // Buffer of the frame before latestFrame, the next frame is written into
+    // it (CameraFrameRecycler).
+    std::vector<uint8_t> spareRgba;
     bool hasFrame = false;
     // V3 auto-director: paired microphone level (smoothed RMS, 0..1).
     AVCaptureDeviceInput *audioInput = nil;

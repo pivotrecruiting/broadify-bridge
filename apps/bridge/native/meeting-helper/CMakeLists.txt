@@ -509,6 +509,10 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/camera_capture_plan_test.cpp
     src/capture/camera_capture_plan.cpp
   )
+  # Camera frame buffers circulate instead of one allocation per frame.
+  add_executable(camera_frame_recycler_test
+    tests/camera_frame_recycler_test.cpp
+  )
   # Clockwise camera rotation: vImage path (macOS) equals the scalar path.
   add_executable(frame_rotate_test
     tests/frame_rotate_test.cpp
@@ -681,6 +685,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     background_image_cache_test
     options_test
     camera_capture_plan_test
+    camera_frame_recycler_test
     frame_rotate_test
     program_geometry_test
     frame_fit_test
