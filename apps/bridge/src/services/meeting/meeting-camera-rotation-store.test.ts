@@ -56,6 +56,34 @@ describe("MeetingCameraRotationStore", () => {
     });
   });
 
+  it("keeps both rotations of two concurrent sets", async () => {
+    const store = new MeetingCameraRotationStore(userDataDir);
+
+    await Promise.all([store.set("cam-a", 90), store.set("cam-b", 270)]);
+
+    expect(store.list()).toEqual([
+      { stable_key: "cam-a", rotation: 90 },
+      { stable_key: "cam-b", rotation: 270 },
+    ]);
+    expect(JSON.parse(readFileSync(filePath(), "utf8"))).toEqual({
+      version: 1,
+      rotations: { "cam-a": 90, "cam-b": 270 },
+    });
+  });
+
+  it("a failed write does not block the next set", async () => {
+    // A file where the meeting directory belongs makes the first write fail.
+    writeFileSync(join(userDataDir, "meeting"), "");
+    const store = new MeetingCameraRotationStore(userDataDir);
+
+    await expect(store.set("cam-a", 90)).rejects.toThrow();
+    expect(store.get("cam-a")).toBe(0);
+    rmSync(join(userDataDir, "meeting"));
+    await store.set("cam-b", 180);
+
+    expect(store.list()).toEqual([{ stable_key: "cam-b", rotation: 180 }]);
+  });
+
   it(`keeps at most ${MEETING_CAMERA_ROTATIONS_MAX_ENTRIES} cameras, dropping the oldest`, async () => {
     const store = new MeetingCameraRotationStore(userDataDir);
     for (let index = 0; index < MEETING_CAMERA_ROTATIONS_MAX_ENTRIES; index += 1) {

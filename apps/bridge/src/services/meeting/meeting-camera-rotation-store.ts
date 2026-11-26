@@ -37,6 +37,9 @@ export type MeetingCameraRotationEntryT = {
 export class MeetingCameraRotationStore {
   private readonly filePath: string;
   private rotations: Map<string, Exclude<MeetingCameraRotationT, 0>> | null = null;
+  // One write at a time: each set() starts from the map the previous one
+  // left, so two concurrent sets (two clients turning two cameras) keep both.
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(userDataDir: string) {
     this.filePath = join(userDataDir, "meeting", "camera-rotations.json");
@@ -55,8 +58,16 @@ export class MeetingCameraRotationStore {
   /**
    * Stores a rotation (0 removes the entry). A changed entry becomes the
    * newest; beyond `MEETING_CAMERA_ROTATIONS_MAX_ENTRIES` the oldest go.
+   * Sets run one after another; a failed write leaves the stored map as it
+   * was and does not hold up the next set.
    */
-  async set(stableKey: string, rotation: MeetingCameraRotationT): Promise<void> {
+  set(stableKey: string, rotation: MeetingCameraRotationT): Promise<void> {
+    const write = this.writeQueue.then(() => this.write(stableKey, rotation));
+    this.writeQueue = write.catch(() => undefined);
+    return write;
+  }
+
+  private async write(stableKey: string, rotation: MeetingCameraRotationT): Promise<void> {
     const rotations = new Map(this.load());
     rotations.delete(stableKey);
     if (rotation !== 0) {
