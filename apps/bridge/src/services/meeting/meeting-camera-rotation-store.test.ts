@@ -91,7 +91,11 @@ describe("MeetingCameraRotationStore", () => {
   });
 
   it("shares one store per user data directory", () => {
-    setBridgeContext({ userDataDir, logPath: join(userDataDir, "bridge.log") });
+    setBridgeContext({
+      userDataDir,
+      logPath: join(userDataDir, "bridge.log"),
+      logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+    });
     expect(getMeetingCameraRotationStore()).toBe(getMeetingCameraRotationStore());
   });
 });
