@@ -389,6 +389,46 @@ durchgereicht:
   (`camera_format` z. B. `1920x1080`); das Programm bleibt 4K, nichts wird
   abgelehnt.
 
+Seit dem Nachtrag 2026-11-26 zu ADR-0010 (Hochformat aus 4K, Kameradrehung)
+sagt `camera_format` ausserdem, wie das Programm das Bild zeichnet
+(`MeetingCameraFormatT` in `packages/protocol`); aeltere Bridges liefern nur
+die fuenf Felder oben:
+
+```jsonc
+{
+  "width": 1920, "height": 1080, "fps": 50.0, "requested_fps": 50, "match": "tolerant", // wie oben (Geraetewerte, ungedreht)
+  "requested_width": 1920, // number, angeforderte Groesse nach Plan, z. B. 3840 fuer 9:16 aus einer 4K-Kamera
+  "requested_height": 1080, // number
+  "rotation": 0, // 0|90|180|270, angewandte Drehung (meeting_camera_rotation_set)
+  "fit": "cover", // "cover" | "contain" (gedrehte Kamera im Querformat, Saeulen) | "height_fit" (Keying)
+  "scale_factor": 1.778, // number, Programm-Pixel je Kamera-Pixel des gezeichneten (gedrehten) Bilds, ohne Sprecher-Layout, 3 Stellen
+  "upscaled": true, // boolean, scale_factor > 1.05
+  "upscale_reason": "camera_size" // "camera_size" | "host" | "camera_fps" | "program_fps" | "keyer" | "device" | null (nur bei upscaled)
+}
+```
+
+- Aufnahmegroesse (`planCameraCapture` im Helper): Querformat-Programm =
+  Programmgroesse; Hochformat mit Drehung 90/270 = 1920x1080 (gedreht genau
+  1080x1920, Faktor 1); Hochformat mit Drehung 0/180 = 3840x2160, wenn
+  `capabilities.meeting.camera_uhd_portrait` die Programm-Bildrate nennt, die
+  Kamera 4K in dieser Rate hat (`uhd_fps`) und Keying aus ist (Faktor 0,889),
+  sonst 1920x1080 mit Grund. Eine Kamera mit 4K nur bis 30 fps wird von einem
+  50/60-fps-Programm nie in 4K angefragt (`camera_fps`).
+- `upscale_reason`: `camera_size` kein ausreichend grosser Modus (kein 4K,
+  720p im 1080p-Programm); `host` dieser Rechner holt kein 4K fuer 9:16
+  (keine `camera_uhd_portrait`); `camera_fps` 4K nicht in der Programmrate;
+  `program_fps` 4K-Kamerabild fuer diese Rate nicht freigegeben; `keyer`
+  Keying lief beim Oeffnen (nach dem Ausschalten `meeting_camera_start` mit
+  `recapture: true`); `device` 4K angefragt, Geraet laeuft kleiner.
+- Keying an, waehrend die Kamera in 4K laeuft: der Helper oeffnet sie zuerst
+  in 1080p neu (`keyer.configure` antwortet `camera_reopened: true`, Ereignis
+  `camera_capture_lowered`), das Bild steht dabei kurz. Keying aus oeffnet
+  nichts neu.
+- `meeting_camera_start` nimmt `recapture?: boolean`: fuer die laufende
+  Kamera plant der Helper neu und oeffnet nur, wenn sich die Anforderung
+  aendert (`reopened`). Ohne `recapture` oeffnet ein Start derselben Kamera
+  wie bisher nichts neu.
+
 #### `meeting_camera_list`: `uhd_fps` (ADR-0010, Nachtrag 4K)
 
 Die Kameraliste kommt unveraendert aus dem Helper (`camera.list`). Unter
@@ -409,6 +449,38 @@ macOS traegt jede Kamera zusaetzlich:
 - Fehlt unter Windows und auf aelteren Bridges. Die Web-App nutzt es fuer den
   Hinweis vor einem Wechsel auf 4K ("Diese Kamera liefert kein 4K"); die Bridge
   lehnt ein 4K-Programm mit einer Kamera ohne 4K nicht ab.
+- `rotation` (0|90|180|270, seit dem Nachtrag 2026-11-26): die Drehung, die die
+  Bridge fuer diese Kamera gespeichert hat (`stable_key`), sonst 0; auf allen
+  Plattformen, fehlt auf aelteren Bridges (= 0).
+
+#### `meeting_camera_rotation_set` (ADR-0010, Nachtrag 2026-11-26)
+
+Payload strikt `{ "stable_key": string (1..1024), "rotation": 0|90|180|270 }`
+(im Uhrzeigersinn). Ergebnis `MeetingCameraRotationSetResultT`:
+
+```jsonc
+{ "stable_key": "…", "rotation": 90, "applied": true, "reopened": true }
+```
+
+- Gespeichert in `<userDataDir>/meeting/camera-rotations.json`
+  (`MeetingCameraRotationStore`, hoechstens 32 Kameras, 0 entfernt den
+  Eintrag), nicht in der Web-App: ein Tablet mit altem Stand kann sie nicht
+  zurueckstellen. Die Bridge spielt alle gespeicherten Drehungen in jeden
+  neuen Helper ein, bevor sie ihn als `running` meldet (Start und
+  Absturz-Neustart).
+- `applied: false` ohne laufende Engine (gilt ab dem naechsten Start);
+  `reopened: true`, wenn die Programmkamera neu geoeffnet wurde, weil sich die
+  Aufnahmegroesse mit der Drehung aendert (9:16: 4K aufrecht gegen 1080p
+  gedreht).
+- Der Helper dreht jedes neue Kamerabild direkt nach dem Kopieren, vor
+  Keyer, Compositor und allen Ausgaengen. Ein Hochkant-Bild im
+  Querformat-Programm wird ganz gezeigt (`fit: "contain"`, Saeulen links und
+  rechts).
+- Ohne `capabilities.meeting.camera_rotation` (Windows in v1) lehnt die
+  Bridge mit `meeting_camera_rotation_unsupported` ab. Relay-Policy:
+  Seiteneffekt auf der Kamera-Spur (`meeting.camera`), Budget wie
+  `meeting_camera_start`, invalidiert `meeting.state` und `meeting.camera`;
+  Status-Push `camera_rotation_set`.
 
 #### Programmformate und Aufnahme-Faehigkeiten (ADR-0010)
 
@@ -438,7 +510,9 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
     "upload_copy": false // boolean, reserviert fuer die Upload-Kopie eines ProRes-Masters; heute immer false
   },
   "recording_upload": true, // boolean, optional, seit Nov 2026 (ADR-0011); Bridge kann fertige H.264/HEVC-Aufnahmen zur Plattform hochladen
-  "graphics_format_guard": true // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
+  "graphics_format_guard": true, // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
+  "camera_rotation": true, // boolean, optional, seit Nov 2026; meeting_camera_rotation_set, nur macOS in v1
+  "camera_uhd_portrait": { "fps": [25, 30] } // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB, bis zum Geraetetest nur mit BRIDGE_MEETING_UHD=1
 }
 ```
 

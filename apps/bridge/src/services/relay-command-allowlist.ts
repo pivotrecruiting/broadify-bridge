@@ -36,6 +36,8 @@ export const RELAY_COMMAND_ALLOWLIST = [
   "meeting_camera_pip_set",
   "meeting_camera_audio_levels",
   "meeting_camera_auto_director",
+  // Camera rotation, stored on the bridge (ADR-0010 addendum 2026-11-26)
+  "meeting_camera_rotation_set",
   "meeting_screen_list",
   "meeting_screen_start",
   "meeting_screen_stop",

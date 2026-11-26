@@ -33,10 +33,16 @@ import type { MeetingProgramFormatT } from "@broadify/protocol";
 import {
   findKeyerFpsExcess,
   findKeyerResolutionExcess,
+  getMeetingCameraUhdPortrait,
   getMeetingProgramFormatLimits,
   resolveMeetingProgramFormat,
+  type MeetingHostT,
   type MeetingRecordingProbeStateT,
 } from "./meeting-capabilities.js";
+import {
+  getMeetingCameraRotationStore,
+  type MeetingCameraRotationEntryT,
+} from "./meeting-camera-rotation-store.js";
 import {
   isTransientMeetingRecordingProbeFailure,
   MEETING_RECORDING_PROBE_MAX_ATTEMPTS,
@@ -114,6 +120,9 @@ const HELPER_RESTART_MAX_ATTEMPTS = HELPER_RESTART_POLICY.maxAttempts;
 const MEETING_HELPER_FORWARDED_ENV_KEYS = [
   "BROADIFY_MEETING_AUTO_DEGRADE",
   "BROADIFY_MEETING_CAMERA_MAX_HEIGHT",
+  // Camera scaler A/B of the device test (ADR-0010 addendum 2026-11-26).
+  "BROADIFY_MEETING_CAMERA_SCALER",
+  "BROADIFY_MEETING_CAMERA_SHARPEN",
   "BROADIFY_MEETING_COREML_UNITS",
   "BROADIFY_MEETING_RECORDER_CFR",
   "BROADIFY_MEETING_EMPTY_SUBJECT",
@@ -281,6 +290,48 @@ export function resolveMeetingHelperForwardedEnvArgs(
     }
   }
   return args;
+}
+
+/**
+ * `--camera-uhd-portrait-max-fps <n>` where `camera_uhd_portrait` is released
+ * (`getMeetingCameraUhdPortrait`): the highest of its frame rates. Nothing
+ * otherwise, which the helper reads as "this host does not capture 4K for a
+ * portrait program" (upscale_reason `host`).
+ */
+export function resolveMeetingHelperCameraUhdPortraitArgs(
+  hostPlatform: NodeJS.Platform = platform(),
+  environment: NodeJS.ProcessEnv = process.env,
+  host?: MeetingHostT,
+): string[] {
+  const uhdPortrait = getMeetingCameraUhdPortrait(hostPlatform, environment, host);
+  if (!uhdPortrait || uhdPortrait.fps.length === 0) {
+    return [];
+  }
+  return ["--camera-uhd-portrait-max-fps", String(Math.max(...uhdPortrait.fps))];
+}
+
+/**
+ * Hands the stored camera rotations to a freshly started helper, before it
+ * is reported as running - so before any client starts a camera, also after
+ * a crash restart (both go through startInternal). Best effort: a refused
+ * entry is logged and the others still go in.
+ */
+export async function pushMeetingCameraRotations(
+  client: Pick<MeetingHelperClient, "cameraRotationSet">,
+  rotations: MeetingCameraRotationEntryT[],
+  logger: Pick<LoggerT, "warn">,
+): Promise<void> {
+  for (const entry of rotations) {
+    try {
+      await client.cameraRotationSet({
+        stable_key: entry.stable_key,
+        rotation: entry.rotation,
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn(`[Meeting] Camera rotation could not be handed to the helper: ${message}`);
+    }
+  }
 }
 
 function meetingHelperArgsForLog(args: string[]): string {
@@ -1415,6 +1466,7 @@ export class MeetingHelperManager {
         modelsDir,
         "--event-log",
         resolveHelperEventLogPath(),
+        ...resolveMeetingHelperCameraUhdPortraitArgs(),
         ...resolveMeetingHelperForwardedEnvArgs(),
       ];
 
@@ -1500,6 +1552,15 @@ export class MeetingHelperManager {
         return this.getStatus();
       }
 
+      let storedRotations: MeetingCameraRotationEntryT[] = [];
+      try {
+        storedRotations = getMeetingCameraRotationStore().list();
+      } catch (error: unknown) {
+        logger.warn(
+          `[Meeting] Camera rotations could not be read: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      await pushMeetingCameraRotations(client, storedRotations, logger);
       this.client = client;
       this.state = "running";
       this.lastRunningSince = Date.now();

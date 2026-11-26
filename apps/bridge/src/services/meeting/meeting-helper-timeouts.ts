@@ -23,6 +23,8 @@ export const MEETING_HELPER_DEFAULT_RPC_TIMEOUT_MS = 5_000;
  *   flushes the old capture session, then MediaFoundation device activation
  *   can block well past 5 s when another app (Teams/OBS) holds the device.
  * - camera.open_set does all of the above for several devices sequentially.
+ * - camera.rotation.set reopens the program camera when its capture size
+ *   changes with the rotation (portrait: 4K upright vs 1080p turned).
  *
  * A client timeout below these values does not cancel the helper-side work —
  * it only makes the bridge report failure while the helper carries on
@@ -30,6 +32,8 @@ export const MEETING_HELPER_DEFAULT_RPC_TIMEOUT_MS = 5_000;
  */
 export const MEETING_HELPER_RPC_TIMEOUTS_MS: Readonly<Record<string, number>> = {
   "camera.start": 20_000,
+  // Reopens the program camera when its capture size changes with the rotation.
+  "camera.rotation.set": 20_000,
   "camera.open_set": 25_000,
   "recording.start": 15_000,
   "recording.stop": 20_000,

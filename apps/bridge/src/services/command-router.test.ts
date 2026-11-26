@@ -298,6 +298,9 @@ describe("command-router", () => {
             // No platform address in this test's bridge context.
             recording_upload: false,
             graphics_format_guard: true,
+            // Camera rotation is macOS only in v1; the 4K portrait capture
+            // needs BRIDGE_MEETING_UHD=1 like the 4K program.
+            ...(process.platform === "darwin" ? { camera_rotation: true } : {}),
           },
         }),
       });

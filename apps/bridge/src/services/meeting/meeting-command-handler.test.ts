@@ -119,6 +119,16 @@ jest.mock("../postpro/recording-upload-service.js", () => ({
     mockConfigureRecordingUpload(...args),
 }));
 
+const mockRotationGet = jest.fn((_stableKey: string): number => 0);
+const mockRotationSet = jest.fn(async (_stableKey: string, _rotation: number) => undefined);
+jest.mock("./meeting-camera-rotation-store.js", () => ({
+  getMeetingCameraRotationStore: () => ({
+    get: (stableKey: string) => mockRotationGet(stableKey),
+    set: (stableKey: string, rotation: number) => mockRotationSet(stableKey, rotation),
+    list: () => [],
+  }),
+}));
+
 const mockPickRecordingSavePath = jest.fn();
 jest.mock("./meeting-recording-dialog.js", () => ({
   pickRecordingSavePath: (...args: unknown[]) =>
@@ -158,6 +168,7 @@ const mockClient = {
   cameraPipSet: jest.fn(),
   cameraAudioLevels: jest.fn(),
   cameraAutoDirector: jest.fn(),
+  cameraRotationSet: jest.fn(),
   screenList: jest.fn(),
   screenStart: jest.fn(),
   screenStop: jest.fn(),
@@ -220,6 +231,7 @@ describe("meeting-command-handler", () => {
     delete process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT;
     mockGetClient.mockReturnValue(mockClient);
     mockIsRunning.mockReturnValue(true);
+    mockRotationGet.mockImplementation(() => 0);
     mockGetProgramFormat.mockReturnValue(null);
     mockGetPendingStart.mockReturnValue(null);
     mockGetMeetingCapabilities.mockReturnValue(BASE_CAPABILITIES);
@@ -1084,6 +1096,21 @@ describe("meeting-command-handler", () => {
       expect(result.data).toEqual([{ index: 0 }]);
     });
 
+    it("adds the rotation the bridge stores to every camera of the list", async () => {
+      mockClient.listCameras.mockResolvedValue([
+        { camera_index: 0, stable_key: "cam-a", uhd_fps: [] },
+        { camera_index: 1, stable_key: "cam-b" },
+      ]);
+      mockRotationGet.mockImplementation((stableKey) => (stableKey === "cam-a" ? 90 : 0));
+
+      const result = await handleMeetingCommand("meeting_camera_list", {});
+
+      expect(result.data).toEqual([
+        { camera_index: 0, stable_key: "cam-a", uhd_fps: [], rotation: 90 },
+        { camera_index: 1, stable_key: "cam-b", rotation: 0 },
+      ]);
+    });
+
     it("returns structured camera errors from the helper", async () => {
       mockClient.listCameras.mockRejectedValue(
         new MeetingHelperRequestError(
@@ -1633,6 +1660,119 @@ describe("meeting-command-handler", () => {
         fps: 30,
       });
       expect(result.success).toBe(true);
+    });
+  });
+
+  describe("meeting_camera_rotation_set (ADR-0010 addendum 2026-11-26)", () => {
+    beforeEach(() => {
+      mockGetMeetingCapabilities.mockReturnValue({ ...BASE_CAPABILITIES, camera_rotation: true });
+    });
+
+    it("stores the rotation and hands it to the running helper", async () => {
+      mockClient.cameraRotationSet.mockResolvedValue({
+        ok: true,
+        stable_key: "cam-a",
+        rotation: 90,
+        reopened: true,
+      });
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+
+      expect(mockRotationSet).toHaveBeenCalledWith("cam-a", 90);
+      expect(mockClient.cameraRotationSet).toHaveBeenCalledWith({
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+      expect(result).toEqual({
+        success: true,
+        data: { stable_key: "cam-a", rotation: 90, applied: true, reopened: true },
+      });
+      expect(mockRequestStatusPublish).toHaveBeenCalledWith("camera_rotation_set");
+    });
+
+    it("stores the rotation without a running engine (applied from the next start)", async () => {
+      mockIsRunning.mockReturnValue(false);
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 270,
+      });
+
+      expect(mockRotationSet).toHaveBeenCalledWith("cam-a", 270);
+      expect(mockClient.cameraRotationSet).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        success: true,
+        data: { stable_key: "cam-a", rotation: 270, applied: false, reopened: false },
+      });
+    });
+
+    it.each([
+      ["a rotation of 45", { stable_key: "cam-a", rotation: 45 }],
+      ["a rotation as text", { stable_key: "cam-a", rotation: "90" }],
+      ["no stable_key", { rotation: 90 }],
+      ["an empty stable_key", { stable_key: "", rotation: 90 }],
+      ["an unknown field", { stable_key: "cam-a", rotation: 90, camera_index: 0 }],
+    ])("refuses %s", async (_name, payload) => {
+      await expect(
+        handleMeetingCommand("meeting_camera_rotation_set", payload),
+      ).rejects.toThrow("Invalid payload for meeting_camera_rotation_set");
+      expect(mockRotationSet).not.toHaveBeenCalled();
+    });
+
+    it("is refused where the platform has no camera rotation", async () => {
+      mockGetMeetingCapabilities.mockReturnValue(BASE_CAPABILITIES);
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+
+      expect(result).toMatchObject({
+        success: false,
+        errorCode: "meeting_camera_rotation_unsupported",
+      });
+      expect(mockRotationSet).not.toHaveBeenCalled();
+    });
+
+    it("returns the helper's error code when the helper refuses", async () => {
+      mockClient.cameraRotationSet.mockRejectedValue(
+        new MeetingHelperRequestError("camera_reopen_failed", "Camera could not be opened again."),
+      );
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+
+      expect(result).toEqual({
+        success: false,
+        error: "Camera could not be opened again.",
+        errorCode: "camera_reopen_failed",
+      });
+    });
+  });
+
+  describe("meeting_camera_start recapture", () => {
+    it("passes recapture through to the helper", async () => {
+      mockClient.cameraStart.mockResolvedValue({ ok: true, reopened: true });
+
+      await handleMeetingCommand("meeting_camera_start", {
+        stable_key: "cam-a",
+        recapture: true,
+      });
+
+      expect(mockClient.cameraStart).toHaveBeenCalledWith(
+        expect.objectContaining({ stable_key: "cam-a", recapture: true }),
+      );
+    });
+
+    it("refuses a non-boolean recapture", async () => {
+      await expect(
+        handleMeetingCommand("meeting_camera_start", { stable_key: "cam-a", recapture: "yes" }),
+      ).rejects.toThrow("Invalid payload for meeting_camera_start");
     });
   });
 

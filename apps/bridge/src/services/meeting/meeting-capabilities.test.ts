@@ -2,6 +2,7 @@ import os from "node:os";
 
 import {
   DEFAULT_MEETING_PROGRAM_FORMAT,
+  MEETING_CAMERA_UHD_PORTRAIT_FPS,
   MEETING_ENGINE_RESTART_REQUIRED_CODE,
   MEETING_KEYER_FPS_UNSUPPORTED_CODE,
   MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE,
@@ -18,8 +19,10 @@ import {
   currentMeetingHost,
   findKeyerFpsExcess,
   findKeyerResolutionExcess,
+  getMeetingCameraUhdPortrait,
   getMeetingCapabilities,
   getMeetingProgramFormatLimits,
+  isMeetingCameraRotationSupported,
   isMeetingUhdHost,
   isMeetingUhdReleased,
   isPortraitGeometry,
@@ -77,6 +80,7 @@ describe("meeting-capabilities", () => {
       recording_probe: "pending",
       recording_upload: false,
       graphics_format_guard: true,
+      camera_rotation: true,
     });
     // Same helper code, but not verified on a Windows device yet.
     expect(getMeetingCapabilities({ platform: "win32" })).toEqual({
@@ -100,6 +104,44 @@ describe("meeting-capabilities", () => {
       expect(getMeetingCapabilities({ platform }).graphics_format_guard).toBe(true);
     },
   );
+
+  describe("camera rotation and 4K portrait capture (ADR-0010 addendum 2026-11-26)", () => {
+    it("advertises camera_rotation on macOS only", () => {
+      expect(isMeetingCameraRotationSupported("darwin")).toBe(true);
+      expect(isMeetingCameraRotationSupported("win32")).toBe(false);
+      expect(getMeetingCapabilities({ platform: "darwin" }).camera_rotation).toBe(true);
+      expect(getMeetingCapabilities({ platform: "win32" })).not.toHaveProperty("camera_rotation");
+      expect(getMeetingCapabilities({ platform: "linux" })).not.toHaveProperty("camera_rotation");
+    });
+
+    it("advertises camera_uhd_portrait only on a released Apple Silicon Mac with 16 GB", () => {
+      expect(MEETING_CAMERA_UHD_PORTRAIT_FPS).toEqual([25, 30]);
+      expect(getMeetingCameraUhdPortrait("darwin", UHD_ENV, UHD_HOST)).toEqual({ fps: [25, 30] });
+      expect(
+        getMeetingCapabilities({ platform: "darwin", env: UHD_ENV, host: UHD_HOST })
+          .camera_uhd_portrait,
+      ).toEqual({ fps: [25, 30] });
+      // Without the release switch, on Windows, on an Intel build, below 16 GB.
+      expect(getMeetingCameraUhdPortrait("darwin", {}, UHD_HOST)).toBeNull();
+      expect(getMeetingCameraUhdPortrait("win32", UHD_ENV, UHD_HOST)).toBeNull();
+      expect(getMeetingCameraUhdPortrait("darwin", UHD_ENV, { ...UHD_HOST, arch: "x64" })).toBeNull();
+      expect(
+        getMeetingCameraUhdPortrait("darwin", UHD_ENV, {
+          ...UHD_HOST,
+          totalMemoryBytes: 8 * 1024 ** 3,
+        }),
+      ).toBeNull();
+      expect(
+        getMeetingCapabilities({ platform: "darwin", env: {}, host: UHD_HOST }),
+      ).not.toHaveProperty("camera_uhd_portrait");
+    });
+
+    it("hands out a copy of the frame rates", () => {
+      const first = getMeetingCameraUhdPortrait("darwin", UHD_ENV, UHD_HOST);
+      first?.fps.push(60);
+      expect(getMeetingCameraUhdPortrait("darwin", UHD_ENV, UHD_HOST)).toEqual({ fps: [25, 30] });
+    });
+  });
 
   it("advertises 1080p everywhere: at 25/30 fps, on macOS at 50/60 fps as well, no 4K without the switch", () => {
     expect(MEETING_PROGRAM_FORMAT_LIMITS).toEqual({

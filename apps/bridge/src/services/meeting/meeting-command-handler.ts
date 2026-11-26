@@ -3,6 +3,7 @@ import {
   EmptyPayloadSchema,
 } from "../relay-command-schemas.js";
 import {
+  MeetingCameraRotationSetSchema,
   MeetingCameraSelectionSchema,
   MeetingBackgroundImageFetchSchema,
   MeetingBrowserSourceSetSchema,
@@ -65,12 +66,15 @@ import {
 } from "./meeting-graphics-manager.js";
 import { loadFrameBusModule } from "../graphics/framebus/framebus-client.js";
 import type {
+  MeetingCameraRotationSetResultT,
   MeetingProgramFormatT,
   MeetingRecordingCodecT,
   MeetingRecordingUploadConfigureResultT,
 } from "@broadify/protocol";
+import { getMeetingCameraRotationStore } from "./meeting-camera-rotation-store.js";
 import { meetingRecordingContainer } from "./meeting-recording-codecs.js";
 import {
+  MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE,
   MEETING_ENGINE_RESTART_REQUIRED_CODE,
   MEETING_PROGRAM_FORMAT_UNSUPPORTED_CODE,
   MEETING_PROGRAM_PORTRAIT_UNSUPPORTED_CODE,
@@ -540,6 +544,27 @@ async function listCamerasWithPermissionGate(): Promise<unknown> {
   return client.listCameras();
 }
 
+/**
+ * The helper's camera list with the rotation the bridge stores for each
+ * camera (ADR-0010 addendum 2026-11-26): `rotation` 0/90/180/270 on every
+ * entry with a `stable_key`. Anything else passes through unchanged.
+ */
+function withStoredCameraRotations(cameras: unknown): unknown {
+  if (!Array.isArray(cameras)) {
+    return cameras;
+  }
+  const store = getMeetingCameraRotationStore();
+  return cameras.map((camera: unknown) => {
+    if (!camera || typeof camera !== "object") {
+      return camera;
+    }
+    const stableKey = (camera as Record<string, unknown>).stable_key;
+    return typeof stableKey === "string" && stableKey.length > 0
+      ? { ...(camera as Record<string, unknown>), rotation: store.get(stableKey) }
+      : camera;
+  });
+}
+
 function clearMeetingGraphicsFrameBus(
   format: { width?: number; height?: number; fps?: number },
   reason: string,
@@ -775,7 +800,51 @@ export async function handleMeetingCommand(
     }
 
     case "meeting_camera_list": {
-      return runMeetingRpc(() => listCamerasWithPermissionGate());
+      return runMeetingRpc(async () =>
+        withStoredCameraRotations(await listCamerasWithPermissionGate()),
+      );
+    }
+
+    case "meeting_camera_rotation_set": {
+      const { stable_key, rotation } = parseRelayPayload(
+        MeetingCameraRotationSetSchema,
+        payload ?? {},
+        "Invalid payload for meeting_camera_rotation_set",
+      );
+      if (getMeetingCapabilities().camera_rotation !== true) {
+        return {
+          success: false,
+          error: "Camera rotation is not supported by this bridge on this platform.",
+          errorCode: MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE,
+        };
+      }
+      // Stored first: the bridge replays it into every helper it starts, so
+      // it also holds without a running engine and after a crash restart.
+      await getMeetingCameraRotationStore().set(stable_key, rotation);
+      const client = meetingHelperManager.getClient();
+      if (!client || !meetingHelperManager.isRunning()) {
+        const pending: MeetingCameraRotationSetResultT = {
+          stable_key,
+          rotation,
+          applied: false,
+          reopened: false,
+        };
+        return { success: true, data: pending };
+      }
+      const result = await runMeetingRpc(() =>
+        client.cameraRotationSet({ stable_key, rotation }),
+      );
+      if (!result.success) {
+        return result;
+      }
+      meetingHelperManager.requestStatusPublish("camera_rotation_set");
+      const applied: MeetingCameraRotationSetResultT = {
+        stable_key,
+        rotation,
+        applied: true,
+        reopened: (result.data as Record<string, unknown> | undefined)?.reopened === true,
+      };
+      return { success: true, data: applied };
     }
 
     case "meeting_camera_select": {

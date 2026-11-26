@@ -1,4 +1,5 @@
 import {
+  MeetingCameraRotationSetSchema,
   MeetingCameraSelectionSchema,
   MeetingEngineStartSchema,
   MeetingGraphicsConfigureOutputsSchema,
@@ -313,5 +314,38 @@ describe("MeetingRecordingUploadConfigureSchema", () => {
     expect(() =>
       parseRelayPayload(MeetingRecordingUploadConfigureSchema, payload, "Invalid payload"),
     ).toThrow("Invalid payload");
+  });
+});
+
+describe("MeetingCameraRotationSetSchema", () => {
+  it.each([0, 90, 180, 270])("accepts rotation %i", (rotation) => {
+    expect(MeetingCameraRotationSetSchema.parse({ stable_key: "cam-a", rotation })).toEqual({
+      stable_key: "cam-a",
+      rotation,
+    });
+  });
+
+  it.each([
+    { stable_key: "cam-a", rotation: 45 },
+    { stable_key: "cam-a", rotation: 360 },
+    { stable_key: "cam-a", rotation: -90 },
+    { stable_key: "cam-a" },
+    { rotation: 90 },
+    { stable_key: "x".repeat(1025), rotation: 90 },
+    { stable_key: "cam-a", rotation: 90, extra: true },
+  ])("refuses %j", (payload) => {
+    expect(MeetingCameraRotationSetSchema.safeParse(payload).success).toBe(false);
+  });
+});
+
+describe("MeetingCameraSelectionSchema recapture", () => {
+  it("accepts a boolean recapture and refuses anything else", () => {
+    expect(MeetingCameraSelectionSchema.parse({ stable_key: "cam-a", recapture: true })).toEqual({
+      stable_key: "cam-a",
+      recapture: true,
+    });
+    expect(
+      MeetingCameraSelectionSchema.safeParse({ stable_key: "cam-a", recapture: 1 }).success,
+    ).toBe(false);
   });
 });

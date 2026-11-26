@@ -127,6 +127,9 @@ const RELAY_COMMAND_POLICY: Record<RelayCommand, RelayCommandPolicyT> = {
   meeting_camera_pip_set: sideEffect("meeting_camera_pip_set", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "meeting.camera", ["meeting.camera"]),
   meeting_camera_audio_levels: readOnly("meeting_camera_audio_levels", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.camera"]),
   meeting_camera_auto_director: sideEffect("meeting_camera_auto_director", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "meeting.camera", ["meeting.camera"]),
+  // May reopen the program camera (capture size follows the rotation), so it
+  // shares the camera lane and the camera start budget.
+  meeting_camera_rotation_set: sideEffect("meeting_camera_rotation_set", "helper_start", 35_000, 30_000, "meeting.camera", ["meeting.state", "meeting.camera"], "after_state_check"),
   // Pick returns immediately while the operator may spend minutes in the OS
   // picker. Completion is observed through engine.screen_capture.running, and
   // relay retries must never open a second system dialog.

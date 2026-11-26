@@ -17,6 +17,8 @@ import {
   MeetingHelperManager,
   parseWindowsProcessImageName,
   parseWindowsTcpListenPids,
+  pushMeetingCameraRotations,
+  resolveMeetingHelperCameraUhdPortraitArgs,
   resolveMeetingHelperPath,
   resolveMeetingHelperForwardedEnvArgs,
   resolveMeetingModelsDir,
@@ -705,12 +707,95 @@ describe("meeting-helper-manager", () => {
       ]);
     });
 
+    it("forwards the camera scaler switches of the device A/B", () => {
+      expect(
+        resolveMeetingHelperForwardedEnvArgs({
+          BROADIFY_MEETING_CAMERA_SCALER: "bilinear",
+          BROADIFY_MEETING_CAMERA_SHARPEN: "0.4",
+        }),
+      ).toEqual([
+        "--env",
+        "BROADIFY_MEETING_CAMERA_SCALER=bilinear",
+        "--env",
+        "BROADIFY_MEETING_CAMERA_SHARPEN=0.4",
+      ]);
+    });
+
     it("rejects unsafe forwarded values", () => {
       expect(
         resolveMeetingHelperForwardedEnvArgs({
           BROADIFY_MEETING_GPU_PIPELINE: "0\nBROADIFY_MEETING_GPU_REFINE=0",
         }),
       ).toEqual([]);
+    });
+  });
+
+  describe("camera arguments and rotations (ADR-0010 addendum 2026-11-26)", () => {
+    const UHD_HOST = { arch: "arm64", totalMemoryBytes: 32 * 1024 ** 3 };
+    const RELEASED = { BRIDGE_MEETING_UHD: "1" } as NodeJS.ProcessEnv;
+
+    it("passes --camera-uhd-portrait-max-fps 30 only with the switch on a qualifying Mac", () => {
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", RELEASED, UHD_HOST)).toEqual([
+        "--camera-uhd-portrait-max-fps",
+        "30",
+      ]);
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", {}, UHD_HOST)).toEqual([]);
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("win32", RELEASED, UHD_HOST)).toEqual([]);
+      expect(
+        resolveMeetingHelperCameraUhdPortraitArgs("darwin", RELEASED, {
+          ...UHD_HOST,
+          totalMemoryBytes: 8 * 1024 ** 3,
+        }),
+      ).toEqual([]);
+    });
+
+    it("hands every stored rotation to the helper and keeps going after a refusal", async () => {
+      const calls: unknown[] = [];
+      const client = {
+        cameraRotationSet: jest.fn(async (options: { stable_key: string; rotation: number }) => {
+          calls.push(options);
+          if (options.stable_key === "cam-b") {
+            throw new MeetingHelperRequestError("invalid_request", "refused");
+          }
+          return { ok: true };
+        }),
+      };
+
+      await pushMeetingCameraRotations(
+        client,
+        [
+          { stable_key: "cam-a", rotation: 90 },
+          { stable_key: "cam-b", rotation: 180 },
+          { stable_key: "cam-c", rotation: 270 },
+        ],
+        mockLogger,
+      );
+
+      expect(calls).toEqual([
+        { stable_key: "cam-a", rotation: 90 },
+        { stable_key: "cam-b", rotation: 180 },
+        { stable_key: "cam-c", rotation: 270 },
+      ]);
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        "[Meeting] Camera rotation could not be handed to the helper: refused",
+      );
+    });
+
+    it("hands the rotations over inside startInternal, before the engine is reported running", () => {
+      // Start and crash restart both go through startInternal; the push sits
+      // between the ping and `state = "running"`, so no client can start a
+      // camera before the helper knows its rotation.
+      const source = require("node:fs").readFileSync(
+        require.resolve("./meeting-helper-manager.ts"),
+        "utf8",
+      ) as string;
+      const start = source.indexOf("private async startInternal(");
+      const push = source.indexOf("await pushMeetingCameraRotations(client", start);
+      const running = source.indexOf('this.state = "running";', start);
+      expect(start).toBeGreaterThan(0);
+      expect(push).toBeGreaterThan(start);
+      expect(push).toBeLessThan(running);
+      expect(source.indexOf("this.startInternal(this.lastStartOptions)")).toBeGreaterThan(0);
     });
   });
 

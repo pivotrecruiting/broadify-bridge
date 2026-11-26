@@ -162,6 +162,44 @@ export function getMeetingProgramFormatLimits(
 }
 
 /**
+ * Program frame rates at which a portrait program may capture an upright
+ * camera in 4K (ADR-0010, addendum 2026-11-26): 25 and 30 until a device
+ * test with a 4K60 camera measures more.
+ */
+export const MEETING_CAMERA_UHD_PORTRAIT_FPS: readonly number[] = [25, 30];
+
+export const MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE =
+  "meeting_camera_rotation_unsupported";
+
+/** Platforms whose helper turns the camera picture (`camera_rotation`). */
+const MEETING_CAMERA_ROTATION_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
+
+/** Whether `meeting_camera_rotation_set` is supported on this platform. */
+export function isMeetingCameraRotationSupported(
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return MEETING_CAMERA_ROTATION_PLATFORMS.includes(platform);
+}
+
+/**
+ * `capabilities.meeting.camera_uhd_portrait`: the 4K camera picture of a
+ * portrait program goes the same expensive way as the 4K program (4K capture
+ * session, BGRA conversion, copy and texture upload per frame), so it has the
+ * same gate - macOS, `isMeetingUhdHost` and the release switch
+ * (`isMeetingUhdReleased`) - and needs the portrait program. Null elsewhere.
+ */
+export function getMeetingCameraUhdPortrait(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  host: MeetingHostT = currentMeetingHost(),
+): { fps: number[] } | null {
+  if (platform !== "darwin" || !isMeetingUhdReleased(env) || !isMeetingUhdHost(host)) {
+    return null;
+  }
+  return { fps: [...MEETING_CAMERA_UHD_PORTRAIT_FPS] };
+}
+
+/**
  * Codecs the meeting recorder of each platform can write (a platform without
  * an entry has no recorder). The single list to extend when a recorder
  * learns a codec: a codec is advertised only if it is listed here AND the
@@ -310,6 +348,11 @@ function resolveRecordingCapability(
  * laid out for another program format when the client sends
  * `rejectFormatMismatch: true` (ADR-0010, addendum 2026-11-26). A check in
  * the command router, so true on every platform.
+ *
+ * `camera_rotation` says that `meeting_camera_rotation_set` turns a camera
+ * picture (macOS only in v1: the helper code is platform-neutral, but it has
+ * not been checked on Windows hardware). `camera_uhd_portrait` is the 4K
+ * camera picture of a portrait program (`getMeetingCameraUhdPortrait`).
  */
 export function getMeetingCapabilities(
   deps: MeetingCapabilityDepsT = {},
@@ -323,6 +366,7 @@ export function getMeetingCapabilities(
     host = currentMeetingHost(),
   } = deps;
   const programFormats = getMeetingProgramFormatLimits(platform, env, host);
+  const cameraUhdPortrait = getMeetingCameraUhdPortrait(platform, env, host);
   const recording = !MEETING_RECORDER_SUPPORTED_CODECS[platform]
     ? { codecs: [], upload_copy: false }
     : recordingProbe
@@ -336,6 +380,8 @@ export function getMeetingCapabilities(
     ...(recording ? { recording } : {}),
     recording_upload: recordingUpload,
     graphics_format_guard: true,
+    ...(isMeetingCameraRotationSupported(platform) ? { camera_rotation: true } : {}),
+    ...(cameraUhdPortrait ? { camera_uhd_portrait: cameraUhdPortrait } : {}),
   };
 }
 

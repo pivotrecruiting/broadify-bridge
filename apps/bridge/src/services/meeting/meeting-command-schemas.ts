@@ -35,8 +35,21 @@ export const MeetingCameraSelectionSchema = z
     fps: z.number().int().min(1).max(240).optional(),
     selection_source: z.string().min(1).max(64).optional(),
     lock_mode: z.string().min(1).max(64).optional(),
+    // meeting_camera_start of the running camera: plan the capture size again
+    // and reopen when it changes ("Restart camera" after keying was turned
+    // off, ADR-0010 addendum 2026-11-26). Without it a start of the same
+    // camera never reopens it.
+    recapture: z.boolean().optional(),
   })
   .passthrough();
+
+/** `meeting_camera_rotation_set` (ADR-0010 addendum 2026-11-26). */
+export const MeetingCameraRotationSetSchema = z
+  .object({
+    stable_key: z.string().min(1).max(1024),
+    rotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
+  })
+  .strict();
 
 export const MeetingCallControlSchema = z.object({
   platform: z.enum(["teams", "zoom"]),

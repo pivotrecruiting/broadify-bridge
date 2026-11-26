@@ -1,6 +1,6 @@
 # Meeting: Grafik nie im falschen Format, scharfes Hochformat (Entwurf)
 
-Status: Entwurf vom 2026-11-26, nichts davon umgesetzt, nichts am Gerät gemessen. Branch
+Status: Entwurf vom 2026-11-26, Bridge-Seite am selben Tag umgesetzt (Abschnitt 13), nichts am Gerät gemessen. Branch
 `feature/meeting-recording-4k` (baut auf dem 4K-Stand auf: Kameraliste `uhd_fps`, Host-Tor, Vorschau 2:1).
 Entscheidungen: ADR-0010, Nachtrag „Grafik-Formatwächter, Hochformat aus 4K, Kameradrehung" (2026-11-26).
 Gegenstücke in der Web-App: `docs/meeting/graphics-format-sync.md` (Branch `fix-meeting-graphics-format-sync`, eigener
@@ -502,3 +502,30 @@ Voraussetzungen wie im 4K-Entwurf (Abschnitt 8): Zeitfenster, RC-App geschlossen
    Viertel des 4K-Programms)?
 4. Drehung unter Windows: erst nach einem Test auf Windows-Hardware (Vorschlag)?
 5. Welche 4K-Quelle steht für Teil C bereit?
+
+## 13. Umsetzung (Bridge, 2026-11-26)
+
+Umgesetzt auf `feature/meeting-recording-4k`, nur lokal, ohne Gerätetest (Teil 9 wartet auf das Go). Abweichungen vom
+Entwurf:
+
+- `rotation` in `meeting_camera_list` setzt der Bridge-Handler aus dem Speicher (`withStoredCameraRotations`), nicht
+  der Helper: die Bridge besitzt den Speicher, und die Liste trägt das Feld auch, wenn der Helper älter ist.
+- `camera_avfoundation.mm` bleibt unverändert: `requested_width/height` kommen aus dem Plan, den der Control-Server je
+  Programmkamera hält (`MeetingState::programCameraPlan`); unter Windows meldet das Backend weiter kein
+  `camera_format`.
+- Ohne Fähigkeit `camera_rotation` lehnt die Bridge `meeting_camera_rotation_set` mit dem neuen Code
+  `meeting_camera_rotation_unsupported` ab (Windows in v1). Der Helper-Code der Drehung ist plattformneutral
+  (skalarer Weg), unter Windows nicht gebaut und nicht geprüft.
+- Relay-Policy: `invalidates: ["meeting.state", "meeting.camera"]` (der bestehende Schlüssel heißt `meeting.camera`),
+  Zeitklasse `helper_start` wie `meeting_camera_start`, Helper-RPC-Timeout 20 s.
+- Der Vorwärm-Lauf beim Engine-Start nutzt jetzt das Programmformat (2.4 gilt auch dort), damit der spätere
+  `meeting_graphics_configure_outputs` ein Cache-Treffer bleibt.
+- Metal: Die Grenzprüfung des Kamerabilds deckt jetzt die ganze Bildfläche ab (Texelmitten plus ein halbes Texel).
+  Die engere Prüfung `[0, n − 1]` ließ beim Vergrößern die äußerste Programmzeile als Hintergrund stehen, also eine
+  dunkle Linie oben und unten im 9:16-Programm. Der D3D11-Shader bleibt unverändert.
+- Der Metal-Skalierer-Test heißt `tests/metal_camera_scaler_test.cpp` (reines C++ gegen `renderProgramFrameMetal`).
+  Gemessen: Catmull-Rom gegen CPU-Referenz höchstens 1/255 (Mittel 0,03), bilinear gegen CPU-Referenz höchstens 1/255.
+  Dazu `compositor_camera_fit_test` (GPU und CPU über `renderProgramFrame`).
+- Keying an mit 4K-Kamerabild: geöffnet wird nur, wenn der Plan mit Keying kleiner ist als der laufende; die Antwort
+  von `keyer.configure` trägt immer `camera_reopened` (true/false).
+

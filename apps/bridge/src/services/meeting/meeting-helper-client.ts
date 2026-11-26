@@ -107,6 +107,14 @@ export class MeetingHelperClient extends LineRpcClient {
     return this.rpc("camera.stop");
   }
 
+  /** Clockwise rotation of one camera; may reopen the program camera. */
+  async cameraRotationSet(options: {
+    stable_key: string;
+    rotation: number;
+  }): Promise<Record<string, unknown>> {
+    return this.rpc("camera.rotation.set", options);
+  }
+
   async cameraReopen(): Promise<Record<string, unknown>> {
     return this.rpc("camera.reopen");
   }
