@@ -4,7 +4,8 @@
   macOS umgesetzt; HEVC unter Windows, 4K und 50/60 fps unter Windows folgen in eigenen Schritten; der Windows-Teil
   von Probe und Recorder ist nicht auf Windows-Hardware geprüft, 50/60 fps sind am Gerät noch nicht gemessen; 4K ohne
   Keying unter macOS ist umgesetzt, aber nur mit `BRIDGE_MEETING_UHD=1` gemeldet und am Gerät nicht gemessen, siehe
-  Nachtrag vom 2026-11-24; Grafik-Formatwächter umgesetzt, siehe Nachtrag vom 2026-11-26)
+  Nachtrag vom 2026-11-24; Grafik-Formatwächter umgesetzt, siehe Nachtrag „Grafik-Formatwächter" vom 2026-11-26;
+  4K-Kamerabild im Hochformat und Kameradrehung sind Entwurf, siehe Nachtrag vom 2026-11-26)
 - Datum: 2026-11-22
 - Nachtrag: Conference removed 2026-12 – den unten erwähnten Conference-Modus gibt es nicht mehr.
 
@@ -315,6 +316,55 @@ bei 1080p nur 30 fps. **4K im Hochformat**: Kameras liefern Querformat, 2160×38
 Nur am Gerät prüfbar (Gerätetest im Entwurf, Abschnitt 8): Kamera mit 4K, Programmtakt und Speicher bei 4K, jede
 Aufnahme in 4K mit bewegtem Bild, Schärfe der Grafiken, virtuelle Kamera in Teams/Zoom bei einem 4K-Programm, Dauer
 der Probe mit 4K-Prüfung.
+
+## Nachtrag: Grafik-Formatwächter, Hochformat aus 4K, Kameradrehung (Entwurf, 2026-11-26)
+Status: **Entwurf, nicht umgesetzt.** Vertrag, Pipeline, Kosten, Dateiliste, Tests, Gerätetest und Gerätefakten stehen
+in `docs/bridge/architecture/meeting-portrait-camera-design.md`.
+
+Anlass: Dev-Test vom 2026-11-25. Ein zweites Gerät (Tablet als Fernbedienung) sendete nach dem Wechsel 9:16 → 16:9
+Presets, die für das alte Programmformat berechnet waren; die Bridge warnte nur und zeichnete sie. Und ein 9:16-Programm
+aus einer 1080p-Kamera ist 1,78-fach vergrößert. Vorgabe des Auftraggebers (2026-11-26): Bug 1 „in welcher Konstellation
+auch immer" beheben; für 9:16 das 4K-Bild nehmen, wenn es kommt, und eine hochkant montierte Kamera unterstützen.
+
+- **Die Bridge weist Meeting-Grafik im falschen Format ab, wenn der Client es verlangt.** Neu
+  `capabilities.meeting.graphics_format_guard` und in `graphics_send` das Feld `rejectFormatMismatch`. Mit dem Feld
+  wird eine Meeting-Ebene, deren `bundle.manifest.render` in Breite oder Höhe vom laufenden `program_format` abweicht,
+  mit `graphics_program_format_mismatch` und `data { expected, got, plane }` abgelehnt, bevor sie gezeichnet wird; die
+  Web-App liest den Zustand neu und sendet genau einmal neu. Ohne das Feld (ältere Web-App) bleibt es bei Warnung und
+  Angleichung von `render`. Maßstab ist `program_format` der Engine, nicht die Größe der Ebene (die beiden Ebenen werden
+  beim Neustart nacheinander umgestellt). Begründung: Die Bridge kann ein falsch eingepasstes Layout nicht
+  zurückrechnen (sie kennt die Bühne des Presets nicht); verwerfen ist besser als falsch zeigen, aber nur ein Client,
+  der neu senden kann, darf eine Ablehnung bekommen.
+- **`meeting_graphics_configure_outputs` folgt der laufenden Engine** in Breite, Höhe und Bildrate, nicht nur bei
+  anderer Ausrichtung. Ebenen in anderer Größe als das Programm gibt es in keinem Fall; ein veralteter Client stellt
+  sie damit nicht mehr um.
+- **Kamera im Hochformat: 4K, wenn es geht.** Ein 9:16-Programm fordert bei Drehung 0°/180° 3840×2160 an, wenn die
+  Kamera das in der Programm-Bildrate liefert (`uhd_fps`), Keying aus ist und `capabilities.meeting.camera_uhd_portrait`
+  die Bildrate freigibt; sonst 1920×1080 wie heute. Nie 4K mit halber Rate für ein 50/60-fps-Programm. Freigabe wie das
+  4K-Programm: macOS, Apple Silicon mit mindestens 16 GB, bis zum Gerätetest nur mit `BRIDGE_MEETING_UHD=1`, v1 bis
+  30 fps. Keying einschalten senkt das Kamerabild vorher auf 1080p (kurzes Stehenbild); Ausschalten hebt nichts an,
+  `meeting_camera_start` mit `recapture: true` holt das 4K-Bild zurück.
+- **Kameradrehung je Kamera, gespeichert in der Bridge.** `capabilities.meeting.camera_rotation`, Befehl
+  `meeting_camera_rotation_set { stable_key, rotation: 0|90|180|270 }`, Kameraliste mit `rotation`. Gedreht wird im
+  Helper direkt nach dem Kopieren des Kamerabilds, vor Keyer und Compositor. Eine Drehung ist eine Eigenschaft des
+  Aufbaus am Bridge-Rechner; in den Präferenzen der Web-App (je Tab zwischengespeichert) würde ein Gerät mit altem Stand
+  sie zurückstellen. Ein Hochkant-Bild in einem Querformat-Programm wird ganz gezeigt (Säulen links und rechts), sonst
+  füllt die Kamera das Programm wie bisher.
+- **Status statt Raten.** `engine.camera_format` sagt zusätzlich, was angefordert war, welche Drehung und Passung gilt,
+  um welchen Faktor gezeichnet wird und warum vergrößert wird (`scale_factor`, `upscaled`, `upscale_reason`). Kein
+  eigenes Objekt: es wäre eine zweite Quelle für Größe und Bildrate.
+- **Skalierer:** Catmull-Rom statt bilinear für das Kamerabild, wenn der Faktor nicht 1 ist, beim Vergrößern mit
+  leichtem Nachschärfen; gemessen rund 0,3 ms GPU-Zeit je 1080×1920-Bild mehr.
+
+Verworfen: **Das Layout in der Bridge korrigieren** – nicht umkehrbar (siehe oben). **Immer ablehnen, auch ohne Flag** –
+eine ältere Web-App bekäme Fehler, die sie nicht beheben kann. **Format-Prüfung nur in der Web-App** – das Stream Deck
+lässt einen beliebigen Tab ausführen, und ein Socket kann still sterben. **4K mit halber Rate für 50/60 fps** – scharf,
+aber ruckelnd, das widerspricht der gewählten Bildrate. **Keying auf einer verkleinerten Kopie des 4K-Bilds** – eigenes
+Paket (wie im 4K-Nachtrag). **Drehung in den Präferenzen der Web-App** – siehe oben. **Das Hochkant-Bild im Querformat
+füllend beschneiden** – zeigt nur einen Streifen des Gesichts.
+
+Nur am Gerät prüfbar: alles in Abschnitt 9 des Entwurfs; mit der Kette des Auftraggebers (Pocket Cinema Camera 6K,
+HDMI höchstens 1080p, über Cam Link 4K) kommt kein 4K-Bild an, dort ist die Drehung der Weg zu scharfem 9:16.
 
 ## Alternativen
 - **Plattform-Weiche in der Web-App** („macOS kann ProRes, Windows nicht"): verworfen. Ob HEVC- oder ProRes-Hardware da

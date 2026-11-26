@@ -6,6 +6,9 @@ Review-Befunde vom 2026-11-24 und was daraus wurde: Abschnitt 12.
 Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
 Basis: der Stapel Fähigkeiten → Codecs → 50/60 fps → Aufnahme-Upload (ADR-0010, ADR-0011). Gegenstück in der Web-App:
 `docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
+Folgeentwurf (2026-11-26): `meeting-portrait-camera-design.md` – 4K-Kamerabild für ein 9:16-Programm, Kameradrehung,
+Skalierer, Grafik-Formatwächter; er ersetzt die bekannte Grenze „alter Tab an einem 4K-Programm" (Abschnitt 2.7) zum
+Teil (Ebenengröße).
 
 ## 1. Ziel und Grenzen
 
