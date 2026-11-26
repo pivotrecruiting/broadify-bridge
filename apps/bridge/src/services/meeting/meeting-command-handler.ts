@@ -834,10 +834,13 @@ export async function handleMeetingCommand(
       const result = await runMeetingRpc(() =>
         client.cameraRotationSet({ stable_key, rotation }),
       );
+      // Also on an error: the helper takes the rotation before it reopens
+      // the camera, so a failed reopen (`camera_reopen_failed`) leaves the
+      // rotation applied and the camera possibly off; every client reads it.
+      meetingHelperManager.requestStatusPublish("camera_rotation_set");
       if (!result.success) {
         return result;
       }
-      meetingHelperManager.requestStatusPublish("camera_rotation_set");
       const applied: MeetingCameraRotationSetResultT = {
         stable_key,
         rotation,

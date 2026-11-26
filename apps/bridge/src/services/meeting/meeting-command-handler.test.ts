@@ -1752,6 +1752,10 @@ describe("meeting-command-handler", () => {
         error: "Camera could not be opened again.",
         errorCode: "camera_reopen_failed",
       });
+      // The rotation is stored and applied; the camera may now be off, so
+      // every client reads the new state.
+      expect(mockRotationSet).toHaveBeenCalledWith("cam-a", 90);
+      expect(mockRequestStatusPublish).toHaveBeenCalledWith("camera_rotation_set");
     });
   });
 
