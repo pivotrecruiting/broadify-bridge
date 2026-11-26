@@ -453,10 +453,15 @@ export class CommandRouter {
             // Format guard (ADR-0010, addendum 2026-11-26): a client with a
             // stale program format (second tab or device) lays the layer out
             // for the previous canvas. Asked for, it is refused before any
-            // manager, plane mapping or usage count sees it.
+            // manager, plane mapping or usage count sees it. While a start is
+            // in flight (the restart of a format switch, a crash recovery)
+            // the layer is held to the format being started: drawn now, it
+            // would stand on the new program laid out for the old one.
             const mismatch = findMeetingGraphicsFormatMismatch(
               payload,
-              meetingHelperManager.getProgramFormat(),
+              meetingHelperManager.getProgramFormat() ??
+                meetingHelperManager.getPendingStart()?.format ??
+                null,
               resolveMeetingGraphicsPlane(payload),
             );
             if (mismatch) {

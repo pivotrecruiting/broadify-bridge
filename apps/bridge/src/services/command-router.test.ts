@@ -1174,6 +1174,29 @@ describe("command-router", () => {
         expect(meetingFrontGraphicsManager.sendLayer).toHaveBeenCalled();
       });
 
+      it("refuses a stale layer while the engine of a format switch is starting", async () => {
+        const { meetingFrontGraphicsManager } = require("./meeting/meeting-graphics-manager.js");
+        getProgramFormat.mockReturnValue(null);
+        const getPendingStart = jest
+          .spyOn(meetingHelperManager, "getPendingStart")
+          .mockReturnValue({ format: LANDSCAPE_50, settled: new Promise(() => {}) });
+        try {
+          const result = await commandRouter.handleCommand(
+            "graphics_send",
+            portraitLowerThird({ rejectFormatMismatch: true }),
+          );
+
+          expect(result).toMatchObject({
+            success: false,
+            errorCode: "graphics_program_format_mismatch",
+            data: { expected: LANDSCAPE_50, plane: "front" },
+          });
+          expect(meetingFrontGraphicsManager.sendLayer).not.toHaveBeenCalled();
+        } finally {
+          getPendingStart.mockRestore();
+        }
+      });
+
       it("draws the layer while the engine is not running", async () => {
         const { meetingFrontGraphicsManager } = require("./meeting/meeting-graphics-manager.js");
         getProgramFormat.mockReturnValue(null);
