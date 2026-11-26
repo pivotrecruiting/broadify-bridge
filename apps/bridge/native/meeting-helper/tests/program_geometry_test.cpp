@@ -253,22 +253,28 @@ void testCameraSampling() {
   CHECK(near(parseCameraScalerSettings(nullptr, "").sharpen, 0.2f));
 
   // Factor 1 (turned camera in portrait, 1080p in 1080p): today's path.
-  CHECK(!cameraSamplingFor(1.0, defaults).bicubic);
-  CHECK(cameraSamplingFor(1.0, defaults).sharpen == 0.0f);
+  CHECK(!cameraSamplingFor(1.0, defaults, false).bicubic);
+  CHECK(cameraSamplingFor(1.0, defaults, false).sharpen == 0.0f);
   // Enlarged 1.78x: Catmull-Rom + sharpening.
-  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults).bicubic);
-  CHECK(near(cameraSamplingFor(1920.0 / 1080.0, defaults).sharpen, 0.2f));
+  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults, false).bicubic);
+  CHECK(near(cameraSamplingFor(1920.0 / 1080.0, defaults, false).sharpen, 0.2f));
   // Reduced 0.889x (4K portrait) and contained 0.5625x: Catmull-Rom, no sharpening.
-  CHECK(cameraSamplingFor(1920.0 / 2160.0, defaults).bicubic);
-  CHECK(cameraSamplingFor(1920.0 / 2160.0, defaults).sharpen == 0.0f);
-  CHECK(cameraSamplingFor(0.5625, defaults).sharpen == 0.0f);
+  CHECK(cameraSamplingFor(1920.0 / 2160.0, defaults, false).bicubic);
+  CHECK(cameraSamplingFor(1920.0 / 2160.0, defaults, false).sharpen == 0.0f);
+  CHECK(cameraSamplingFor(0.5625, defaults, false).sharpen == 0.0f);
   // Slightly enlarged (below the threshold): Catmull-Rom without sharpening.
-  CHECK(cameraSamplingFor(1.04, defaults).bicubic);
-  CHECK(cameraSamplingFor(1.04, defaults).sharpen == 0.0f);
+  CHECK(cameraSamplingFor(1.04, defaults, false).bicubic);
+  CHECK(cameraSamplingFor(1.04, defaults, false).sharpen == 0.0f);
+  // The keyed presenter enlarged (9:16 keyed 1.78x, a speaker layout above
+  // 1.05, a 720p camera): Catmull-Rom, but no sharpening (halo at the edge).
+  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults, true).bicubic);
+  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults, true).sharpen == 0.0f);
+  CHECK(cameraSamplingFor(1.5, parseCameraScalerSettings(nullptr, "0.4"), true).sharpen == 0.0f);
+  CHECK(!cameraSamplingFor(1.0, defaults, true).bicubic);
   // Bilinear switch: the former sampling at every factor.
   const CameraScalerSettings bilinear = parseCameraScalerSettings("bilinear", "0.4");
-  CHECK(!cameraSamplingFor(1.778, bilinear).bicubic);
-  CHECK(cameraSamplingFor(1.778, bilinear).sharpen == 0.0f);
+  CHECK(!cameraSamplingFor(1.778, bilinear, false).bicubic);
+  CHECK(cameraSamplingFor(1.778, bilinear, false).sharpen == 0.0f);
 }
 
 }  // namespace

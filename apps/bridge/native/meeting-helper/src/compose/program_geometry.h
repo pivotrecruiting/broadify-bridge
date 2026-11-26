@@ -151,22 +151,26 @@ inline CameraScalerSettings parseCameraScalerSettings(const char *scaler,
 // How the camera texture is sampled for one frame: Catmull-Rom whenever the
 // picture is scaled (up or down, e.g. 0.889 from 4K), the plain bilinear
 // path at factor 1 (camera pixels land on program pixels). Light sharpening
-// only when enlarging beyond kCameraUpscaleThreshold. The bilinear switch
-// restores the former picture (no Catmull-Rom, no sharpening).
+// only when enlarging beyond kCameraUpscaleThreshold, and never for the keyed
+// presenter: its mask stays bilinear, so sharpening would steepen the
+// camera's own background next to the hair edge into a halo (not tested on a
+// device yet). The bilinear switch restores the former picture (no
+// Catmull-Rom, no sharpening).
 struct CameraSampling {
   bool bicubic = false;
   float sharpen = 0.0f;
 };
 
 inline CameraSampling cameraSamplingFor(double drawScale,
-                                        const CameraScalerSettings &settings) {
+                                        const CameraScalerSettings &settings,
+                                        bool keyed) {
   CameraSampling sampling;
   if (!settings.bicubic || !std::isfinite(drawScale) ||
       std::abs(drawScale - 1.0) < 1e-3) {
     return sampling;
   }
   sampling.bicubic = true;
-  if (drawScale > kCameraUpscaleThreshold) {
+  if (drawScale > kCameraUpscaleThreshold && !keyed) {
     sampling.sharpen = settings.sharpen;
   }
   return sampling;

@@ -1544,11 +1544,13 @@ bool tryRenderProgramFrameGpu(const Options &options,
       plan.camera.keyed = false;
       plan.camera.mirror = snapshot.cameraRender.mirror;
     }
-    // Catmull-Rom while the picture is scaled, sharpening while enlarged
-    // (the source-pixels-per-program-pixel step is the inverse draw scale).
+    // Catmull-Rom while the picture is scaled, sharpening while the un-keyed
+    // camera is enlarged (the source-pixels-per-program-pixel step is the
+    // inverse draw scale).
     if (plan.camera.present && plan.camera.scaleX > 0.0f) {
       const CameraSampling sampling = cameraSamplingFor(
-          1.0 / static_cast<double>(plan.camera.scaleX), cameraScalerSettings());
+          1.0 / static_cast<double>(plan.camera.scaleX), cameraScalerSettings(),
+          plan.camera.keyed);
       plan.cameraBicubic = sampling.bicubic;
       plan.cameraSharpen = sampling.sharpen;
     }
