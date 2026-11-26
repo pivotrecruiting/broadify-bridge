@@ -47,6 +47,7 @@ describe("meeting-capabilities", () => {
       program_formats: MAC_PROGRAM_FORMATS,
       recording_probe: "pending",
       recording_upload: false,
+      graphics_format_guard: true,
     });
     // Same helper code, but not verified on a Windows device yet.
     expect(getMeetingCapabilities({ platform: "win32" })).toEqual({
@@ -55,6 +56,7 @@ describe("meeting-capabilities", () => {
       program_formats: PROGRAM_FORMATS,
       recording_probe: "pending",
       recording_upload: false,
+      graphics_format_guard: true,
     });
     expect(getMeetingCapabilities({ platform: "linux" })).toMatchObject({
       program_portrait: false,
@@ -62,6 +64,13 @@ describe("meeting-capabilities", () => {
       program_formats: PROGRAM_FORMATS,
     });
   });
+
+  it.each(["darwin", "win32", "linux"] as NodeJS.Platform[])(
+    "advertises the graphics format guard on %s (a command-router check)",
+    (platform) => {
+      expect(getMeetingCapabilities({ platform }).graphics_format_guard).toBe(true);
+    },
+  );
 
   it("advertises 1080p everywhere: at 25/30 fps, on macOS at 50/60 fps as well, no 4K", () => {
     expect(MEETING_PROGRAM_FORMAT_LIMITS).toEqual({ darwin: MAC_PROGRAM_FORMATS });

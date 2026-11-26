@@ -534,6 +534,17 @@ export type MeetingCapabilitiesT = {
      * `meeting_recording_upload_configure`. Absent on older bridges: unsupported.
      */
     recording_upload?: boolean;
+    /**
+     * `graphics_send` honours `rejectFormatMismatch: true` on meeting layers
+     * (ADR-0010, addendum 2026-11-26): a layer whose `bundle.manifest.render`
+     * differs in width or height from the running program is refused with
+     * `graphics_program_format_mismatch` and `data`
+     * `GraphicsProgramFormatMismatchDataT` instead of being drawn. A frame
+     * rate difference alone is not refused. Without the flag the bridge draws
+     * the layer as before (warning in the log). True on every platform; absent
+     * on older bridges, which drop the unknown field: send it only when set.
+     */
+    graphics_format_guard?: boolean;
 };
 /** State of one recording upload task on the bridge (ADR-0011). */
 export type MeetingRecordingUploadTaskStateT = "queued" | "hashing" | "uploading" | "completing" | "done" | "failed" | "cancelled";
@@ -607,6 +618,26 @@ export type MeetingProgramFormatT = {
     width: number;
     height: number;
     fps: number;
+};
+/**
+ * `command_result.data` of a `graphics_send` refused with `errorCode`
+ * `graphics_program_format_mismatch` (only sent with `rejectFormatMismatch:
+ * true`, see `MeetingCapabilitiesT.graphics_format_guard`): the layer was
+ * laid out for another program format than the one the engine runs. Nothing
+ * of the layer was drawn. Read the meeting state again, lay the layer out for
+ * `expected` and send it once more.
+ */
+export type GraphicsProgramFormatMismatchDataT = {
+    /** `program_format` of the running engine. */
+    expected: MeetingProgramFormatT;
+    /** `bundle.manifest.render` of the refused layer; `fps` null when it was not sent. */
+    got: {
+        width: number;
+        height: number;
+        fps: number | null;
+    };
+    /** Meeting compositor plane the layer was meant for. */
+    plane: "back" | "front";
 };
 /**
  * Mode-driven Studio restoration (`mode_activate`)
