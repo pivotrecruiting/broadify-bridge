@@ -28,6 +28,7 @@
 #endif
 #include "recorder/meeting_recorder.h"
 #include "util/frame_fit.h"
+#include "util/frame_rotate.h"
 #include "util/helper_event_log.h"
 #include "util/json_utils.h"
 #include "util/win_qos.h"
@@ -42,6 +43,7 @@
 #include <cstdlib>
 #include <deque>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -777,8 +779,21 @@ struct PipelineRuntimeState {
   int pipCameraIndex = -1;
   bool autoDirectorEnabled = false;
   float autoDirectorThreshold = 0.02f;
+  // Clockwise rotation (degrees) of each open camera by index
+  // (MeetingState::cameraRotationByIndex), copied once per tick.
+  std::map<int, uint32_t> cameraRotationByIndex;
   std::string mode = "idle";
 };
+
+// Rotation of the camera at `cameraIndex` for this tick.
+CameraRotation runtimeCameraRotation(const PipelineRuntimeState &runtime,
+                                     int cameraIndex) {
+  const auto entry = runtime.cameraRotationByIndex.find(cameraIndex);
+  if (entry == runtime.cameraRotationByIndex.end()) {
+    return CameraRotation::None;
+  }
+  return cameraRotationFromDegrees(entry->second).value_or(CameraRotation::None);
+}
 
 bool hasActiveOutputConsumer(const PipelineRuntimeState &runtime) {
   return runtime.framebusRunning || runtime.previewClients > 0 ||
@@ -1957,6 +1972,9 @@ void runFramePipeline(const Options &options,
   VideoFrame latestCameraFrame;
   VideoFrame latestPipFrame;
   VideoFrame latestScreenFrame;
+  // Second buffer of the camera rotation: each new (program or PiP) camera
+  // frame is turned into it and swapped in, so both keep their capacity.
+  VideoFrame rotatedCameraScratch;
   uint64_t lastPipCameraTimestampNs = 0u;
   uint64_t lastCameraTimestampNs = 0u;
   uint64_t lastScreenTimestampNs = 0u;
@@ -2029,6 +2047,7 @@ void runFramePipeline(const Options &options,
       runtime.pipCameraIndex = state.pipCameraIndex;
       runtime.autoDirectorEnabled = state.autoDirectorEnabled;
       runtime.autoDirectorThreshold = state.autoDirectorThreshold;
+      runtime.cameraRotationByIndex = state.cameraRotationByIndex;
     }
 
     // Conference auto-director: cut the program to the loudest camera. Runs
@@ -2139,6 +2158,14 @@ void runFramePipeline(const Options &options,
 #endif
           !latestCameraFrame.rgba.empty();
       if (hasNewCameraFrame) {
+        // A camera mounted upright: turn its picture back once per new frame,
+        // before keyer, compositor and every sink (ADR-0010 addendum
+        // 2026-11-26). The timestamp is carried over.
+        if (rotateRgbaFrame(latestCameraFrame,
+                            runtimeCameraRotation(runtime, camera.activeCameraIndex()),
+                            rotatedCameraScratch)) {
+          std::swap(latestCameraFrame, rotatedCameraScratch);
+        }
         lastCameraTimestampNs = latestCameraFrame.timestampNs;
         lastCameraFrameAt = programStart;
         cameraWatchdogStartAt = programStart;
@@ -2202,7 +2229,16 @@ void runFramePipeline(const Options &options,
                 "{\"type\":\"camera_stalled\",\"event\":\"reopen\","
               "\"reopen_count_lifetime\":" +
                 std::to_string(cameraReopenBackoff.reopenCount) + "}");
-            const CaptureRequestSize captureSize = captureRequestSize(options);
+            // The size the program camera was last opened with (its
+            // capture plan), the landscape canvas equivalent before that.
+            CaptureRequestSize captureSize = captureRequestSize(options);
+            {
+              std::lock_guard<std::mutex> lock(state.mutex);
+              if (state.programCameraPlanned) {
+                captureSize.width = state.programCameraPlan.width;
+                captureSize.height = state.programCameraPlan.height;
+              }
+            }
             camera.reopen(captureSize.width, captureSize.height, options.fps);
           }
 #endif
@@ -2215,8 +2251,14 @@ void runFramePipeline(const Options &options,
                              runtime.pipCameraIndex >= 0 &&
                              runtime.pipCameraIndex != camera.activeCameraIndex();
       if (pipActive) {
-        camera.copyLatestFrameFrom(runtime.pipCameraIndex,
-                                   lastPipCameraTimestampNs, latestPipFrame);
+        const bool hasNewPipFrame = camera.copyLatestFrameFrom(
+            runtime.pipCameraIndex, lastPipCameraTimestampNs, latestPipFrame);
+        if (hasNewPipFrame &&
+            rotateRgbaFrame(latestPipFrame,
+                            runtimeCameraRotation(runtime, runtime.pipCameraIndex),
+                            rotatedCameraScratch)) {
+          std::swap(latestPipFrame, rotatedCameraScratch);
+        }
         if (!latestPipFrame.rgba.empty()) {
           lastPipCameraTimestampNs = latestPipFrame.timestampNs;
         }

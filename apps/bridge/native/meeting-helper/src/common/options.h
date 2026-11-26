@@ -31,6 +31,12 @@ struct Options {
   uint32_t fps = 30;
   uint16_t previewPort = 9123;
   uint16_t vcamFramePort = 18787;
+  // --camera-uhd-portrait-max-fps: highest program frame rate at which a
+  // portrait program may capture an upright camera in 4K (planCameraCapture,
+  // ADR-0010 addendum 2026-11-26). 0 = not given: this host does not capture
+  // 4K for a portrait program (upscale_reason "host"). The bridge passes it
+  // only where `camera_uhd_portrait` is released.
+  uint32_t cameraUhdPortraitMaxFps = 0;
 };
 
 // Size requested from the capture backends (camera modes, screen capture

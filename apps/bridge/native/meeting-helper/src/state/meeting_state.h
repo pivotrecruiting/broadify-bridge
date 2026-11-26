@@ -1,7 +1,9 @@
 #pragma once
 
+#include "capture/camera_capture_plan.h"
 #include "keyer/keyer.h"
 
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -81,6 +83,20 @@ struct CameraRenderState {
 
 struct MeetingState {
   mutable std::mutex mutex;
+  // Clockwise rotation per camera (ADR-0010 addendum 2026-11-26), keyed by
+  // stable_key as camera.rotation.set received it; 0 is not stored. The
+  // bridge owns the persistent copy and replays it into every new helper.
+  std::map<std::string, uint32_t> cameraRotations;
+  // The same rotations by camera index of the current enumeration, for the
+  // pipeline (it never enumerates). Refreshed by the control server whenever
+  // it lists cameras for a start or a rotation change.
+  std::map<int, uint32_t> cameraRotationByIndex;
+  // Capture plan of the program camera as last opened (planCameraCapture);
+  // `planned` false until the first camera start. Read by state.get for
+  // requested_width/height and upscale_reason, and by the Windows stall
+  // reopen for the size to ask for again.
+  bool programCameraPlanned = false;
+  CameraCapturePlan programCameraPlan;
   bool cameraRunning = false;
   bool cameraStalled = false;
   int activeCameraIndex = -1;

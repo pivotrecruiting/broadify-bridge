@@ -82,6 +82,7 @@ set(MEETING_HELPER_SOURCES
   ../vcam-helper/Shared/src/framebus_reader.c
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
+  src/capture/camera_capture_plan.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
   src/capture/screen_capture_source.cpp
@@ -125,6 +126,7 @@ set(MEETING_HELPER_SOURCES
   src/recorder/recorder_frame_mailbox.cpp
   src/recorder/recording_probe.cpp
   src/util/frame_fit.cpp
+  src/util/frame_rotate.cpp
   src/util/sha256.cpp
   src/util/pixel_swizzle.cpp
   src/util/win_qos.cpp
@@ -501,6 +503,17 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/background_image_cache_test.cpp
     src/compose/background_image_cache.cpp
   )
+  # Camera capture size per program, rotation and the upscale reasons
+  # (ADR-0010 addendum 2026-11-26).
+  add_executable(camera_capture_plan_test
+    tests/camera_capture_plan_test.cpp
+    src/capture/camera_capture_plan.cpp
+  )
+  # Clockwise camera rotation: vImage path (macOS) equals the scalar path.
+  add_executable(frame_rotate_test
+    tests/frame_rotate_test.cpp
+    src/util/frame_rotate.cpp
+  )
   # argv/env decoding keeps UTF-8 path bytes intact (--models-dir, --event-log).
   add_executable(options_test
     tests/options_test.cpp
@@ -583,6 +596,7 @@ if(MEETING_HELPER_BUILD_TESTS)
   endif()
   set(CONTROL_SERVER_TEST_SOURCES
     tests/control_server_test.cpp
+    src/capture/camera_capture_plan.cpp
     src/common/options.cpp
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
@@ -594,6 +608,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     src/preview/vcam_shm_layout.cpp
     src/preview/vcam_shm_ring_win.cpp
     src/recorder/meeting_recorder_stub.cpp
+    src/util/frame_rotate.cpp
     src/util/pixel_swizzle.cpp
   )
   if(WIN32)
@@ -665,6 +680,8 @@ if(MEETING_HELPER_BUILD_TESTS)
     media_page_cache_test
     background_image_cache_test
     options_test
+    camera_capture_plan_test
+    frame_rotate_test
     program_geometry_test
     frame_fit_test
     fitted_image_test
@@ -698,7 +715,10 @@ if(MEETING_HELPER_BUILD_TESTS)
         target_link_libraries(${helper_test} PRIVATE shell32)
       endif()
     elseif(APPLE AND (helper_test STREQUAL "raw_frame_server_test" OR
-                      helper_test STREQUAL "frame_fit_test"))
+                      helper_test STREQUAL "frame_fit_test" OR
+                      helper_test STREQUAL "frame_rotate_test" OR
+                      helper_test STREQUAL "control_server_test" OR
+                      helper_test STREQUAL "program_stream_rpc_test"))
       target_link_libraries(${helper_test} PRIVATE "-framework Accelerate")
     endif()
     if(NOT WIN32 AND (helper_test STREQUAL "liveness_watchdog_test" OR
