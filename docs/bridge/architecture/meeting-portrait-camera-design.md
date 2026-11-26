@@ -108,7 +108,9 @@ Regeln:
   meldet und den die Web-App zum Rechnen nimmt. Nicht `outputConfig.format` der Ebene: Während eines Neustarts werden
   die beiden Ebenen nacheinander umgestellt (vordere rund 30 ms nach der hinteren); ein Client mit dem neuen, richtigen
   Format würde sonst in diesem Fenster abgelehnt.
-- Abgelehnt wird nur, wenn **alle** zutreffen: Flag `true`; Engine läuft (`getProgramFormat()` nicht `null`);
+- Abgelehnt wird nur, wenn **alle** zutreffen: Flag `true`; Engine läuft (`getProgramFormat()` nicht `null`) oder
+  startet (dann gilt das Format des laufenden Starts, `getPendingStart().format`: Neustart eines Formatwechsels,
+  Absturz-Neustart; Nachtrag nach dem Review 2026-11-26);
   `manifest.render.width` und `.height` sind Zahlen; eine davon weicht ab. Nur Bildrate verschieden: keine Ablehnung
   (das Layout hängt nicht an der Bildrate), weiter Warnung und Angleichung wie heute.
 - Ohne Flag (ältere Web-App, Stream-Deck-Ausführung eines alten Tabs, Studio): unverändert, Warnung + Angleichung von
