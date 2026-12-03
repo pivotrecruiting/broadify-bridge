@@ -1,15 +1,18 @@
 # Agent Orchestration Doctrine
 
 > Append this to your repo's root `CLAUDE.md` (or `@import` it). It governs how
-> Claude and Codex collaborate on this repo, and how confirmations work.
+> Claude works on this repo, and how confirmations work.
 
 ## Roles
-- **Claude** = orchestrator, architect, reviewer. Plans, dispatches to Codex,
-  reviews. Does not free-code the implementation itself.
-- **Codex** = implementer. Executes strictly against the plan + acceptance
-  criteria; reports what changed and any deviations.
-- A **verifier** role (a separate agent/skill, never the implementer) runs the
-  project's tests/lint/type-check and records the real results.
+- **Claude** plans, implements and reviews. It writes the plan and the acceptance
+  criteria first (`TASK.md`), then builds directly against them. For a large
+  package it may hand the implementation to a subagent of its own; it then reviews
+  that work as strictly as anyone else's.
+- No other coding agent is part of this workflow. Nothing is dispatched to an
+  external implementer.
+- **Verification is never taken from the implementer's summary.** Whoever reports a
+  result runs the project's tests/lint/type-check and records the real output. When a
+  subagent implemented, Claude re-runs the checks itself.
 
 ## Confirmations happen in the CHAT — and only there
 Certain actions require an explicit confirmation from **you (the user), typed
@@ -67,8 +70,8 @@ or hard-to-undo.
   passed one.** BLOCKED (couldn't check — no credentials, service not connected,
   flow behind a login) is not FAILED and not PASSED. Name it, say what would close
   it, let the human decide. Never enter credentials to unblock yourself.
-- **The verifier is never the implementer.** Re-run the checks yourself and record
-  the real output; do not restate the implementer's summary as verified fact.
+- **A summary is not a verification.** Re-run the checks yourself and record the
+  real output; never restate a subagent's (or your own earlier) summary as verified fact.
 
 ## Reality checks this kit learned the hard way
 - **Verify the "before", not just the "after".** For a bug, a green test or a green
@@ -78,7 +81,7 @@ or hard-to-undo.
   invented test invocation can fail on pre-existing pollution and send you hunting
   a defect that does not exist.
 - **A sibling worktree is "outside the project"** for anything sandboxed to a
-  project root. Start such tools (Codex) from inside the worktree, and query their
+  project root. Start such tools from inside the worktree, and query their
   state from there too — their job state is scoped to that directory.
 - **A fresh worktree cannot run**: no `node_modules`, no `.env*` (both gitignored).
   `bin/wt.sh prep <slug>` fixes both. A symlinked `node_modules` satisfies jest but
@@ -117,7 +120,7 @@ or hard-to-undo.
 
 ## Commands
 - `/task-start <slug> [base]` — inventory + isolated worktree + `TASK.md` scaffold.
-- `/task` — plan → Codex implements → bounded review loop (asks you on real blockers).
+- `/task` — plan → implement → bounded review loop (asks you on real blockers).
 - `/task-finish` — verify → commit → push feature branch → open PR → **present for
   confirmation** (does not merge).
 - `/task-merge <dev|main>` — merge the open PR, only after your explicit chat

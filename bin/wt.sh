@@ -16,7 +16,7 @@
 # Worktrees are placed in a SIBLING folder so they never nest inside the repo.
 # Two consequences that will bite you if you don't know them:
 #   - A sibling worktree is "outside the project" for anything that sandboxes to a
-#     project root. Codex started from the repo rejects EVERY write into it
+#     project root. Such a tool started from the repo rejects EVERY write into it
 #     ("patch rejected: writing outside of the project") — start it from inside
 #     the worktree instead.
 #   - The worktree has no node_modules and no .env* (both gitignored). Symlinking
@@ -76,7 +76,7 @@ new () {
                 server on the default port serves the base branch, i.e. the
                 code WITHOUT this task's changes.
   Work on it:   cd "${path}" && run /task there.
-                Tools that sandbox to a project root (Codex) must be started
+                Tools that sandbox to a project root must be started
                 from inside this directory, not from the repo.
 EOF
 }
