@@ -117,7 +117,9 @@ Eigenschaften:
   Concurrency-Queue aufgenommen.
 - `command_started` bedeutet: lokale Ausfuehrung hat begonnen; erst ab hier
   laeuft der Execution-Timeout.
-- Bei Side-Effects fuehrt die Bridge Commands seriell aus.
+- Bei Side-Effects fuehrt die Bridge Commands pro Lane seriell aus. Die Lane
+  ist der `concurrencyKey` der Policy; Layer-Commands fuer eine Meeting-Ebene
+  laufen in `meeting.graphics` (siehe `docs/bridge/features/graphics-commands.md`).
 - Read-only Commands koennen parallel laufen, aber bounded.
 
 ## Dataflow 2: Bridge Offline

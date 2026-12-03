@@ -59,6 +59,17 @@ type RendererReadyAckT = {
   rendererConfigGeneration?: number;
 };
 
+export type ElectronRendererClientOptionsT = {
+  /**
+   * Env entries for this client's renderer child, applied on top of the
+   * inherited process env at every spawn (cold start and recovery respawn).
+   * Lets a manager with a fixed FrameBus hand its bus identity to its own
+   * child without publishing it to the process env that the Studio manager
+   * and its output helpers read. Omitted: the child inherits the env as is.
+   */
+  spawnEnv?: Readonly<Record<string, string>>;
+};
+
 /**
  * Electron-based offscreen renderer client.
  *
@@ -103,6 +114,11 @@ export class ElectronRendererClient implements GraphicsRenderer {
   private lifecycleState: GraphicsRendererLifecycleStateT = "ready";
   private recoveryAttemptTimes: number[] = [];
   private initializePromise: Promise<void> | null = null;
+  private readonly spawnEnv: Readonly<Record<string, string>>;
+
+  constructor(options: ElectronRendererClientOptionsT = {}) {
+    this.spawnEnv = options.spawnEnv ?? {};
+  }
 
   /**
    * Initialize the renderer process and IPC channel. Concurrent callers join
@@ -178,7 +194,9 @@ export class ElectronRendererClient implements GraphicsRenderer {
       `[GraphicsRenderer] Spawning: ${electronBinary} --graphics-renderer --renderer-entry ${entry}`,
     );
 
-    const env = { ...process.env } as Record<string, string>;
+    // The entries set below (parent pid, profile dir, IPC handshake) are owned
+    // by this client and deliberately win over spawnEnv.
+    const env = { ...process.env, ...this.spawnEnv } as Record<string, string>;
     delete env.ELECTRON_RUN_AS_NODE;
     env.BRIDGE_PARENT_PID = String(process.pid);
     if (this.launchWithGpuDisabled) {

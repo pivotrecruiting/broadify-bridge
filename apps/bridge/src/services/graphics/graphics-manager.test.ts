@@ -1,5 +1,6 @@
 import { getBridgeContext, setBridgeContext } from "../bridge-context.js";
 import { recordSwitcherEvent } from "../session-log/session-log-service.js";
+import { browserInputRuntime } from "./browser-input-runtime.js";
 import { GraphicsError } from "./graphics-errors.js";
 import { GraphicsManager } from "./graphics-manager.js";
 import { GraphicsOutputTransitionError } from "./graphics-output-transition-service.js";
@@ -947,6 +948,158 @@ describe("GraphicsManager with configured outputs", () => {
       "state_inconsistent",
       expect.stringContaining("missing-layer")
     );
+  });
+
+  describe("browser-input runtime ownership", () => {
+    const createFrameBusConfig = () => ({
+      outputKey: "framebus" as const,
+      targets: {},
+      format: { width: 1920, height: 1080, fps: 30 },
+      range: "full" as const,
+      colorspace: "rec709" as const,
+    });
+    const createMeetingPlaneManager = (plane: "back" | "front") =>
+      createManagerWithRealTransition(undefined, {
+        sourceId: `meeting-${plane}`,
+        frameBusOverrides: { name: `bfy-meet-gfx-${plane}`, slotCount: 3 },
+        persistOutputConfig: false,
+      });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      browserInputRuntime.configure(null);
+    });
+
+    it("a manager built without an injected runtime never touches the shared runtime", async () => {
+      const mutators = [
+        "configure",
+        "clearLayers",
+        "upsertLayer",
+        "updateValues",
+        "updateLayout",
+        "removeLayer",
+        "removePreset",
+        "reportError",
+        "markBrowserClientSeen",
+        "registerBrowserClient",
+        "unregisterBrowserClient",
+      ] as const;
+      const spies = mutators.map((mutator) =>
+        jest.spyOn(browserInputRuntime, mutator),
+      );
+      const subscribe = jest.spyOn(browserInputRuntime, "subscribe");
+      // Every mutator bumps the state version, so this also covers mutators
+      // added to the runtime after this list was written.
+      const stateVersionBefore = browserInputRuntime.getSnapshot().stateVersion;
+
+      const manager = createMeetingPlaneManager("back");
+      await manager.initialize();
+      await manager.configureOutputs(createFrameBusConfig());
+      await manager.sendLayer(createTestPatternPayload());
+      await manager.updateValues({ layerId: "test-pattern", values: {} });
+      await manager.removeLayer({ layerId: "test-pattern" });
+      await manager.shutdown();
+
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(browserInputRuntime.getSnapshot().stateVersion).toBe(
+        stateVersionBefore,
+      );
+      expect(manager.getStatus().browserInput).toBeNull();
+    });
+
+    it("a Studio manager on browser_input keeps its layers and status while two other managers configure framebus and shut down", async () => {
+      const studio = createManagerWithRealTransition(undefined, {
+        browserInputRuntime,
+      });
+      await studio.initialize();
+      await studio.configureOutputs({
+        ...createValidConfig(),
+        outputKey: "browser_input",
+      });
+      await studio.sendLayer(createTestPatternPayload());
+      const expectStudioBrowserInputIntact = () => {
+        expect(
+          browserInputRuntime.getSnapshot().layers.map((layer) => layer.layerId),
+        ).toEqual(["test-pattern"]);
+        expect(browserInputRuntime.getStatus()).toMatchObject({
+          mode: "browser_input",
+          stateStatus: "ready",
+        });
+        expect(studio.getStatus().browserInput).toMatchObject({
+          mode: "browser_input",
+          stateStatus: "ready",
+        });
+      };
+      expectStudioBrowserInputIntact();
+
+      const back = createMeetingPlaneManager("back");
+      const front = createMeetingPlaneManager("front");
+      for (const meetingManager of [back, front]) {
+        await meetingManager.initialize();
+        await meetingManager.configureOutputs(createFrameBusConfig());
+      }
+      expectStudioBrowserInputIntact();
+
+      await back.shutdown();
+      await front.shutdown();
+      expectStudioBrowserInputIntact();
+
+      // The vMix page still follows the Studio session afterwards.
+      await studio.removeLayer({ layerId: "test-pattern" });
+      expect(browserInputRuntime.getSnapshot().layers).toEqual([]);
+      expect(browserInputRuntime.getStatus()).toMatchObject({
+        stateStatus: "empty",
+      });
+    });
+
+    it("the Studio singleton projects browser_input layers into the shared runtime the vMix route serves", async () => {
+      const savedEnv = { ...process.env };
+      // No renderer child and no output validation for the real singleton.
+      process.env.BRIDGE_GRAPHICS_RENDERER = "stub";
+      process.env.DEVELOPMENT = "true";
+      try {
+        // Own module registry: the singleton is built at import with this env.
+        await jest.isolateModulesAsync(async () => {
+          const bridgeContext = await import("../bridge-context.js");
+          bridgeContext.setBridgeContext(getBridgeContext());
+          const { browserInputRuntime: sharedRuntime } = await import(
+            "./browser-input-runtime.js"
+          );
+          const { graphicsManager } = await import("./graphics-manager.js");
+
+          await graphicsManager.configureOutputs({
+            ...createValidConfig(),
+            outputKey: "browser_input",
+          });
+          await graphicsManager.sendLayer(createTestPatternPayload());
+
+          expect(
+            sharedRuntime.getSnapshot().layers.map((layer) => layer.layerId),
+          ).toEqual(["test-pattern"]);
+          expect(sharedRuntime.getStatus()).toMatchObject({
+            mode: "browser_input",
+            stateStatus: "ready",
+          });
+          expect(graphicsManager.getStatus().browserInput).toMatchObject({
+            mode: "browser_input",
+            stateStatus: "ready",
+          });
+
+          await graphicsManager.shutdown();
+          expect(sharedRuntime.getStatus()).toBeNull();
+        });
+      } finally {
+        for (const key of Object.keys(process.env)) {
+          if (!(key in savedEnv)) {
+            delete process.env[key];
+          }
+        }
+        Object.assign(process.env, savedEnv);
+      }
+    });
   });
 
   it("sendLayer rejects when durationMs is set without presetId", async () => {

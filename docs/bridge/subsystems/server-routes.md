@@ -72,6 +72,7 @@ flowchart LR
 - Routen sind lokal oder token-geschützt (`BRIDGE_API_TOKEN`, Header `x-bridge-auth` / `Authorization`).
 - Payload‑Validierung via Zod in den jeweiligen Routen.
 - Der Browser-Input-Pfad ist fuer `v1` same-machine-first modelliert: die Bridge liefert in Status-Metadaten bewusst Loopback-URLs (`127.0.0.1`) aus, auch wenn die HTTP-Bindung im LAN weiter gefasst ist.
+- Die Browser-Input-Routen liefern den Zustand der geteilten `browserInputRuntime` aus. Nur der Studio-`graphicsManager` schreibt in sie; die Meeting-Planes haben eigene, private Runtimes und veraendern die Seite nicht.
 - Remote-Zugriff auf Browser-Input-Routen ist nur ueber den bestehenden local-or-token Guard erlaubt; unautorisierte WebSocket-Clients werden sofort mit Policy-Violation geschlossen.
 
 ## Relevante Dateien

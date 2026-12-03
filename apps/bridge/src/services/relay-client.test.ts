@@ -984,6 +984,161 @@ describe("RelayClient", () => {
     await flushAsync();
   });
 
+  it("runs a meeting-layer graphics_send while a Studio graphics_configure_outputs is still running", async () => {
+    // Both sends are the same command; the meeting layer lives on the meeting
+    // planes, so a Studio output apply (16 s SLA) must not hold it back.
+    const socket = new FakeWebSocket();
+    const logger = createLogger();
+    const studioConfigure = createDeferred<{ success: true; data: object }>();
+    const handleCommand = jest.fn((command) => {
+      if (command === "graphics_configure_outputs") {
+        return studioConfigure.promise;
+      }
+      return Promise.resolve({ success: true, data: {} });
+    });
+    const client = new RelayClient("bridge-1", "ws://relay.test", logger, undefined, {
+      createWebSocket: () => socket,
+      getEnrollmentPublicKey: async () => {
+        throw new Error("no identity");
+      },
+      verifySignedCommand: async () => undefined,
+      isRelayCommand: () => true,
+      handleCommand,
+    });
+
+    await client.connect();
+    socket.open();
+    await flushAsync();
+    socket.sent = [];
+
+    socket.receiveJson({
+      type: "command",
+      requestId: "req-studio-configure",
+      command: "graphics_configure_outputs",
+      payload: { outputKey: "video_sdi" },
+    });
+    socket.receiveJson({
+      type: "command",
+      requestId: "req-studio-send",
+      command: "graphics_send",
+      payload: { layerId: "lower-third-1" },
+    });
+    socket.receiveJson({
+      type: "command",
+      requestId: "req-meeting-send",
+      command: "graphics_send",
+      payload: { layerId: "meeting-preset-1-lower-third" },
+    });
+    await flushAsync();
+
+    // The meeting send ran and answered; the Studio send still waits in the
+    // Studio lane behind the pending output apply.
+    expect(handleCommand).toHaveBeenCalledTimes(2);
+    expect(handleCommand).toHaveBeenCalledWith("graphics_send", {
+      layerId: "meeting-preset-1-lower-third",
+    });
+    expect(handleCommand).not.toHaveBeenCalledWith("graphics_send", {
+      layerId: "lower-third-1",
+    });
+    const sentTypes = () =>
+      socket.sent.map((raw) => {
+        const message = JSON.parse(raw) as { type: string; requestId?: string };
+        return `${message.type}:${message.requestId ?? ""}`;
+      });
+    expect(sentTypes()).toContain("command_result:req-meeting-send");
+    expect(sentTypes()).not.toContain("command_result:req-studio-send");
+    expect(sentTypes()).not.toContain("command_result:req-studio-configure");
+    // Each message names the lane the command waits in, with its position there.
+    const queuedMessages = socket.sent
+      .map(
+        (raw) =>
+          JSON.parse(raw) as {
+            type: string;
+            requestId?: string;
+            concurrencyKey?: string;
+            queuePosition?: number;
+          },
+      )
+      .filter((message) => message.type === "command_queued");
+    expect(queuedMessages).toEqual([
+      expect.objectContaining({
+        requestId: "req-studio-configure",
+        concurrencyKey: "graphics",
+        queuePosition: 0,
+      }),
+      expect.objectContaining({
+        requestId: "req-studio-send",
+        concurrencyKey: "graphics",
+        queuePosition: 1,
+      }),
+      expect.objectContaining({
+        requestId: "req-meeting-send",
+        concurrencyKey: "meeting.graphics",
+        queuePosition: 0,
+      }),
+    ]);
+
+    studioConfigure.resolve({ success: true, data: {} });
+    await flushAsync();
+    await flushAsync();
+
+    expect(handleCommand).toHaveBeenCalledTimes(3);
+    expect(handleCommand).toHaveBeenLastCalledWith("graphics_send", {
+      layerId: "lower-third-1",
+    });
+    expect(sentTypes()).toContain("command_result:req-studio-configure");
+    expect(sentTypes()).toContain("command_result:req-studio-send");
+  });
+
+  it("runs meeting-layer graphics commands serially among themselves", async () => {
+    const socket = new FakeWebSocket();
+    const logger = createLogger();
+    const firstSend = createDeferred<{ success: true; data: object }>();
+    const handleCommand = jest
+      .fn()
+      .mockReturnValueOnce(firstSend.promise)
+      .mockResolvedValue({ success: true, data: {} });
+    const client = new RelayClient("bridge-1", "ws://relay.test", logger, undefined, {
+      createWebSocket: () => socket,
+      getEnrollmentPublicKey: async () => {
+        throw new Error("no identity");
+      },
+      verifySignedCommand: async () => undefined,
+      isRelayCommand: () => true,
+      handleCommand,
+    });
+
+    await client.connect();
+    socket.open();
+    await flushAsync();
+    socket.sent = [];
+
+    socket.receiveJson({
+      type: "command",
+      requestId: "req-meeting-send",
+      command: "graphics_send",
+      payload: { layerId: "meeting-preset-1-lower-third" },
+    });
+    socket.receiveJson({
+      type: "command",
+      requestId: "req-meeting-remove",
+      command: "graphics_remove",
+      payload: { layerId: "meeting-preset-1-lower-third" },
+    });
+    await flushAsync();
+
+    expect(handleCommand).toHaveBeenCalledTimes(1);
+
+    firstSend.resolve({ success: true, data: {} });
+    await flushAsync();
+    await flushAsync();
+
+    expect(handleCommand).toHaveBeenCalledTimes(2);
+    expect(handleCommand).toHaveBeenLastCalledWith("graphics_remove", {
+      layerId: "meeting-preset-1-lower-third",
+    });
+  });
+
   it("rejects side-effect commands beyond the per-key queue depth with queue_overflow", async () => {
     const socket = new FakeWebSocket();
     const logger = createLogger();

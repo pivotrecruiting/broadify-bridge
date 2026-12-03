@@ -273,7 +273,16 @@ Timeout-Policy der Bridge-SSOT: `apps/bridge/src/services/relay-command-policy.t
 | Graphics configure/send/update/remove | 20s | 16s |
 | Helper-start Commands | 35s | 30s |
 
-Side-effecting Commands laufen pro Bridge seriell. Read-only Commands laufen
+Side-effecting Commands laufen pro Lane seriell; verschiedene Lanes laufen
+unabhaengig voneinander. Die Lane ist der `concurrencyKey` der Command-Policy,
+mit einer Ausnahme: `graphics_send`, `graphics_update_values`,
+`graphics_update_layout` und `graphics_remove` fuer eine Meeting-Ebene
+(`layerId` beginnt mit `meeting-`) laufen in der Lane `meeting.graphics` statt
+`graphics` (`resolveRelayCommandLane`), damit ein Studio-Output-Wechsel keine
+Meeting-Grafik aufhaelt. Das ist die Lane, in der auch die Meeting-Planes
+konfiguriert werden. `command_queued`/`command_started` melden als
+`concurrencyKey` die Lane, in der der Command wirklich wartet und laeuft.
+Read-only Commands laufen
 parallel, aber begrenzt (`BRIDGE_RELAY_READ_ONLY_COMMAND_CONCURRENCY`, Default
 `4`). Doppelte `requestId`s werden auch waehrend laufender Ausfuehrung auf das
 in-flight Result dedupliziert und nicht erneut ausgefuehrt.

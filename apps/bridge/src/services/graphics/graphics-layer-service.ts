@@ -2,9 +2,9 @@ import { getBridgeContext } from "../bridge-context.js";
 import type { GraphicsCategoryT } from "./graphics-schemas.js";
 import type { GraphicsRenderer } from "./renderer/graphics-renderer.js";
 import type { GraphicsLayerStateT, PreparedLayerT } from "./graphics-manager-types.js";
+import { isMeetingLayerId } from "./meeting-layer-id.js";
 
 const MAX_ACTIVE_LAYERS = 4;
-const MEETING_LAYER_ID_PREFIX = "meeting-";
 
 type RemoveLayerDepsT = {
   renderer: GraphicsRenderer;
@@ -13,10 +13,6 @@ type RemoveLayerDepsT = {
 };
 
 type LayerStateDepsT = Pick<RemoveLayerDepsT, "layers" | "categoryToLayer">;
-
-function isMeetingScopedLayer(layerId: string): boolean {
-  return layerId.startsWith(MEETING_LAYER_ID_PREFIX);
-}
 
 /**
  * Remove a layer from in-memory state only.
@@ -78,7 +74,7 @@ export function validateLayerLimits(
   const existingLayer = layers.get(layerId);
   const layerInCategory = categoryToLayer.get(category);
   if (
-    !isMeetingScopedLayer(layerId) &&
+    !isMeetingLayerId(layerId) &&
     layerInCategory &&
     layerInCategory !== layerId
   ) {
@@ -138,7 +134,7 @@ export function storePreparedLayerState(
     reportPresetId: params.data.reportPresetId,
   });
 
-  if (!isMeetingScopedLayer(params.data.layerId)) {
+  if (!isMeetingLayerId(params.data.layerId)) {
     params.categoryToLayer.set(params.data.category, params.data.layerId);
   }
 }

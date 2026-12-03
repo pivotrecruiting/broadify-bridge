@@ -155,6 +155,7 @@ import {
 import { MeetingHelperRequestError } from "./meeting-helper-client.js";
 import { meetingContentSourceState } from "./meeting-content-source-state.js";
 import { setBridgeContext } from "../bridge-context.js";
+import { buildFrameBusConfig } from "../graphics/framebus/framebus-config.js";
 
 const mockClient = {
   getState: jest.fn(),
@@ -1514,42 +1515,6 @@ describe("meeting-command-handler", () => {
       });
     });
 
-    it("restores the previous FrameBus env after configuring meeting graphics", async () => {
-      process.env.BRIDGE_FRAMEBUS_NAME = "studio-bus";
-      process.env.BRIDGE_FRAMEBUS_SLOT_COUNT = "4";
-      process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT = "1";
-
-      const result = await handleMeetingCommand(
-        "meeting_graphics_configure_outputs",
-        {
-          width: 1290,
-          height: 720,
-          fps: 30,
-        },
-      );
-
-      expect(result.success).toBe(true);
-      expect(process.env.BRIDGE_FRAMEBUS_NAME).toBe("studio-bus");
-      expect(process.env.BRIDGE_FRAMEBUS_SLOT_COUNT).toBe("4");
-      expect(process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT).toBe("1");
-    });
-
-    it("removes temporary FrameBus env when it was unset before configuring meeting graphics", async () => {
-      const result = await handleMeetingCommand(
-        "meeting_graphics_configure_outputs",
-        {
-          width: 1291,
-          height: 720,
-          fps: 30,
-        },
-      );
-
-      expect(result.success).toBe(true);
-      expect(process.env.BRIDGE_FRAMEBUS_NAME).toBeUndefined();
-      expect(process.env.BRIDGE_FRAMEBUS_SLOT_COUNT).toBeUndefined();
-      expect(process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT).toBeUndefined();
-    });
-
     it("follows a portrait engine when the request is landscape", async () => {
       mockGetProgramFormat.mockReturnValue({ width: 1080, height: 1920, fps: 30 });
 
@@ -1596,26 +1561,181 @@ describe("meeting-command-handler", () => {
       );
       expect(portrait.data).toMatchObject({ width: 720, height: 1280, fps: 23 });
     });
+  });
 
-    it("restores FrameBus env when meeting graphics configuration fails", async () => {
-      process.env.BRIDGE_FRAMEBUS_NAME = "studio-bus";
-      process.env.BRIDGE_FRAMEBUS_SLOT_COUNT = "4";
-      process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT = "1";
-      mockMeetingFrontGraphicsConfigureOutputs.mockRejectedValueOnce(
-        new Error("front failed"),
-      );
+  describe("process FrameBus env while the meeting planes configure", () => {
+    // The env belongs to the Studio manager: its first output apply resolves
+    // the bus name from it and its output helpers read it at spawn. A meeting
+    // configure spans awaited renderer cold starts, so the env is sampled
+    // INSIDE the awaited plane configures, not only after the command.
+    const FRAMEBUS_ENV_KEYS = [
+      "BRIDGE_FRAMEBUS_NAME",
+      "BRIDGE_FRAMEBUS_SLOT_COUNT",
+      "BRIDGE_FRAMEBUS_PIXEL_FORMAT",
+    ] as const;
+    type FrameBusEnvT = Record<(typeof FRAMEBUS_ENV_KEYS)[number], string | undefined>;
+    const STUDIO_ENV: FrameBusEnvT = {
+      BRIDGE_FRAMEBUS_NAME: "studio-bus",
+      BRIDGE_FRAMEBUS_SLOT_COUNT: "4",
+      BRIDGE_FRAMEBUS_PIXEL_FORMAT: "1",
+    };
+    const UNSET_ENV: FrameBusEnvT = {
+      BRIDGE_FRAMEBUS_NAME: undefined,
+      BRIDGE_FRAMEBUS_SLOT_COUNT: undefined,
+      BRIDGE_FRAMEBUS_PIXEL_FORMAT: undefined,
+    };
+    const MEETING_BUS_NAMES = ["bfy-meet-gfx-back", "bfy-meet-gfx-front"];
+    const STUDIO_OUTPUT_CONFIG = {
+      version: 1,
+      outputKey: "video_sdi" as const,
+      targets: { output1Id: "decklink-1" },
+      format: { width: 1920, height: 1080, fps: 50 },
+      range: "legal" as const,
+      colorspace: "auto" as const,
+    };
 
-      await expect(
-        handleMeetingCommand("meeting_graphics_configure_outputs", {
-          width: 1292,
+    const readFrameBusEnv = (): FrameBusEnvT =>
+      Object.fromEntries(
+        FRAMEBUS_ENV_KEYS.map((key) => [key, process.env[key]]),
+      ) as FrameBusEnvT;
+    const writeFrameBusEnv = (env: FrameBusEnvT): void => {
+      for (const key of FRAMEBUS_ENV_KEYS) {
+        const value = env[key];
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+    };
+    const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+    type ObservationT = {
+      plane: "back" | "front";
+      env: FrameBusEnvT;
+      /** Bus name a first Studio output apply would resolve at this moment. */
+      studioBusName: string;
+    };
+
+    /**
+     * Replaces both plane configures with an awaited cold start that records,
+     * before and after an event-loop turn, what the Studio side would see.
+     */
+    function observePlaneConfigures(frontError?: Error): {
+      observations: ObservationT[];
+      frontSettled: Promise<void>;
+    } {
+      const observations: ObservationT[] = [];
+      let settleFront!: () => void;
+      const frontSettled = new Promise<void>((resolve) => {
+        settleFront = resolve;
+      });
+      const observe = (plane: ObservationT["plane"]) => async () => {
+        const sample = () =>
+          observations.push({
+            plane,
+            env: readFrameBusEnv(),
+            studioBusName: buildFrameBusConfig(STUDIO_OUTPUT_CONFIG, null).name,
+          });
+        sample();
+        await nextTurn();
+        sample();
+        if (plane === "front") {
+          settleFront();
+          if (frontError) {
+            throw frontError;
+          }
+        }
+      };
+      mockMeetingBackGraphicsConfigureOutputs.mockImplementationOnce(observe("back"));
+      mockMeetingFrontGraphicsConfigureOutputs.mockImplementationOnce(observe("front"));
+      return { observations, frontSettled };
+    }
+
+    function expectStudioEnvUntouched(
+      observations: ObservationT[],
+      env: FrameBusEnvT,
+    ): void {
+      expect(observations.map((observation) => observation.plane)).toEqual([
+        "back",
+        "back",
+        "front",
+        "front",
+      ]);
+      for (const observation of observations) {
+        expect(observation.env).toEqual(env);
+        expect(MEETING_BUS_NAMES).not.toContain(observation.studioBusName);
+        if (env.BRIDGE_FRAMEBUS_NAME) {
+          expect(observation.studioBusName).toBe(env.BRIDGE_FRAMEBUS_NAME);
+        } else {
+          expect(observation.studioBusName).toMatch(
+            /^broadify-framebus-[a-f0-9]{12}$/,
+          );
+        }
+      }
+      expect(readFrameBusEnv()).toEqual(env);
+    }
+
+    const CASES: Array<{ label: string; env: FrameBusEnvT; fails: boolean; width: number }> = [
+      { label: "env set by Studio", env: STUDIO_ENV, fails: false, width: 1290 },
+      { label: "env unset", env: UNSET_ENV, fails: false, width: 1291 },
+      { label: "env set by Studio, configure fails", env: STUDIO_ENV, fails: true, width: 1292 },
+      { label: "env unset, configure fails", env: UNSET_ENV, fails: true, width: 1293 },
+    ];
+
+    afterEach(() => {
+      writeFrameBusEnv(UNSET_ENV);
+    });
+
+    describe.each(CASES)("$label", ({ env, fails, width }) => {
+      it("meeting_graphics_configure_outputs never changes it", async () => {
+        writeFrameBusEnv(env);
+        const { observations } = observePlaneConfigures(
+          fails ? new Error("front failed") : undefined,
+        );
+
+        // A width no other test configures, so the idempotence cache of the
+        // handler cannot skip the plane configures.
+        const command = handleMeetingCommand("meeting_graphics_configure_outputs", {
+          width,
           height: 720,
           fps: 30,
-        }),
-      ).rejects.toThrow("front failed");
+        });
+        if (fails) {
+          await expect(command).rejects.toThrow("front failed");
+        } else {
+          await expect(command).resolves.toMatchObject({ success: true });
+        }
 
-      expect(process.env.BRIDGE_FRAMEBUS_NAME).toBe("studio-bus");
-      expect(process.env.BRIDGE_FRAMEBUS_SLOT_COUNT).toBe("4");
-      expect(process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT).toBe("1");
+        expectStudioEnvUntouched(observations, env);
+      });
+
+      it("the engine-start pre-warm never changes it", async () => {
+        writeFrameBusEnv(env);
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          mockIsRunning.mockReturnValue(false);
+          mockStart.mockResolvedValue({ state: "running", port: 9100 });
+          const { observations, frontSettled } = observePlaneConfigures(
+            fails ? new Error("front failed") : undefined,
+          );
+
+          const result = await handleMeetingCommand("meeting_engine_start", {});
+          // The pre-warm runs detached from the engine start.
+          await frontSettled;
+          await nextTurn();
+
+          expect(result.success).toBe(true);
+          expectStudioEnvUntouched(observations, env);
+          if (fails) {
+            expect(warn).toHaveBeenCalledWith(
+              expect.stringContaining("graphics renderer pre-warm failed: front failed"),
+            );
+          }
+        } finally {
+          warn.mockRestore();
+        }
+      });
     });
   });
 

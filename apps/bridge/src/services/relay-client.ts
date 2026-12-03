@@ -10,7 +10,10 @@ import {
   type VerifySignedRelayCommandResultT,
   verifySignedRelayCommand,
 } from "./relay-command-security.js";
-import { getRelayCommandPolicy } from "./relay-command-policy.js";
+import {
+  getRelayCommandPolicy,
+  resolveRelayCommandLane,
+} from "./relay-command-policy.js";
 import {
   getRelayBridgeEnrollmentPublicKey,
   signRelayBridgeAuthChallenge,
@@ -539,10 +542,11 @@ export class RelayClient {
   >();
   private readonly readOnlyCommandQueue: Array<() => void> = [];
   private activeReadOnlyCommands = 0;
-  // One serial lane per policy concurrencyKey. A single global lane meant a
-  // long-running dialog/download command (up to 130s) blocked every other
-  // control action - camera switch, PiP, keyer, mute - into relay timeouts.
-  // Same key stays strictly serial; different keys run independently.
+  // One serial lane per lane key (resolveRelayCommandLane: the policy
+  // concurrencyKey, split for meeting-layer graphics). A single global lane
+  // meant a long-running dialog/download command (up to 130s) blocked every
+  // other control action - camera switch, PiP, keyer, mute - into relay
+  // timeouts. Same key stays strictly serial; different keys run independently.
   private readonly sideEffectLanesByKey = new Map<
     string,
     { active: boolean; queue: Array<() => void> }
@@ -914,9 +918,13 @@ export class RelayClient {
     const policy = getRelayCommandPolicy(command);
     const operation = () =>
       this.executeCommandWithSlaLogging(command, requestId, payload);
+    // The lane can depend on the payload (meeting-layer graphics commands);
+    // command_queued/command_started report the lane the command really waits
+    // and runs in, so queuePosition and concurrencyKey describe the same queue.
+    const laneKey = resolveRelayCommandLane(policy, payload);
     const sideEffectLane =
       policy.executionMode === "side_effect"
-        ? this.sideEffectLanesByKey.get(policy.concurrencyKey)
+        ? this.sideEffectLanesByKey.get(laneKey)
         : undefined;
     const queuePosition =
       policy.executionMode === "side_effect"
@@ -932,7 +940,7 @@ export class RelayClient {
       requestId,
       bridgeId: this.bridgeId,
       sequence,
-      concurrencyKey: policy.concurrencyKey,
+      concurrencyKey: laneKey,
       queuePosition,
       invalidates: policy.invalidates,
     };
@@ -943,7 +951,7 @@ export class RelayClient {
         requestId,
         bridgeId: this.bridgeId,
         sequence,
-        concurrencyKey: policy.concurrencyKey,
+        concurrencyKey: laneKey,
         invalidates: policy.invalidates,
         operationId,
       };
@@ -951,11 +959,7 @@ export class RelayClient {
     };
 
     if (policy.executionMode === "side_effect") {
-      return this.enqueueSideEffectCommand(
-        policy.concurrencyKey,
-        operation,
-        onStart,
-      );
+      return this.enqueueSideEffectCommand(laneKey, operation, onStart);
     }
 
     return this.enqueueReadOnlyCommand(operation, onStart);

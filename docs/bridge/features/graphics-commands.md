@@ -39,6 +39,35 @@ Antwort:
 - `graphics_test_pattern`
 - `graphics_list`
 
+## Ausführung: Lanes
+Side-Effect-Commands laufen pro Lane strikt seriell, verschiedene Lanes
+unabhängig voneinander (`relay-client.ts`). Die Lane eines Commands bestimmt
+`resolveRelayCommandLane` (`relay-command-policy.ts`) aus Policy und Payload:
+
+| Command | Payload | Lane |
+| --- | --- | --- |
+| `graphics_send`, `graphics_update_values`, `graphics_update_layout`, `graphics_remove` | `layerId` beginnt mit `meeting-` | `meeting.graphics` |
+| dieselben vier Commands | jede andere `layerId` | `graphics` |
+| `graphics_configure_outputs`, `graphics_remove_preset`, `graphics_test_pattern` | beliebig | `graphics` |
+
+Eine Meeting-Ebene liegt auf einem eigenen Renderer (Meeting-Planes). In der
+gemeinsamen Lane wartete ein Meeting-`graphics_send` hinter einem
+Studio-`graphics_configure_outputs` (lokale SLA 16 s), das ihn nicht berührt.
+`meeting.graphics` ist die Lane, in der auch die Meeting-Planes konfiguriert
+werden (`meeting_graphics_configure_outputs`) – so wie eine Studio-Ebene die
+Lane des Studio-Outputs teilt. Innerhalb der Lane bleibt die Reihenfolge
+erhalten (ein `graphics_remove` überholt kein `graphics_send`).
+
+Nur die Lane hängt von der Payload ab. Timeouts, SLA, Replay-Policy und
+Queue-Tiefe (8 wartende Commands pro Lane) sind die der Policy.
+`command_queued` und `command_started` melden als `concurrencyKey` die Lane,
+in der der Command wirklich wartet und läuft; `queuePosition` zählt in
+derselben Lane.
+
+Die Regel für "Meeting-Ebene" ist `isMeetingLayerId`
+(`graphics/meeting-layer-id.ts`), dieselbe, nach der der Command-Router den
+Manager wählt.
+
 ## 1) graphics_configure_outputs
 Schema: `GraphicsConfigureOutputsSchema`
 
@@ -204,6 +233,8 @@ Schema: `GraphicsRemovePresetSchema`
 ## Relevante Dateien
 - `apps/bridge/src/services/relay-client.ts`
 - `apps/bridge/src/services/command-router.ts`
+- `apps/bridge/src/services/relay-command-policy.ts`
+- `apps/bridge/src/services/graphics/meeting-layer-id.ts`
 - `apps/bridge/src/services/graphics/graphics-manager.ts`
 - `apps/bridge/src/services/graphics/graphics-schemas.ts`
 - `apps/bridge/src/services/graphics/template-sanitizer.ts`
