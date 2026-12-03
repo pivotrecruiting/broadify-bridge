@@ -2,6 +2,7 @@
 
 - Status: akzeptiert
 - Datum: 2026-10-24
+- Nachtrag: Conference removed 2026-12 – der Viewer kennt als Meeting-Quelle nur noch den Meeting-Modus.
 
 ## Kontext
 Das Live-Programm (ADR-0002/0004) bringt einen Hardware-H.264-Encoder (VideoToolbox) und einen libdatachannel-

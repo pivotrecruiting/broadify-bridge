@@ -5,8 +5,8 @@ bridge-side; the relay/cloud counterparts consume this contract. Breaking
 changes bump the per-line `v` field, never mutate the meaning of an existing
 version.
 
-**Product scope (decision 2026-09-18): MEETING mode only.** Studio and
-Conference stay out for now. Bridge-side this is enforced by a single
+**Product scope (decision 2026-09-18): MEETING mode only.** Studio stays out
+for now (Conference, also out at the time, was removed 2026-12). Bridge-side this is enforced by a single
 source-prefix gate in the usage recorder (`meeting-*` planes only; studio
 events are dropped before they ever hit disk); the GraphicsManager hooks and
 the SQL `source` constraint keep `studio` reserved so widening the scope

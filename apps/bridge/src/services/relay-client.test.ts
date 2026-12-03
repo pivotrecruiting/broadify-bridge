@@ -1848,6 +1848,46 @@ describe("RelayClient", () => {
     });
   });
 
+  it("answers a removed conference command from an older web app as unknown, against the real allowlist", async () => {
+    const socket = new FakeWebSocket();
+    const logger = createLogger();
+    const handleCommand = jest.fn();
+    // No isRelayCommand override: the real allowlist decides.
+    const client = new RelayClient("bridge-1", "ws://relay.test", logger, undefined, {
+      createWebSocket: () => socket,
+      getEnrollmentPublicKey: async () => {
+        throw new Error("no identity");
+      },
+      verifySignedCommand: async () => undefined,
+      handleCommand,
+    });
+
+    await client.connect();
+    socket.open();
+    await flushAsync();
+    socket.sent = [];
+
+    socket.receiveJson({
+      type: "command",
+      requestId: "req-conference",
+      command: "conference_display_start",
+      payload: {},
+    });
+    await flushAsync();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      "Rejected unknown command: conference_display_start"
+    );
+    expect(handleCommand).not.toHaveBeenCalled();
+    expect(socket.sent).toHaveLength(1);
+    expect(JSON.parse(socket.sent[0])).toEqual({
+      type: "command_result",
+      requestId: "req-conference",
+      success: false,
+      error: "Unknown command",
+    });
+  });
+
   it("sends error result when handleCommand throws", async () => {
     const socket = new FakeWebSocket();
     const logger = createLogger();

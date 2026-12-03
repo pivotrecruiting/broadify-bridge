@@ -695,5 +695,5 @@ function parseLayout(raw: unknown): Partial<StreamDeckLayout> | undefined {
   return Object.keys(layout).length > 0 ? layout : undefined;
 }
 
-/** Process-wide singleton, mirroring the conference/display services. */
+/** Process-wide singleton: one deck mapping per bridge process. */
 export const streamDeckManager = new StreamDeckManager();

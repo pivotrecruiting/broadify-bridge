@@ -1,9 +1,14 @@
 # Bridge Feature – Mode-Aktivierung (`mode_activate`)
 
 ## Warum
-Die Bridge kennt die Modi Studio/Meeting/Conference nicht; `config.mode` in
+Die Bridge kennt die Modi der Web-App (Studio, Meeting) nicht; `config.mode` in
 `routes/status.ts` ist die Laufzeitumgebung. Die Modusauswahl ist die
-Startseite der Web-App (`/studio|/dashboard`, `/meeting`, `/conference`).
+Startseite der Web-App (`/studio|/dashboard`, `/meeting`).
+
+Conference wurde 2026-12 entfernt (Conference-Service der Bridge mit den
+`conference_*`-Commands, Conference-Produkt der Web-App). Der Moduswert
+`conference` bleibt im Schema, weil ältere Web-Apps ihn noch senden; die Bridge
+behandelt ihn unverändert wie `studio`.
 
 Feldbefund (rc.19, Windows, Meeting-Modus, 27.10.): Bei jedem Bridge-Start
 stellte die Bridge Studio-Zustand wieder her, obwohl der Anwender im Meeting
@@ -52,7 +57,7 @@ Protocol-Typen: `BridgeModeT`, `ModeActivationRestoreTargetT`,
 | Modus | Engine-Auto-Connect | Persistierte Graphics-Output-Config | `restored` |
 | --- | --- | --- | --- |
 | `studio` | ja (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, 5 Versuche) | ja (`graphicsManager.applyPersistedOutput()`) | `["engine_autoconnect", "graphics_output"]` |
-| `conference` | ja | ja (Display-Output der Konferenz startet weiterhin der Conference-Flow der Web-App) | `["engine_autoconnect", "graphics_output"]` |
+| `conference` (nur noch von älteren Web-Apps gesendet) | ja | ja | `["engine_autoconnect", "graphics_output"]` |
 | `meeting` | nein | nein | `[]` |
 
 Beide Restores sind idempotent:

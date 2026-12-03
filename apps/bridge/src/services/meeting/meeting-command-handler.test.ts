@@ -113,16 +113,6 @@ jest.mock("./meeting-media-service.js", () => ({
         : null,
 }));
 
-const mockConferenceDisplayStart = jest.fn();
-const mockConferenceDisplayStop = jest.fn();
-jest.mock("../conference/conference-display-output.js", () => ({
-  ConferenceDisplayOutput: class {
-    start = (...args: unknown[]) => mockConferenceDisplayStart(...args);
-    stop = (...args: unknown[]) => mockConferenceDisplayStop(...args);
-    status = () => ({ running: false, frameBusName: "bfy", target: {}, lastError: null });
-  },
-}));
-
 const mockConfigureRecordingUpload = jest.fn();
 jest.mock("../postpro/recording-upload-service.js", () => ({
   configureRecordingUpload: (...args: unknown[]) =>
@@ -265,6 +255,13 @@ describe("meeting-command-handler", () => {
     it("detects meeting commands by prefix", () => {
       expect(isMeetingCommand("meeting_get_state")).toBe(true);
       expect(isMeetingCommand("engine_connect")).toBe(false);
+    });
+
+    it("does not claim the removed conference_ namespace", () => {
+      // Older web apps and stored Stream Deck mappings can still send these;
+      // they must reach the router's unknown-command answer, not this handler.
+      expect(isMeetingCommand("conference_display_start")).toBe(false);
+      expect(isMeetingCommand("conference_director_start")).toBe(false);
     });
   });
 
@@ -1304,6 +1301,19 @@ describe("meeting-command-handler", () => {
       expect(result.success).toBe(true);
     });
 
+    it("accepts conference_mode from older web apps and strips it before the helper", async () => {
+      mockClient.keyerConfigure.mockResolvedValue({ enabled: false });
+
+      const result = await handleMeetingCommand("meeting_keyer_configure", {
+        enabled: false,
+        conference_mode: true,
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockClient.keyerConfigure).toHaveBeenCalledWith({ enabled: false });
+      expect(mockNoteKeyerConfigured).toHaveBeenCalledWith({ enabled: false });
+    });
+
     it("rejects invalid keyer configuration", async () => {
       await expect(
         handleMeetingCommand("meeting_keyer_configure", {
@@ -1391,35 +1401,6 @@ describe("meeting-command-handler", () => {
       ).rejects.toThrow("Invalid payload for meeting_program_update");
     });
 
-  });
-
-  describe("conference_display_start/stop", () => {
-    it("starts the helper FrameBus output before the display window", async () => {
-      const order: string[] = [];
-      mockClient.framebusStart.mockImplementation(async () => {
-        order.push("framebus");
-        return { running: true };
-      });
-      mockConferenceDisplayStart.mockImplementation(async () => {
-        order.push("display");
-      });
-
-      const result = await handleMeetingCommand("conference_display_start", {});
-
-      expect(result.success).toBe(true);
-      expect(order).toEqual(["framebus", "display"]);
-    });
-
-    it("stops the helper FrameBus output after the display window", async () => {
-      mockClient.framebusStop.mockResolvedValue({ running: false });
-      mockConferenceDisplayStop.mockResolvedValue(undefined);
-
-      const result = await handleMeetingCommand("conference_display_stop", {});
-
-      expect(result.success).toBe(true);
-      expect(mockConferenceDisplayStop).toHaveBeenCalledTimes(1);
-      expect(mockClient.framebusStop).toHaveBeenCalledTimes(1);
-    });
   });
 
   describe("meeting_output_configure", () => {

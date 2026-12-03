@@ -2,6 +2,11 @@
 
 Stand: 2026-07-11 · Branch `feature/conference-mode` · gegen den aktuellen Code verifiziert.
 
+> **Nachtrag 2026-12: Conference wurde entfernt.** Der HDMI-Ausgang des Meeting-Programms und die Auto-Regie
+> mit Deckenmikrofonen (Shure/Sennheiser, `src/services/conference/`) gibt es nicht mehr; Abschnitt 8.5.1 und
+> 8.5.2 sowie die Conference-Punkte in Abschnitt 0 und 11 gelten nicht mehr. Multi-Kamera (8.5.3) bleibt als
+> Meeting-Funktion (`meeting_camera_*`). Der `display-helper` wird weiter für den Studio-HDMI-Ausgang gebaut.
+
 Diese Anleitung bringt **Meeting-Mode** auf Windows genauso zum Laufen wie auf dem Mac:
 native Kamera, MODNet-Keyer und eine **virtuelle Kamera** für Teams/Zoom. Sie ist für
 Gabriel geschrieben (klick-/kopierbar) und dient zugleich dem Entwickler als Referenz.

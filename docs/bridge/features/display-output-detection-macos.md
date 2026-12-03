@@ -96,17 +96,6 @@ UI‑Logik kann damit externe Displays getrennt von DeckLink und Capture anzeige
   - Siehe Logs: `[DisplayDetector] Missing connection type ...`
 - Keine Modes:
   - Prüfe, ob `resolution`/`refresh` im `system_profiler` Output vorhanden ist
-- Display‑Helper zeigt nur Schwarz / kein Frame:
-  - Prüfe, ob der Preload geladen wird (Overlay zeigt **nicht** `Missing preload API`).
-  - Ursache kann ein ESM‑Preload sein. Electron‑Preload muss **CommonJS** sein.
-  - Lösung: Preload als CJS bauen (z. B. `display-output-preload.cts` → `display-output-preload.cjs`) und im Adapter bevorzugen.
-  - Nach Änderungen `npm --prefix apps/bridge run build:graphics-renderer` ausführen und Bridge neu starten.
-- Erstes Bild kommt verzögert:
-  - Der Helper kann einige Sekunden bis zum ersten Frame brauchen.
-  - Optionales Debug‑Overlay aktivieren: `BRIDGE_DISPLAY_DEBUG=1`.
-  - In `development` wird das Overlay automatisch aktiviert (wenn nicht explizit gesetzt).
-  - Deaktivieren: `BRIDGE_DISPLAY_DEBUG=0`.
-  - Overlay‑Infos: Canvas‑Größe, Frame‑Größe, Frame‑Counter, Preload‑Status (`Missing preload API`).
 
 ## Relevante Dateien
 - `apps/bridge/src/modules/display/display-module.ts`
@@ -114,5 +103,3 @@ UI‑Logik kann damit externe Displays getrennt von DeckLink und Capture anzeige
 - `apps/bridge/src/routes/outputs.ts`
 - `packages/protocol/src/index.ts`
 - `apps/bridge/src/services/graphics/output-adapters/display-output-adapter.ts`
-- `apps/bridge/src/services/graphics/display/display-output-entry.ts`
-- `apps/bridge/src/services/graphics/display/display-output-preload.cts`

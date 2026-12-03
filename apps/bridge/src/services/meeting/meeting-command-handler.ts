@@ -3,7 +3,6 @@ import {
   EmptyPayloadSchema,
 } from "../relay-command-schemas.js";
 import {
-  ConferenceDisplayStartSchema,
   MeetingCameraSelectionSchema,
   MeetingBackgroundImageFetchSchema,
   MeetingBrowserSourceSetSchema,
@@ -43,12 +42,6 @@ import { PgmWebrtcCloseSchema, PgmWebrtcOfferSchema } from "../pgm/pgm-command-s
 import { MeetingProgramStreamError, meetingProgramStream } from "./meeting-program-stream.js";
 import { openGuardedDownload } from "./media-download.js";
 import { fetchBackgroundImage } from "./background-image-store.js";
-import { ConferenceDisplayOutput } from "../conference/conference-display-output.js";
-import {
-  conferenceDirectorService,
-  parseDirectorConfigPatch,
-  parseInjectReading,
-} from "../conference/director/conference-director-service.js";
 import { meetingHelperManager } from "./meeting-helper-manager.js";
 import { meetingContentSourceState } from "./meeting-content-source-state.js";
 import { mapVcamStartError } from "./vcam-error-mapper.js";
@@ -533,23 +526,8 @@ function clearMeetingGraphicsFrameBus(
  * Check whether a command is a meeting command.
  */
 export function isMeetingCommand(command: string): boolean {
-  return command.startsWith("meeting_") || command.startsWith("conference_");
+  return command.startsWith("meeting_");
 }
-
-/**
- * Conference display output. Shares the meeting program FrameBus, so it lives
- * alongside the meeting command handler. Single instance per bridge process.
- */
-const conferenceDisplayOutput = new ConferenceDisplayOutput();
-
-// The auto-director cuts the program feed via the meeting helper's seamless
-// camera.program_select. It only fires while the engine is running.
-conferenceDirectorService.setSwitcher(async (cameraIndex) => {
-  const client = meetingHelperManager.getClient();
-  if (client && meetingHelperManager.isRunning()) {
-    await client.cameraProgramSelect({ camera_index: cameraIndex });
-  }
-});
 
 /**
  * Handle a meeting_* relay command by delegating to the engine manager
@@ -1197,123 +1175,6 @@ export async function handleMeetingCommand(
         }
         throw error;
       }
-    }
-
-    case "conference_display_start": {
-      const target = parseRelayPayload(
-        ConferenceDisplayStartSchema,
-        payload ?? {},
-        "Invalid payload for conference_display_start",
-      );
-      try {
-        // The display window reads the meeting FrameBus, which the helper
-        // only writes while its FrameBus output is running. The virtual-camera
-        // path no longer starts it, so this is the consumer that must.
-        await requireClient().framebusStart();
-        await conferenceDisplayOutput.start({
-          matchName: target.match_name,
-          matchWidth: target.match_width,
-          matchHeight: target.match_height,
-        });
-        return { success: true, data: conferenceDisplayOutput.status() };
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Conference display failed to start",
-          data: conferenceDisplayOutput.status(),
-        };
-      }
-    }
-
-    case "conference_display_stop": {
-      await conferenceDisplayOutput.stop();
-      // Release the helper's FrameBus output again; a helper that is already
-      // gone has nothing left to stop.
-      if (meetingHelperManager.isRunning()) {
-        try {
-          await requireClient().framebusStop();
-        } catch (error: unknown) {
-          console.warn(
-            `[meeting] framebus stop after conference display stop failed: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-        }
-      }
-      return { success: true, data: conferenceDisplayOutput.status() };
-    }
-
-    case "conference_display_status": {
-      return { success: true, data: conferenceDisplayOutput.status() };
-    }
-
-    case "conference_director_configure": {
-      const patch = parseRelayPayload(
-        MeetingPassthroughSchema,
-        payload ?? {},
-        "Invalid payload for conference_director_configure",
-      );
-      const config = conferenceDirectorService.configure(
-        parseDirectorConfigPatch(patch),
-      );
-      return {
-        success: true,
-        data: { config, status: conferenceDirectorService.status() },
-      };
-    }
-
-    case "conference_director_start": {
-      const patch = parseRelayPayload(
-        MeetingPassthroughSchema,
-        payload ?? {},
-        "Invalid payload for conference_director_start",
-      );
-      if (Object.keys(patch).length > 0) {
-        conferenceDirectorService.configure(parseDirectorConfigPatch(patch));
-      }
-      // The webapp passes the live program camera; fall back to the wide shot
-      // (or camera 0) so the first decision compares against a sensible shot.
-      const initialCamera =
-        typeof patch.initial_camera === "number"
-          ? patch.initial_camera
-          : (conferenceDirectorService.status().wide_camera_index as
-              | number
-              | null) ?? 0;
-      try {
-        await conferenceDirectorService.start(initialCamera);
-        return { success: true, data: conferenceDirectorService.status() };
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Conference director failed to start",
-          data: conferenceDirectorService.status(),
-        };
-      }
-    }
-
-    case "conference_director_stop": {
-      await conferenceDirectorService.stop();
-      return { success: true, data: conferenceDirectorService.status() };
-    }
-
-    case "conference_director_status": {
-      return { success: true, data: conferenceDirectorService.status() };
-    }
-
-    case "conference_director_inject": {
-      const raw = parseRelayPayload(
-        MeetingPassthroughSchema,
-        payload ?? {},
-        "Invalid payload for conference_director_inject",
-      );
-      conferenceDirectorService.inject(parseInjectReading(raw));
-      return { success: true, data: conferenceDirectorService.status() };
     }
 
     case "meeting_keyer_get": {

@@ -1,10 +1,8 @@
 import {
   getFrameBusBytesPerPixel,
   buildFrameBusLayout,
-  getExpectedFrameBusSizeFromHeader,
   FRAMEBUS_HEADER_SIZE_BYTES,
 } from "./framebus-layout.js";
-import type { FrameBusHeaderT } from "./framebus-client.js";
 
 describe("framebus-layout", () => {
   describe("getFrameBusBytesPerPixel", () => {
@@ -68,28 +66,6 @@ describe("framebus-layout", () => {
       const frameSize = 10 * 10 * 4;
       expect(layout.frameSize).toBe(frameSize);
       expect(layout.size).toBe(128 + frameSize * 4);
-    });
-  });
-
-  describe("getExpectedFrameBusSizeFromHeader", () => {
-    it("returns headerSize + slotStride * slotCount", () => {
-      const header: FrameBusHeaderT = {
-        magic: 0,
-        version: 1,
-        flags: 0,
-        headerSize: 128,
-        width: 1920,
-        height: 1080,
-        fps: 30,
-        pixelFormat: 1,
-        frameSize: 1920 * 1080 * 4,
-        slotCount: 2,
-        slotStride: 1920 * 1080 * 4,
-        seq: 0n,
-        lastWriteNs: 0n,
-      };
-      const expected = getExpectedFrameBusSizeFromHeader(header);
-      expect(expected).toBe(128 + header.slotStride * 2);
     });
   });
 });

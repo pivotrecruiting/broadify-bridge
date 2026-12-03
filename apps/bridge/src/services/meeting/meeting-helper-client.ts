@@ -135,33 +135,33 @@ export class MeetingHelperClient extends LineRpcClient {
     return this.rpc("camera.select", options);
   }
 
-  /** Conference: open several cameras at once for seamless switching. */
+  /** Multi-camera: open several cameras at once for seamless switching. */
   async cameraOpenSet(
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return this.rpc("camera.open_set", options);
   }
 
-  /** Conference: cut the program feed to an already-open camera. */
+  /** Multi-camera: cut the program feed to an already-open camera. */
   async cameraProgramSelect(
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return this.rpc("camera.program_select", options);
   }
 
-  /** Conference: draw an open camera as picture-in-picture (-1 = off). */
+  /** Multi-camera: draw an open camera as picture-in-picture (-1 = off). */
   async cameraPipSet(
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return this.rpc("camera.pip_set", options);
   }
 
-  /** Conference: per-camera microphone level (0..1) of the open cameras. */
+  /** Multi-camera: per-camera microphone level (0..1) of the open cameras. */
   async cameraAudioLevels(): Promise<Record<string, unknown>> {
     return this.rpc("camera.audio_levels", {});
   }
 
-  /** Conference auto-director: follow the loudest camera automatically. */
+  /** Multi-camera auto-director: follow the loudest camera automatically. */
   async cameraAutoDirector(
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -255,7 +255,7 @@ export class MeetingHelperClient extends LineRpcClient {
 
   /**
    * Arm the virtual camera without touching the FrameBus output. The FrameBus
-   * (shared memory) is only read by the conference display output; both
+   * (shared memory) is not what the virtual camera reads; both
    * virtual-camera consumers (macOS extension, Windows media-source DLL) pull
    * frames over the raw-frame TCP stream and connect lazily while an app is
    * actually streaming. Starting the FrameBus here used to copy every program
@@ -306,8 +306,8 @@ export class MeetingHelperClient extends LineRpcClient {
 
   /**
    * Disarm the virtual camera. Only the raw-frame stream is stopped; a
-   * FrameBus output started by another consumer (conference display, explicit
-   * `meeting_output_configure`) keeps running.
+   * FrameBus output started by an explicit `meeting_output_configure` keeps
+   * running.
    */
   async virtualCameraStop(): Promise<Record<string, unknown>> {
     await this.vcamRawStop();
