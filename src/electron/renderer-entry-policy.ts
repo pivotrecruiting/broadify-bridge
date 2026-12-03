@@ -17,7 +17,6 @@ import path from "path";
 
 export const ALLOWED_RENDERER_ENTRY_BASENAMES = [
   "electron-renderer-entry.js",
-  "display-output-entry.js",
 ] as const;
 
 export type RendererEntryResolutionT =

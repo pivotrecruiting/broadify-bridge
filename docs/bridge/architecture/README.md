@@ -17,7 +17,7 @@ Diese Dokumente beschreiben den kompletten Realtime-Refactor der Graphics-Pipeli
 - Output-Validierung: `apps/bridge/src/services/graphics/graphics-output-validation-service.ts`
 - Output-Policy (Pixel-Formate): `apps/bridge/src/services/graphics/output-format-policy.ts`
 - Device/Port-Modell: `packages/protocol/src/index.ts`
-- Display-Output Helper: `apps/bridge/src/services/graphics/display/display-output-entry.ts`
+- Display-Output Helper: `apps/bridge/src/services/graphics/output-adapters/display-output-adapter.ts` (startet den nativen Helper unter `apps/bridge/native/display-helper/`)
 
 ## Entscheidungen (ADR)
 - Index: `docs/bridge/architecture/adr/README.md` (Prozess, PGM-Helper, FrameBus v2, libdatachannel, `live_stream`, PGM-Aufnahme, Live-PGM unter Windows)

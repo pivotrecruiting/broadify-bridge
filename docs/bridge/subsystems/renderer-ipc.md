@@ -91,10 +91,10 @@ Die gepackte Desktop-Binary importiert im Aux Mode die per `--renderer-entry` an
 
 - Der Entry muss eine regulaere Datei sein (`not_a_file`).
 - Der Entry muss nach Symlink-Aufloesung (`realpath`) **innerhalb** von `process.resourcesPath` oder `app.getAppPath()` liegen; `..`-Traversal, absolute Fremdpfade und Symlinks nach aussen werden abgelehnt (`outside_allowed_roots`). Der Root selbst zaehlt nicht als "innerhalb".
-- Der aufgeloeste Basename muss in `ALLOWED_RENDERER_ENTRY_BASENAMES` stehen: `electron-renderer-entry.js` (Graphics-Renderer) oder `display-output-entry.js` (Conference-Display-Fenster) (`disallowed_basename`).
+- Der aufgeloeste Basename muss in `ALLOWED_RENDERER_ENTRY_BASENAMES` stehen: `electron-renderer-entry.js` (Graphics-Renderer) (`disallowed_basename`). Das Display-Fenster `display-output-entry.js` wurde 2026-12 mit dem Conference-Service entfernt und wird seitdem abgelehnt.
 - Fehler bei `realpath`/`stat` fuehren zu `unresolvable`.
 
-Jede Ablehnung loggt nur den Grund (`[GraphicsRenderer] Rejected renderer entry (<reason>)`), nie den untrusted Pfad, und beendet den Prozess mit `app.exit(1)`. Legitime Spawner sind ausschliesslich `electron-renderer-client.ts` (Graphics-Renderer) und `conference/conference-display-output.ts` (Display-Fenster); beide uebergeben Entries aus `<bridge-cwd>/dist/...`, also `<resources>/bridge/dist/...` im Paket bzw. `apps/bridge/dist/...` im Dev-Repo (= unter `app.getAppPath()`).
+Jede Ablehnung loggt nur den Grund (`[GraphicsRenderer] Rejected renderer entry (<reason>)`), nie den untrusted Pfad, und beendet den Prozess mit `app.exit(1)`. Legitimer Spawner ist ausschliesslich `electron-renderer-client.ts` (Graphics-Renderer); er uebergibt Entries aus `<bridge-cwd>/dist/...`, also `<resources>/bridge/dist/...` im Paket bzw. `apps/bridge/dist/...` im Dev-Repo (= unter `app.getAppPath()`).
 
 Im Dev-Modus (Electron-Binary aus `node_modules`) greift die Policy nicht: Electrons Default-App laedt den ersten Nicht-Options-Parameter (`<path>`) direkt als App, `main.ts` wird dort nicht ausgefuehrt.
 - Session-Setup: `renderer_configure` enthält `framebusName`, `framebusSlotCount`, `framebusSize`, `pixelFormat`
@@ -106,4 +106,3 @@ Im Dev-Modus (Electron-Binary aus `node_modules`) greift die Policy nicht: Elect
 - `apps/bridge/src/services/graphics/renderer/graphics-renderer.ts`
 - `apps/bridge/src/services/graphics/renderer/animation-css.ts`
 - `src/electron/renderer-entry-policy.ts` (Allowlist fuer `--renderer-entry`)
-- `apps/bridge/src/services/conference/conference-display-output.ts` (zweiter Spawner im Aux Mode)

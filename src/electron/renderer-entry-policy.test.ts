@@ -14,7 +14,6 @@ describe("renderer-entry-policy", () => {
   it("exports the allowlisted basenames", () => {
     expect(ALLOWED_RENDERER_ENTRY_BASENAMES).toEqual([
       "electron-renderer-entry.js",
-      "display-output-entry.js",
     ]);
   });
 
@@ -37,7 +36,7 @@ describe("renderer-entry-policy", () => {
   it("accepts an allowlisted entry inside the second root", () => {
     const entry = path.join(
       APP_ROOT,
-      "apps/bridge/dist/services/graphics/display/display-output-entry.js",
+      "apps/bridge/dist/services/graphics/renderer/electron-renderer-entry.js",
     );
     const result = resolveAllowedRendererEntry({
       entry,
@@ -77,6 +76,22 @@ describe("renderer-entry-policy", () => {
 
   it("rejects a file inside the root with a non-allowlisted basename", () => {
     const entry = path.join(RESOURCES_ROOT, "bridge/dist/evil.js");
+    const result = resolveAllowedRendererEntry({
+      entry,
+      allowedRoots: ROOTS,
+      realpath: identityRealpath,
+      isFile: () => true,
+    });
+    expect(result).toEqual({ ok: false, reason: "disallowed_basename" });
+  });
+
+  it("rejects the removed display window entry even inside an allowed root", () => {
+    // The Electron display window no longer exists; a file of that name left
+    // behind by an older install must not be loadable any more.
+    const entry = path.join(
+      RESOURCES_ROOT,
+      "bridge/dist/services/graphics/display/display-output-entry.js",
+    );
     const result = resolveAllowedRendererEntry({
       entry,
       allowedRoots: ROOTS,

@@ -753,7 +753,7 @@ genutzt vom GPU-Plan und vom CPU-Pfad ueber `visibleBackgroundImage`): bei
 - Die hintere Grafik-Flaeche (`bfy-meet-gfx-back`) wird bei Keying aus NICHT
   ausgeblendet. Sie traegt neben Hintergrund-Templates auch Inhalts-Templates
   und Folien (`resolveMeetingGraphicsPlane`), die ohne Keying sichtbar sein
-  muessen (Folien ohne Kamera, Conference mit Kamera-PiP); der Helper kann die
+  muessen (Folien ohne Kamera, Multi-Kamera mit Kamera-PiP); der Helper kann die
   Ebenen dieser Flaeche nicht unterscheiden. Ob ein Hintergrund-TEMPLATE bei
   Keying aus zu sehen ist, entscheidet deshalb die WebApp: sie sendet die Ebene
   `meeting-background-template` im Meeting-Modus nur bei Keying an und entfernt

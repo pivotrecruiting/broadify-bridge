@@ -46,6 +46,21 @@ describe("relay-command-allowlist", () => {
       expect(isRelayCommand("configure_outputs")).toBe(false);
     });
 
+    // The Conference service is gone; an older web app can still send these.
+    it.each([
+      "conference_display_start",
+      "conference_display_stop",
+      "conference_display_status",
+      "conference_director_configure",
+      "conference_director_start",
+      "conference_director_stop",
+      "conference_director_status",
+      "conference_director_inject",
+    ])("refuses the removed %s like any unknown command", (command) => {
+      expect(isRelayCommand(command)).toBe(false);
+      expect(RELAY_COMMAND_ALLOWLIST).not.toContain(command);
+    });
+
     it("returns false for non-string", () => {
       expect(isRelayCommand(null)).toBe(false);
       expect(isRelayCommand(undefined)).toBe(false);

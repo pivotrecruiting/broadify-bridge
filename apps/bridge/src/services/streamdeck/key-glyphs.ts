@@ -24,9 +24,7 @@ export type GlyphId =
   | "macro"
   | "vmix"
   | "ptz"
-  | "graphics"
-  | "director"
-  | "monitor";
+  | "graphics";
 
 /** Maps a bound relay command (+ payload) to the glyph that best represents it. */
 export function resolveGlyph(
@@ -75,12 +73,6 @@ export function resolveGlyph(
       return "vmix";
     case "canon_xc_recall_preset":
       return "ptz";
-    case "conference_director_start":
-    case "conference_director_stop":
-      return "director";
-    case "conference_display_start":
-    case "conference_display_stop":
-      return "monitor";
     case "streamdeck:page_next":
       return "chevron-right";
     case "streamdeck:page_prev":
@@ -216,8 +208,7 @@ export function drawGlyph(
       break;
     }
     case "content-pip":
-    case "content-full":
-    case "monitor": {
+    case "content-full": {
       roundedRectPath(ctx, px(-0.42), px(-0.34), px(0.84), px(0.56), px(0.06));
       ctx.stroke();
       line(ctx, 0, px(0.22), 0, px(0.34));
@@ -225,7 +216,7 @@ export function drawGlyph(
       if (id === "content-pip") {
         roundedRectPath(ctx, px(0.08), px(-0.06), px(0.26), px(0.18), px(0.03));
         ctx.fill();
-      } else if (id === "content-full") {
+      } else {
         cornerBrackets(ctx, px(0.3), px(0.18), px(0.1));
       }
       break;
@@ -283,14 +274,6 @@ export function drawGlyph(
       ctx.lineTo(0, px(0.34));
       ctx.lineTo(px(0.36), px(0.1));
       ctx.stroke();
-      break;
-    }
-    case "director": {
-      line(ctx, px(-0.3), px(0.3), px(0.16), px(-0.16));
-      star(ctx, px(0.24), px(-0.26), px(0.12), px(0.05), 4);
-      ctx.fill();
-      dot(ctx, px(-0.28), px(-0.24), px(0.035), true);
-      dot(ctx, px(0.02), px(0.28), px(0.035), true);
       break;
     }
     default:

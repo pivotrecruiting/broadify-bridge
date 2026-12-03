@@ -150,7 +150,8 @@ oder sehr langsame Teams-Kameraauswahl — der TCP-Pfad war nicht erreichbar
 und die DLL blockierte in der Aktivierung auf ihre Probe.
 
 Der Helper-FrameBus (`output.framebus.*`) ist davon entkoppelt: er wird nur
-noch vom Conference-Display-Output gestartet, nicht mehr vom VCam-Start. Der
+noch durch ein ausdrueckliches `meeting_output_configure` (`target: framebus`)
+gestartet, nicht mehr vom VCam-Start. Der
 Raw-Frame-Stream wird ueber `output.vcam.raw.start/stop` armiert, das die
 Bridge in `virtualCameraStart()`/`virtualCameraStop()` aufruft. Ohne
 streamende App sieht der Helper keinen VCam-Client; Keyer-Qualitaet und

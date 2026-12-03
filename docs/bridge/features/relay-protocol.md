@@ -203,6 +203,8 @@ H.264/HEVC-Aufnahmen zur Plattform hochladen; nur dann sendet die Web-App
 Die Web-App meldet den gewählten Modus; die Bridge stellt Studio-Verbindungen
 (persistierte Engine, persistierte Graphics-Output-Config) nur für `studio`
 und `conference` wieder her. Idempotent, von mehreren Clients sendbar.
+`conference` senden nur noch ältere Web-Apps (Conference entfernt 2026-12); der
+Wert bleibt gültig und wirkt wie `studio`.
 Details: `docs/bridge/features/mode-activation.md`.
 
 ```json
@@ -246,6 +248,20 @@ Antwortdaten enthalten `output1`, `output2` und additive Diagnostics:
 
 Mögliche DeckLink-Zustände: `ok`, `unsupported_platform`, `helper_missing`,
 `api_unavailable`, `no_devices`.
+
+#### Entfernte Commands
+Mit dem Conference-Service wurden 2026-12 seine acht Commands entfernt:
+`conference_display_start`, `conference_display_stop`,
+`conference_display_status`, `conference_director_configure`,
+`conference_director_start`, `conference_director_stop`,
+`conference_director_status`, `conference_director_inject`. Sie stehen nicht
+mehr in der Allowlist. Sendet eine ältere Web-App einen davon, antwortet die
+Bridge wie auf jeden unbekannten Command: kein `command_received`, sondern
+`command_result` mit `success: false`, `error: "Unknown command"`, und eine
+Log-Zeile `Rejected unknown command: <command>`. Multi-Kamera
+(`meeting_camera_open_set`, `meeting_camera_program_select`,
+`meeting_camera_pip_set`, `meeting_camera_auto_director`) ist davon nicht
+betroffen.
 
 ### command_result
 Antwort der Bridge.
@@ -338,6 +354,10 @@ Wichtige Bridge-Events:
   `meeting_keyer_fps_unsupported` bei einer Taste, die Keying bei 50/60 fps
   einschaltet). Die Web-App
   übersetzt nach `error_code`, wo sie ihn kennt. Fehlt auf älteren Bridges.
+  Eine Taste, die in einem früher gespeicherten Mapping noch an einen
+  entfernten `conference_*`-Command gebunden ist, meldet
+  `error: "Unknown command: <command>"`; das Deck bleibt bedienbar, die Taste
+  zeigt statt eines eigenen Symbols die Broadify-Marke.
 
 ## Ablauf (Mermaid)
 ```mermaid

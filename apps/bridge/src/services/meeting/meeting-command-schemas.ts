@@ -43,16 +43,6 @@ export const MeetingCallControlSchema = z.object({
   action: z.enum(["mic_toggle", "speaker_toggle", "hangup"]),
 });
 
-/**
- * Conference display output target. All fields optional: with none set the
- * display window auto-selects the external display (falling back to primary).
- */
-export const ConferenceDisplayStartSchema = z.object({
-  match_name: z.string().max(128).optional(),
-  match_width: z.number().int().positive().max(16384).optional(),
-  match_height: z.number().int().positive().max(16384).optional(),
-});
-
 export const MeetingKeyerConfigureSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -79,9 +69,6 @@ export const MeetingKeyerConfigureSchema = z
     edge_stabilization_strength: z.number().min(0).max(1).optional(),
     fresh_mask_age_ms: z.number().min(0).max(500).optional(),
     max_mask_age_ms: z.number().min(0).max(2000).optional(),
-    // Conference mode: never keys, and lets the native compositor draw content
-    // over the un-keyed camera. Forwarded to the helper's keyer.configure.
-    conference_mode: z.boolean().optional(),
   })
   // Forward-tolerant: unknown keys are stripped, not rejected, so a newer webapp
   // field can never 400 this (soon-to-be-older) bridge version and take the

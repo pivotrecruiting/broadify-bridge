@@ -1,4 +1,4 @@
-import type { FrameBusHeaderT, FrameBusPixelFormatT } from "./framebus-client.js";
+import type { FrameBusPixelFormatT } from "./framebus-client.js";
 
 export type FrameBusLayoutT = {
   headerSize: number;
@@ -44,10 +44,6 @@ export const buildFrameBusLayout = (params: {
     slotStride,
     size,
   };
-};
-
-export const getExpectedFrameBusSizeFromHeader = (header: FrameBusHeaderT): number => {
-  return header.headerSize + header.slotStride * header.slotCount;
 };
 
 export const FRAMEBUS_HEADER_SIZE_BYTES = FRAMEBUS_HEADER_SIZE;

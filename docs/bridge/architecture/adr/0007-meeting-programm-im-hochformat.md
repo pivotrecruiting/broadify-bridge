@@ -3,6 +3,8 @@
 - Status: akzeptiert; in Teilen abgelöst durch ADR-0010 (Neustart-Entscheidung: die Bildrate wird jetzt mitverglichen;
   alles Übrige gilt unverändert)
 - Datum: 2026-11-19
+- Nachtrag: Conference removed 2026-12 – das Conference-Display (`display-output-entry.ts`, `computeContainRect`) und den
+  Conference-Modus gibt es nicht mehr; die Aussagen dazu unten sind Geschichte.
 
 ## Kontext
 Das Meeting-Programm war bisher faktisch 16:9: die Web-App startete die Engine mit 1920×1080, die Meeting-Grafiken

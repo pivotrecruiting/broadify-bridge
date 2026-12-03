@@ -48,7 +48,7 @@ für Windows ADR-0009.
   (gleiche Schemata wie `pgm_webrtc_*`, Mode-Gate Meeting, `bridges:view_program`, Sessions in
   `services/meeting/meeting-program-stream.ts` mit Grenze, Nutzerbindung und Abgleich). Fähigkeit
   `get_status.capabilities.live_program.meeting_preview`. Web: das schwebende Fenster wählt die Quelle je Modus
-  (Studio/Postproduction → Mischer-PGM, Meeting/Conference → Meeting-Programm) und startet die Session beim
+  (Studio/Postproduction → Mischer-PGM, Meeting → Meeting-Programm) und startet die Session beim
   Moduswechsel einmal neu. Windows: ohne den Build-Schalter `BROADIFY_PGM_WINDOWS=1` `program_stream_unavailable`;
   mit ihm derselbe Worker mit NV12-Konverter (`pgm-live-preview-windows.md`, „Meeting-Programm (D8)“).
 - Quelle: `<userData>/pgm/pgm-source.json` wird beim Wählen/Entfernen geschrieben und beim Bridge-Start wieder

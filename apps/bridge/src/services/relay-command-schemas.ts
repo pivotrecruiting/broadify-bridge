@@ -25,7 +25,8 @@ export const EngineConnectSchema = EngineConnectPayloadSchemaStrict;
 
 // Mode-driven Studio restoration: the web app announces the mode it is in,
 // the bridge restores Studio connections only for studio/conference. Strict so
-// a future flag has to be added here on purpose.
+// a future flag has to be added here on purpose. `conference` stays accepted
+// for older web apps although the Conference product itself was removed.
 export const ModeActivateSchema = z
   .object({
     mode: z.enum(["studio", "meeting", "conference"]),

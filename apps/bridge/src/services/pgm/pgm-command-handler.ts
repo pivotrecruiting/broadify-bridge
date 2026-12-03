@@ -17,7 +17,7 @@ import {
 } from "./pgm-command-schemas.js";
 import { buildDefaultProgramRecordingPath, pickProgramRecordingPath } from "./pgm-recording-paths.js";
 
-/** `pgm_*` is the live program namespace (mirrors `meeting_` / `conference_`). */
+/** `pgm_*` is the live program namespace (mirrors `meeting_`). */
 export function isPgmCommand(command: string): boolean {
   return command.startsWith(PGM_COMMAND_PREFIX);
 }

@@ -270,7 +270,7 @@ Der Helper kennt deshalb zwei voneinander unabhaengige Program-Outputs:
 
 | Output | RPC | Leser |
 | --- | --- | --- |
-| FrameBus (Shared Memory) | `output.framebus.start/stop/status` | Conference-Display-Output (`conference_display_start` startet/stoppt ihn mit) |
+| FrameBus (Shared Memory) | `output.framebus.start/stop/status` | kein Leser in der Bridge mehr (das Display-Fenster wurde 2026-12 entfernt); Start nur ueber `meeting_output_configure` mit `target: framebus` |
 | Raw-Frame-Stream (TCP) | `output.vcam.raw.start/stop` | macOS-Extension, Windows-Media-Source-DLL |
 
 `virtualCameraStart()` armiert nur den Raw-Frame-Stream und liefert den

@@ -1,4 +1,12 @@
 import { commandRouter } from "./command-router.js";
+import type { RelayCommand } from "./relay-command-allowlist.js";
+import { StreamDeckManager } from "./streamdeck/stream-deck-manager.js";
+import { VirtualStreamDeck } from "./streamdeck/virtual-stream-deck.js";
+
+// Key images need the native canvas; the deck test below only looks at events.
+jest.mock("./streamdeck/key-renderer.js", () => ({
+  renderKeyImage: jest.fn(async () => Buffer.alloc(4)),
+}));
 
 const mockEngineConnectionSave = jest.fn().mockResolvedValue(undefined);
 jest.mock("./engine/engine-connection-store.js", () => ({
@@ -517,6 +525,28 @@ describe("command-router", () => {
       );
       expect(result.success).toBe(false);
       expect(result.error).toContain("Unknown command");
+    });
+
+    // The Conference service is gone. An older web app, or a Stream Deck
+    // mapping stored before the removal, can still name its commands.
+    it.each([
+      "conference_display_start",
+      "conference_display_stop",
+      "conference_display_status",
+      "conference_director_configure",
+      "conference_director_start",
+      "conference_director_stop",
+      "conference_director_status",
+      "conference_director_inject",
+    ])("answers the removed %s as an unknown command", async (command) => {
+      const result = await commandRouter.handleCommand(
+        command as RelayCommand,
+        {},
+      );
+      expect(result).toEqual({
+        success: false,
+        error: `Unknown command: ${command}`,
+      });
     });
 
     it("engine_get_status returns state with connectedSince and lastError", async () => {
@@ -1456,6 +1486,75 @@ describe("command-router", () => {
       );
       expect(result.success).toBe(false);
       expect(result.error).toContain("Invalid payload");
+    });
+  });
+
+  describe("Stream Deck key bound to a removed conference command", () => {
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    it("publishes the deck's error event and keeps the deck usable", async () => {
+      const publishBridgeEvent = jest.fn();
+      const warn = jest.fn();
+      const { getBridgeContext } = require("./bridge-context.js");
+      getBridgeContext.mockReturnValue({
+        ...defaultBridgeContext,
+        logger: { ...defaultBridgeContext.logger, warn },
+        publishBridgeEvent,
+      });
+      const manager = new StreamDeckManager();
+      const device = new VirtualStreamDeck();
+      // The wiring of initCommandRouter, without its HID hot-plug watch.
+      manager.setExecutor((command, payload) =>
+        commandRouter.handleCommand(command as RelayCommand, payload),
+      );
+      await manager.start(device);
+      await manager.configure({
+        pages: [
+          {
+            keys: {
+              0: { command: "conference_display_start", style: { label: "HDMI" } },
+              1: { command: "engine_get_status", style: { label: "Engine" } },
+            },
+          },
+        ],
+      });
+      const expectedError = {
+        event: "streamdeck_error",
+        data: {
+          key_index: 0,
+          command: "conference_display_start",
+          error: "Unknown command: conference_display_start",
+        },
+      };
+
+      device.press(0);
+      await settle();
+
+      expect(publishBridgeEvent).toHaveBeenCalledWith(expectedError);
+      expect(warn).toHaveBeenCalledWith(
+        "[StreamDeck] Key 0 command failed: conference_display_start: Unknown command: conference_display_start",
+      );
+      expect(manager.status().last_error).toBe(
+        "conference_display_start: Unknown command: conference_display_start",
+      );
+
+      // Another key still runs its command ...
+      publishBridgeEvent.mockClear();
+      device.press(1);
+      await settle();
+      expect(publishBridgeEvent).toHaveBeenCalledTimes(1);
+      expect(publishBridgeEvent).toHaveBeenCalledWith({
+        event: "streamdeck_key_pressed",
+        data: { command: "engine_get_status", payload: null },
+      });
+
+      // ... and the failed key is not left in flight.
+      publishBridgeEvent.mockClear();
+      device.press(0);
+      await settle();
+      expect(publishBridgeEvent).toHaveBeenCalledWith(expectedError);
+
+      await manager.stop();
     });
   });
 });

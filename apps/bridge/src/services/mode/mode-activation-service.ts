@@ -8,7 +8,11 @@ import { graphicsManager } from "../graphics/graphics-manager.js";
 import { getBridgeContext, type LoggerLikeT } from "../bridge-context.js";
 import { ModeActivationState, modeActivationState } from "./mode-activation-state.js";
 
-/** Modes the web app can activate; mirrors `BridgeModeT` for the zod schema. */
+/**
+ * Modes the web app can activate; mirrors `BridgeModeT` for the zod schema.
+ * `conference` is kept for older web apps only: the Conference product was
+ * removed, but they still send the value and expect the Studio restore.
+ */
 export const BRIDGE_MODES = ["studio", "meeting", "conference"] as const satisfies readonly BridgeModeT[];
 
 type ModeActivationServiceDepsT = {

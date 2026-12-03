@@ -4,6 +4,7 @@
   macOS umgesetzt; HEVC unter Windows, 4K und 50/60 fps unter Windows folgen in eigenen Schritten; der Windows-Teil
   von Probe und Recorder ist nicht auf Windows-Hardware geprüft, 50/60 fps sind am Gerät noch nicht gemessen)
 - Datum: 2026-11-22
+- Nachtrag: Conference removed 2026-12 – den unten erwähnten Conference-Modus gibt es nicht mehr.
 
 ## Kontext
 Das Meeting-Programm und seine Aufnahme sind heute fest: Programm 1920×1080 (oder 1080×1920, ADR-0007) mit 30 fps,
