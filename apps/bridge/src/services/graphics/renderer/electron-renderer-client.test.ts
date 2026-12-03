@@ -338,18 +338,26 @@ describe("ElectronRendererClient", () => {
       });
 
       it("passes its spawn env to the child on top of the inherited env and leaves process.env untouched", async () => {
-        const c = await initializeClientWithHandshake(
-          () => new ElectronRendererClient({ spawnEnv: MEETING_SPAWN_ENV })
-        );
+        // A variable of our own proves inheritance on every platform. PATH
+        // does not: Windows names it "Path", and a copy of process.env loses
+        // the case-insensitive lookup.
+        process.env.BROADIFY_TEST_INHERITED = "inherited";
+        try {
+          const c = await initializeClientWithHandshake(
+            () => new ElectronRendererClient({ spawnEnv: MEETING_SPAWN_ENV })
+          );
 
-        expect(spawnedEnv(0)).toMatchObject(MEETING_SPAWN_ENV);
-        expect(readProcessFrameBusEnv()).toEqual(STUDIO_PROCESS_ENV);
-        // The rest of the env is still inherited, and the entries the client
-        // owns itself (IPC handshake) are not up for override.
-        expect(spawnedEnv(0).PATH).toBe(process.env.PATH);
-        expect(spawnedEnv(0).BRIDGE_GRAPHICS_IPC_TOKEN).toBe(MOCK_TOKEN);
-        expect(spawnedEnv(0).BRIDGE_PARENT_PID).toBe(String(process.pid));
-        await shutdownAfterCleanExit(c);
+          expect(spawnedEnv(0)).toMatchObject(MEETING_SPAWN_ENV);
+          expect(readProcessFrameBusEnv()).toEqual(STUDIO_PROCESS_ENV);
+          // The rest of the env is still inherited, and the entries the client
+          // owns itself (IPC handshake) are not up for override.
+          expect(spawnedEnv(0).BROADIFY_TEST_INHERITED).toBe("inherited");
+          expect(spawnedEnv(0).BRIDGE_GRAPHICS_IPC_TOKEN).toBe(MOCK_TOKEN);
+          expect(spawnedEnv(0).BRIDGE_PARENT_PID).toBe(String(process.pid));
+          await shutdownAfterCleanExit(c);
+        } finally {
+          delete process.env.BROADIFY_TEST_INHERITED;
+        }
       });
 
       it("keeps the client's own IPC entries when the spawn env names them", async () => {
