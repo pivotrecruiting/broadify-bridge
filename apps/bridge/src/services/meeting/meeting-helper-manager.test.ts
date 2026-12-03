@@ -17,6 +17,8 @@ import {
   MeetingHelperManager,
   parseWindowsProcessImageName,
   parseWindowsTcpListenPids,
+  pushMeetingCameraRotations,
+  resolveMeetingHelperCameraUhdPortraitArgs,
   resolveMeetingHelperPath,
   resolveMeetingHelperForwardedEnvArgs,
   resolveMeetingModelsDir,
@@ -705,12 +707,95 @@ describe("meeting-helper-manager", () => {
       ]);
     });
 
+    it("forwards the camera scaler switches of the device A/B", () => {
+      expect(
+        resolveMeetingHelperForwardedEnvArgs({
+          BROADIFY_MEETING_CAMERA_SCALER: "bilinear",
+          BROADIFY_MEETING_CAMERA_SHARPEN: "0.4",
+        }),
+      ).toEqual([
+        "--env",
+        "BROADIFY_MEETING_CAMERA_SCALER=bilinear",
+        "--env",
+        "BROADIFY_MEETING_CAMERA_SHARPEN=0.4",
+      ]);
+    });
+
     it("rejects unsafe forwarded values", () => {
       expect(
         resolveMeetingHelperForwardedEnvArgs({
           BROADIFY_MEETING_GPU_PIPELINE: "0\nBROADIFY_MEETING_GPU_REFINE=0",
         }),
       ).toEqual([]);
+    });
+  });
+
+  describe("camera arguments and rotations (ADR-0010 addendum 2026-11-26)", () => {
+    const UHD_HOST = { arch: "arm64", totalMemoryBytes: 32 * 1024 ** 3 };
+    const RELEASED = { BRIDGE_MEETING_UHD: "1" } as NodeJS.ProcessEnv;
+
+    it("passes --camera-uhd-portrait-max-fps 30 only with the switch on a qualifying Mac", () => {
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", RELEASED, UHD_HOST)).toEqual([
+        "--camera-uhd-portrait-max-fps",
+        "30",
+      ]);
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", {}, UHD_HOST)).toEqual([]);
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("win32", RELEASED, UHD_HOST)).toEqual([]);
+      expect(
+        resolveMeetingHelperCameraUhdPortraitArgs("darwin", RELEASED, {
+          ...UHD_HOST,
+          totalMemoryBytes: 8 * 1024 ** 3,
+        }),
+      ).toEqual([]);
+    });
+
+    it("hands every stored rotation to the helper and keeps going after a refusal", async () => {
+      const calls: unknown[] = [];
+      const client = {
+        cameraRotationSet: jest.fn(async (options: { stable_key: string; rotation: number }) => {
+          calls.push(options);
+          if (options.stable_key === "cam-b") {
+            throw new MeetingHelperRequestError("invalid_request", "refused");
+          }
+          return { ok: true };
+        }),
+      };
+
+      await pushMeetingCameraRotations(
+        client,
+        [
+          { stable_key: "cam-a", rotation: 90 },
+          { stable_key: "cam-b", rotation: 180 },
+          { stable_key: "cam-c", rotation: 270 },
+        ],
+        mockLogger,
+      );
+
+      expect(calls).toEqual([
+        { stable_key: "cam-a", rotation: 90 },
+        { stable_key: "cam-b", rotation: 180 },
+        { stable_key: "cam-c", rotation: 270 },
+      ]);
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        "[Meeting] Camera rotation could not be handed to the helper: refused",
+      );
+    });
+
+    it("hands the rotations over inside startInternal, before the engine is reported running", () => {
+      // Start and crash restart both go through startInternal; the push sits
+      // between the ping and `state = "running"`, so no client can start a
+      // camera before the helper knows its rotation.
+      const source = require("node:fs").readFileSync(
+        require.resolve("./meeting-helper-manager.ts"),
+        "utf8",
+      ) as string;
+      const start = source.indexOf("private async startInternal(");
+      const push = source.indexOf("await pushMeetingCameraRotations(client", start);
+      const running = source.indexOf('this.state = "running";', start);
+      expect(start).toBeGreaterThan(0);
+      expect(push).toBeGreaterThan(start);
+      expect(push).toBeLessThan(running);
+      expect(source.indexOf("this.startInternal(this.lastStartOptions)")).toBeGreaterThan(0);
     });
   });
 
@@ -818,20 +903,55 @@ describe("meeting-helper-manager", () => {
       });
     });
 
+    it("replays the keyer before the cameras, so a keyed camera opens once at 1080p", async () => {
+      const manager = new MeetingHelperManager();
+      const calls: string[] = [];
+      const client = {
+        keyerConfigure: jest.fn(async () => {
+          calls.push("keyerConfigure");
+        }),
+        cameraStart: jest.fn(async () => {
+          calls.push("cameraStart");
+        }),
+        virtualCameraStart: jest.fn(async () => {
+          calls.push("virtualCameraStart");
+        }),
+      };
+      const internals = manager as unknown as {
+        client: typeof client;
+        state: string;
+        lastStartOptions: { fps?: number; width?: number; height?: number };
+        restoreRuntimeConfig: () => Promise<void>;
+      };
+      internals.client = client;
+      internals.state = "running";
+      internals.lastStartOptions = { width: 1080, height: 1920, fps: 30 };
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-a" });
+      manager.noteVirtualCameraStarted();
+      manager.noteKeyerConfigured({ enabled: true });
+
+      await internals.restoreRuntimeConfig();
+
+      expect(calls).toEqual(["keyerConfigure", "cameraStart", "virtualCameraStart"]);
+    });
+
     describe("keyer replay after a crash restart", () => {
       type InternalsT = {
         client: { keyerConfigure: jest.Mock };
         state: string;
-        lastStartOptions: { fps?: number };
+        lastStartOptions: { fps?: number; width?: number; height?: number };
         restoreRuntimeConfig: () => Promise<void>;
       };
 
-      const restartedAt = (fps: number) => {
+      const restartedAt = (
+        fps: number,
+        size: { width?: number; height?: number } = {},
+      ) => {
         const manager = new MeetingHelperManager();
         const internals = manager as unknown as InternalsT;
         internals.client = { keyerConfigure: jest.fn(async () => ({})) };
         internals.state = "running";
-        internals.lastStartOptions = { fps };
+        internals.lastStartOptions = { fps, ...size };
         return { manager, internals };
       };
 
@@ -866,6 +986,48 @@ describe("meeting-helper-manager", () => {
           );
         },
       );
+
+      it.each([25, 30])(
+        "replays a config noted on a 1080p engine into a 4K engine at %i fps with keying off",
+        async (fps) => {
+          const { manager, internals } = restartedAt(fps, { width: 3840, height: 2160 });
+          manager.noteKeyerConfigured({ enabled: true, background_mode: "gradient" });
+
+          await internals.restoreRuntimeConfig();
+          await internals.restoreRuntimeConfig();
+
+          expect(internals.client.keyerConfigure.mock.calls).toEqual([
+            [{ enabled: false, background_mode: "gradient" }],
+            [{ enabled: false, background_mode: "gradient" }],
+          ]);
+          expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+          expect(mockLogger.warn).toHaveBeenCalledWith(
+            "[Meeting] Keying is not restored after the helper restart: the program has 2160 lines, keying runs at up to 1080.",
+          );
+        },
+      );
+
+      it("names the resolution, not the frame rate, for a 4K engine above 30 fps", async () => {
+        const { manager, internals } = restartedAt(60, { width: 3840, height: 2160 });
+        manager.noteKeyerConfigured({ enabled: true });
+
+        await internals.restoreRuntimeConfig();
+
+        expect(internals.client.keyerConfigure).toHaveBeenCalledWith({ enabled: false });
+        expect(mockLogger.warn).toHaveBeenCalledWith(
+          "[Meeting] Keying is not restored after the helper restart: the program has 2160 lines, keying runs at up to 1080.",
+        );
+      });
+
+      it("replays keying into a portrait 1080x1920 engine", async () => {
+        const { manager, internals } = restartedAt(30, { width: 1080, height: 1920 });
+        manager.noteKeyerConfigured({ enabled: true });
+
+        await internals.restoreRuntimeConfig();
+
+        expect(internals.client.keyerConfigure).toHaveBeenCalledWith({ enabled: true });
+        expect(mockLogger.warn).not.toHaveBeenCalled();
+      });
 
       it("replays a config without keying into a 60 fps engine unchanged", async () => {
         const { manager, internals } = restartedAt(60);

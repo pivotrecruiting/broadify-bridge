@@ -581,12 +581,34 @@ export type MeetingCapabilitiesT = {
    * frame rate itself. Keying is off in a freshly started engine, so
    * `meeting_engine_start` is not bound by it. Absent on older bridges: no
    * keying limit is known.
+   *
+   * `keyer_max_height` is the longest shorter program edge keying runs at
+   * (1080 on every platform). `meeting_keyer_configure` with `enabled: true`
+   * on a larger program is refused with `meeting_keyer_resolution_unsupported`
+   * and `data { program_height, keyer_max_height }`, checked before the frame
+   * rate. Every bridge that knows 4K reports it, also without `uhd`: absent
+   * means an older bridge, not "this machine has no 4K".
+   *
+   * `uhd` is a 4K program outside the base envelope (ADR-0010, addendum "4K
+   * nur ohne Keying"): exactly `width` x `height` in landscape at one of
+   * `fps`, never portrait and never with keying. `max_width`/`max_height`
+   * stay the base envelope that portrait and keying apply to. macOS on Apple
+   * Silicon with at least 16 GB only; absent elsewhere (Windows, Intel Macs,
+   * 8 GB Macs) and on older bridges. The virtual camera and the
+   * program previews stay 1920x1080 (one 2:1 downscale); the recording gets
+   * every frame at full size where the codec reports `max_height` 2160.
    */
   program_formats?: {
     max_width: number;
     max_height: number;
     fps: number[];
     keyer_max_fps?: number;
+    keyer_max_height?: number;
+    uhd?: {
+      width: number;
+      height: number;
+      fps: number[];
+    };
   };
   /**
    * State of the hardware-encoder probe behind `recording` (ADR-0010):
@@ -603,7 +625,11 @@ export type MeetingCapabilitiesT = {
    * the recorder implements for which the machine has a hardware encoder, each
    * with its container and the largest program it records (`max_height` for
    * the shorter edge, `max_fps`; both can be lower than `program_formats`
-   * for a single codec). An empty list means no hardware encoder was found.
+   * for a single codec). `max_height` is 2160 only where
+   * `program_formats.uhd` is reported and the hardware encoder of that codec
+   * takes 3840x2160, 1080 otherwise; `max_fps` applies up to `max_height`
+   * (a 4K program is bounded by `program_formats.uhd.fps` anyway). An empty
+   * list means no hardware encoder was found.
    * Present exactly when `recording_probe` is `done`. A `codec` sent to
    * `meeting_recording_pick_path`, `meeting_recording_start` or
    * `meeting_recording_toggle` that is not listed here, or does not cover the
@@ -644,6 +670,97 @@ export type MeetingCapabilitiesT = {
    * on older bridges, which drop the unknown field: send it only when set.
    */
   graphics_format_guard?: boolean;
+  /**
+   * `meeting_camera_rotation_set` turns a camera's picture (a camera mounted
+   * upright) before keyer and compositor; `meeting_camera_list` carries each
+   * camera's `rotation`, `engine.camera_format` the applied one (ADR-0010,
+   * addendum 2026-11-26). True on macOS in v1; absent elsewhere and on older
+   * bridges (the command is refused with `meeting_camera_rotation_unsupported`).
+   */
+  camera_rotation?: boolean;
+  /**
+   * A portrait program captures an upright camera in 3840x2160 when the
+   * camera delivers 4K at the program frame rate (`meeting_camera_list`
+   * `uhd_fps`), the rate is one of `fps` and keying is off; the 9:16 strip is
+   * then reduced instead of enlarged. macOS on Apple Silicon with at least
+   * 16 GB, released with `program_formats.uhd` (BRIDGE_MEETING_UHD=1) until
+   * the device test; absent elsewhere and on older bridges. v1 `fps` [25, 30].
+   */
+  camera_uhd_portrait?: {
+    fps: number[];
+  };
+};
+
+/** Clockwise turn of a camera picture before keyer and compositor (ADR-0010, addendum 2026-11-26). */
+export type MeetingCameraRotationT = 0 | 90 | 180 | 270;
+
+/**
+ * Why the program shows the camera picture enlarged (`engine.camera_format`
+ * `upscale_reason`, set only while `upscaled`):
+ * - `camera_size`: the camera has no large enough mode (no 4K; 720p in 1080p);
+ * - `host`: this machine/bridge does not capture 4K for a portrait program
+ *   (no `capabilities.meeting.camera_uhd_portrait`);
+ * - `camera_fps`: the camera has 4K, but not at the program frame rate;
+ * - `program_fps`: the 4K camera picture is not released for this program
+ *   frame rate (`camera_uhd_portrait.fps`);
+ * - `keyer`: keying was on when the camera was opened (keying runs up to
+ *   1080p; after turning it off, `meeting_camera_start` with `recapture`);
+ * - `device`: 4K was asked for and the device runs smaller.
+ */
+export type MeetingCameraUpscaleReasonT =
+  | "camera_size"
+  | "host"
+  | "camera_fps"
+  | "program_fps"
+  | "keyer"
+  | "device";
+
+/**
+ * `engine.camera_format` of the meeting status: what the program camera
+ * delivers (device values, not turned) and, on bridges with
+ * `camera_rotation`/`camera_uhd_portrait`, how the program draws it. Null
+ * while no camera runs and on Windows. The fields after `match` are absent on
+ * older bridges.
+ */
+export type MeetingCameraFormatT = {
+  width: number;
+  height: number;
+  fps: number;
+  /** Program frame rate the camera was asked for. */
+  requested_fps: number;
+  match: "exact" | "tolerant" | "half_rate" | "nearest" | "none";
+  /** Size the camera was asked for (capture plan), e.g. 3840x2160 for a 9:16 program from a 4K camera. */
+  requested_width?: number;
+  requested_height?: number;
+  /** Rotation applied to the picture. */
+  rotation?: MeetingCameraRotationT;
+  /** `contain`: a turned camera in a landscape program, columns left and right; `height_fit`: the keyed presenter. */
+  fit?: "cover" | "contain" | "height_fit";
+  /** Program pixels per camera pixel of the drawn (turned) picture, without the speaker layout, 3 decimals. */
+  scale_factor?: number;
+  /** `scale_factor` > 1.05. */
+  upscaled?: boolean;
+  upscale_reason?: MeetingCameraUpscaleReasonT | null;
+};
+
+/** Payload of `meeting_camera_rotation_set` (strict). */
+export type MeetingCameraRotationSetPayloadT = {
+  stable_key: string;
+  rotation: MeetingCameraRotationT;
+};
+
+/**
+ * `command_result.data` of `meeting_camera_rotation_set`. The rotation is
+ * stored on the bridge either way; `applied` says the running helper took it
+ * (false without a running engine: it applies from the next start),
+ * `reopened` that the program camera was opened again because its capture
+ * size changed with it (9:16: 4K upright vs 1080p turned).
+ */
+export type MeetingCameraRotationSetResultT = {
+  stable_key: string;
+  rotation: MeetingCameraRotationT;
+  applied: boolean;
+  reopened: boolean;
 };
 
 /** State of one recording upload task on the bridge (ADR-0011). */

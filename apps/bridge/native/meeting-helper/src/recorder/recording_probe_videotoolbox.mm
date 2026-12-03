@@ -5,6 +5,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -45,20 +46,58 @@ std::string stringFromCFString(CFStringRef value) {
   return text;
 }
 
-}  // namespace
+// Size of the 4K meeting program (ADR-0010, addendum "4K nur ohne Keying").
+constexpr int32_t kUhdWidth = 3840;
+constexpr int32_t kUhdHeight = 2160;
 
-// The VideoToolbox encoder list, reduced to the hardware-accelerated encoders
-// of the recording codecs. The list is a static registry read: no compression
-// session is created.
-RecordingProbeResult probeRecordingEncoders() {
-  RecordingProbeResult result;
-  result.backend = "videotoolbox";
+// Whether this hardware encoder takes a picture of the given size:
+// VideoToolbox builds the encoder named by its ID for that size, with
+// hardware required, and reports its properties. That briefly instantiates
+// the encoder; no compression session is created and no frame is encoded. A
+// hardware encoder that cannot take the size fails here.
+bool encoderTakesSize(CFStringRef encoderId, CMVideoCodecType codecType,
+                      int32_t width, int32_t height) {
+  if (encoderId == nullptr) {
+    return false;
+  }
+  const void *keys[] = {
+      kVTVideoEncoderSpecification_EncoderID,
+      kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+  };
+  const void *values[] = {encoderId, kCFBooleanTrue};
+  CFDictionaryRef specification = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  if (specification == nullptr) {
+    return false;
+  }
+  CFDictionaryRef properties = nullptr;
+  const OSStatus status = VTCopySupportedPropertyDictionaryForEncoder(
+      width, height, codecType, specification, nullptr, &properties);
+  CFRelease(specification);
+  if (properties != nullptr) {
+    CFRelease(properties);
+  }
+  return status == noErr;
+}
+
+// One hardware encoder of a recording codec in the VideoToolbox list.
+struct HardwareEncoderEntry {
+  RecordingCodec codec;
+  CMVideoCodecType codecType;
+  CFStringRef encoderId;  // owned by the list
+  CFStringRef displayName;  // owned by the list
+};
+
+// Calls visit for each hardware encoder of a recording codec, in the list's
+// order, until it returns false. False when the list could not be read.
+template <typename Visit>
+bool forEachHardwareEncoder(Visit visit) {
   CFArrayRef encoders = nullptr;
   if (VTCopyVideoEncoderList(nullptr, &encoders) != noErr ||
       encoders == nullptr) {
-    return result;
+    return false;
   }
-  result.ok = true;
   const CFIndex count = CFArrayGetCount(encoders);
   for (CFIndex index = 0; index < count; ++index) {
     const auto *entry = static_cast<CFDictionaryRef>(
@@ -81,14 +120,62 @@ RecordingProbeResult probeRecordingEncoders() {
     if (!codec) {
       continue;
     }
-    RecordingEncoderInfo info;
-    info.codec = *codec;
-    info.name = stringFromCFString(static_cast<CFStringRef>(
-        CFDictionaryGetValue(entry, kVTVideoEncoderList_DisplayName)));
-    result.encoders.push_back(std::move(info));
+    const HardwareEncoderEntry encoder{
+        *codec, static_cast<CMVideoCodecType>(type),
+        static_cast<CFStringRef>(
+            CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderID)),
+        static_cast<CFStringRef>(
+            CFDictionaryGetValue(entry, kVTVideoEncoderList_DisplayName))};
+    if (!visit(encoder)) {
+      break;
+    }
   }
   CFRelease(encoders);
+  return true;
+}
+
+RecordingProbeResult enumerateRecordingEncoders(bool checkUhd) {
+  RecordingProbeResult result;
+  result.backend = "videotoolbox";
+  result.ok = forEachHardwareEncoder([&](const HardwareEncoderEntry &entry) {
+    RecordingEncoderInfo info;
+    info.codec = entry.codec;
+    info.name = stringFromCFString(entry.displayName);
+    info.uhd = checkUhd && encoderTakesSize(entry.encoderId, entry.codecType,
+                                            kUhdWidth, kUhdHeight);
+    result.encoders.push_back(std::move(info));
+    return true;
+  });
   return result;
+}
+
+}  // namespace
+
+// The VideoToolbox encoder list, reduced to the hardware-accelerated encoders
+// of the recording codecs. The list is a static registry read; for each
+// encoder kept, encoderTakesSize asks VideoToolbox whether it takes
+// 3840x2160. No compression session is created and no frame is encoded.
+RecordingProbeResult probeRecordingEncoders() {
+  return enumerateRecordingEncoders(true);
+}
+
+RecordingProbeResult listRecordingEncoders() {
+  return enumerateRecordingEncoders(false);
+}
+
+bool recordingEncoderTakesSize(RecordingCodec codec, uint32_t width,
+                               uint32_t height) {
+  bool takes = false;
+  forEachHardwareEncoder([&](const HardwareEncoderEntry &entry) {
+    if (entry.codec == codec &&
+        encoderTakesSize(entry.encoderId, entry.codecType,
+                         static_cast<int32_t>(width),
+                         static_cast<int32_t>(height))) {
+      takes = true;
+    }
+    return !takes;
+  });
+  return takes;
 }
 
 }  // namespace broadify::meeting

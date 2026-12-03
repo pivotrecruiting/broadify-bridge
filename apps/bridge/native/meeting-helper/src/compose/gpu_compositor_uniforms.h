@@ -32,8 +32,11 @@ struct GpuComposeUniforms {
   float frontScaleY;
   float frontBiasX;
   float frontBiasY;
-  float pad0;
-  float pad1;
+  // Camera sampling (Metal): 1 = Catmull-Rom, 0 = bilinear; unsharp-mask
+  // strength. The HLSL declaration keeps them as padding (D3D11 samples
+  // bilinear in v1, ADR-0010 addendum 2026-11-26).
+  float cameraBicubic;
+  float cameraSharpen;
   float pad2;
   uint32_t maskPresent;
   uint32_t padK0;

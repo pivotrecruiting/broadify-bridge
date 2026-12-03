@@ -281,6 +281,9 @@ describe("command-router", () => {
               max_height: 1080,
               fps,
               keyer_max_fps: 30,
+              // 4K (ADR-0010 addendum): reported on every platform; uhd only
+              // with BRIDGE_MEETING_UHD=1, which the test environment lacks.
+              keyer_max_height: 1080,
             },
             recording_probe: "done",
             recording: {
@@ -295,6 +298,9 @@ describe("command-router", () => {
             // No platform address in this test's bridge context.
             recording_upload: false,
             graphics_format_guard: true,
+            // Camera rotation is macOS only in v1; the 4K portrait capture
+            // needs BRIDGE_MEETING_UHD=1 like the 4K program.
+            ...(process.platform === "darwin" ? { camera_rotation: true } : {}),
           },
         }),
       });

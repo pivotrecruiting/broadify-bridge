@@ -2,6 +2,7 @@
 
 #if defined(__APPLE__)
 
+#include "capture/camera_frame_recycler.h"
 #include "capture/capture_format_selection.h"
 #include "macos/macos_app.h"
 #include "util/helper_event_log.h"
@@ -457,6 +458,13 @@ class AvFoundationCameraSource final : public CameraSource {
                                    info.label.find("iPhone") != std::string::npos;
         info.available = true;
         info.active = isRunning() && activeCameraIndex() == info.cameraIndex;
+        // Read-only property access (ADR-0010, addendum "4K nur ohne
+        // Keying"): no capture session, no lockForConfiguration, no
+        // activeFormat change, so a running camera is left alone.
+        const std::vector<CaptureFormatCandidate> candidates =
+            captureFormatCandidates(device.formats);
+        info.uhdFps = cameraUhdFrameRates(candidates);
+        info.hasUhdMode = cameraHasUhdMode(candidates);
         cameras.push_back(info);
       }
       setError("", "authorized");
@@ -725,7 +733,18 @@ class AvFoundationCameraSource final : public CameraSource {
     frame.width = static_cast<uint32_t>(width);
     frame.height = static_cast<uint32_t>(height);
     frame.timestampNs = nowNs();
-    frame.rgba.resize(width * height * 4u);
+    {
+      // The buffer of the frame before last: a steady stream allocates and
+      // zero-fills nothing (CameraFrameRecycler).
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto stream = streams_.find(cameraIndex);
+      if (stream == streams_.end()) {
+        CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+        return;  // Stream was torn down before delivery.
+      }
+      frame.rgba = CameraFrameRecycler::takeBuffer(stream->second->spareRgba,
+                                                   width * height * 4u);
+    }
     // SIMD-accelerated BGRA->RGBA swizzle; the scalar per-pixel loop cost
     // several milliseconds per frame at 30fps.
     vImage_Buffer sourceBuffer;
@@ -751,7 +770,8 @@ class AvFoundationCameraSource final : public CameraSource {
     if (it == streams_.end()) {
       return;  // Stream was torn down between delivery and lock.
     }
-    it->second->latestFrame = std::move(frame);
+    CameraFrameRecycler::publish(it->second->latestFrame, it->second->spareRgba,
+                                 std::move(frame));
     it->second->hasFrame = true;
   }
 
@@ -884,6 +904,9 @@ class AvFoundationCameraSource final : public CameraSource {
     BroadifyCameraFrameDelegate *delegate = nil;
     dispatch_queue_t queue = nil;
     VideoFrame latestFrame;
+    // Buffer of the frame before latestFrame, the next frame is written into
+    // it (CameraFrameRecycler).
+    std::vector<uint8_t> spareRgba;
     bool hasFrame = false;
     // V3 auto-director: paired microphone level (smoothed RMS, 0..1).
     AVCaptureDeviceInput *audioInput = nil;
@@ -922,11 +945,21 @@ class AvFoundationCameraSource final : public CameraSource {
       return nullptr;
     }
     [session addInput:input];
-    AVCaptureSessionPreset requestedPreset =
-        width <= 1280u && height <= 720u ? AVCaptureSessionPreset1280x720
-                                         : AVCaptureSessionPreset1920x1080;
-    if ([session canSetSessionPreset:requestedPreset]) {
-      session.sessionPreset = requestedPreset;
+    // A 4K request (shorter edge of 2160 lines, ADR-0010 addendum "4K nur
+    // ohne Keying") asks for the 3840x2160 preset where the camera has it and
+    // for 1920x1080 otherwise. The activeFormat chosen below wins either way.
+    NSArray<AVCaptureSessionPreset> *requestedPresets =
+        width <= 1280u && height <= 720u
+            ? @[ AVCaptureSessionPreset1280x720 ]
+            : std::min(width, height) >= kUhdCaptureHeight
+                  ? @[ AVCaptureSessionPreset3840x2160,
+                       AVCaptureSessionPreset1920x1080 ]
+                  : @[ AVCaptureSessionPreset1920x1080 ];
+    for (AVCaptureSessionPreset requestedPreset in requestedPresets) {
+      if ([session canSetSessionPreset:requestedPreset]) {
+        session.sessionPreset = requestedPreset;
+        break;
+      }
     }
     // Device format + frame rate: after addInput and after the preset (see
     // applyCaptureFormat). The former order (configure before addInput, preset

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #if defined(__APPLE__)
 #include <sys/statvfs.h>
@@ -153,6 +154,9 @@ struct MeetingRecorder::Impl {
       !CMTIME_IS_VALID(owner->sessionStart)) {
     return;
   }
+  if (owner->videoWorker != nullptr && owner->videoWorker->writingHalted()) {
+    return;  // free disk space ran low: the file is kept as it is
+  }
   if (!owner->audioInput.isReadyForMoreMediaData) {
     return;  // encoder busy; drop rather than block the capture queue
   }
@@ -232,7 +236,8 @@ RecordingStartOutcome MeetingRecorder::start(const RecordingRequest &request) {
 
     // REC-02: refuse to start on a nearly full disk instead of failing
     // opaquely minutes into the recording. The floor follows the expected
-    // data rate of the codec (recorderMinFreeDiskBytes).
+    // data rate of the codec (recorderMinFreeDiskBytes). While recording the
+    // video worker watches the same volume (recorderStopFreeDiskBytes).
     const std::string directory = [&] {
       const size_t slash = filePath.find_last_of('/');
       return slash == std::string::npos ? std::string(".")
@@ -327,6 +332,15 @@ RecordingStartOutcome MeetingRecorder::start(const RecordingRequest &request) {
     workerConfig.height = height;
     workerConfig.fps = safeFps;
     workerConfig.cfrEnabled = !(cfrEnv != nullptr && std::string(cfrEnv) == "0");
+    workerConfig.freeDiskBytes = [directory]() -> std::optional<uint64_t> {
+      struct statvfs volume {};
+      if (statvfs(directory.c_str(), &volume) != 0) {
+        return std::nullopt;
+      }
+      return static_cast<uint64_t>(volume.f_bavail) * volume.f_frsize;
+    };
+    workerConfig.diskStopBytes =
+        recorderStopFreeDiskBytes(request.codec, width, height, fps);
     auto videoWorker = std::make_shared<RecorderVideoWorker>(workerConfig);
     videoWorker->start();
 
@@ -467,31 +481,39 @@ void MeetingRecorder::stop() {
 }
 
 RecordingStatus MeetingRecorder::status() const {
-  std::lock_guard<std::mutex> lock(impl_->mutex);
   RecordingStatus status;
-  status.active = impl_->active;
-  status.filePath = impl_->filePath;
-  status.codec = impl_->codec;
-  status.diskSpaceLow = impl_->diskSpaceLow;
-  if (impl_->videoWorker != nullptr) {
-    const RecorderVideoWorker::Counters counters = impl_->videoWorker->counters();
+  std::shared_ptr<RecorderVideoWorker> worker;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    status.active = impl_->active;
+    status.filePath = impl_->filePath;
+    status.codec = impl_->codec;
+    status.diskSpaceLow = impl_->diskSpaceLow;
+    status.lastError = impl_->lastError;
+    status.elapsedSeconds =
+        impl_->active ? secondsSince(impl_->startedAt) : 0.0;
+    worker = impl_->videoWorker;
+    if (worker == nullptr) {
+      status.videoFrames = impl_->videoFrames;
+      status.droppedFrames = impl_->droppedFrames;
+      status.queuedFrames = impl_->queuedFrames;
+    }
+  }
+  if (worker != nullptr) {
+    // Outside the recorder mutex, which the program tick (appendVideoFrame)
+    // and the microphone callback need: the worker's counters never wait for
+    // the encoder anyway (review 2026-11-24).
+    const RecorderVideoWorker::Counters counters = worker->counters();
     status.videoFrames = counters.videoFrames;
     status.droppedFrames = counters.droppedFrames;
     status.queuedFrames = counters.queuedFrames;
-    if (impl_->lastError.empty()) {
-      // REC-02: a writer failure seen by the worker streams to the webapp
-      // through recording.status while the recording is still "active".
-      status.lastError = impl_->videoWorker->lastError();
-    } else {
-      status.lastError = impl_->lastError;
+    if (status.lastError.empty()) {
+      // REC-02: a writer failure seen by the worker (or the free disk space
+      // running low) streams to the webapp through recording.status while
+      // the recording is still "active".
+      status.lastError = worker->lastError();
     }
-  } else {
-    status.videoFrames = impl_->videoFrames;
-    status.droppedFrames = impl_->droppedFrames;
-    status.queuedFrames = impl_->queuedFrames;
-    status.lastError = impl_->lastError;
   }
-  status.elapsedSeconds = impl_->active ? secondsSince(impl_->startedAt) : 0.0;
   return status;
 }
 

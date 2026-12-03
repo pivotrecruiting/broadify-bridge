@@ -3,6 +3,7 @@
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -61,6 +62,7 @@ bool contains(const std::string &value, const std::string &needle) {
 class StubCameraSource final : public CameraSource {
  public:
   std::vector<CameraInfo> listCameras() override {
+    ++listCalls;
     CameraInfo first;
     first.cameraIndex = 0;
     first.label = "Camera A";
@@ -78,6 +80,10 @@ class StubCameraSource final : public CameraSource {
     second.backend = "stub";
     second.available = true;
     second.active = running_ && activeIndex_ == 1;
+    first.uhdFps = uhdFps;
+    second.uhdFps = secondWithoutUhd ? std::optional<std::vector<uint32_t>>(
+                                           std::vector<uint32_t>{})
+                                     : uhdFps;
     return {first, second};
   }
 
@@ -111,6 +117,14 @@ class StubCameraSource final : public CameraSource {
     lastHeight = height;
     lastFps = fps;
     if (cameraIndices.empty()) {
+      return false;
+    }
+    if (std::find(failStartSetWidths.begin(), failStartSetWidths.end(), width) !=
+        failStartSetWidths.end()) {
+      // Like macOS: the set is stopped before it is opened again.
+      running_ = false;
+      activeIndex_ = -1;
+      openSet_.clear();
       return false;
     }
     openSet_ = cameraIndices;
@@ -147,9 +161,18 @@ class StubCameraSource final : public CameraSource {
 
   std::string liveError;
   std::optional<CameraCaptureFormat> captureFormat;
+  // uhd_fps both stub cameras report (unset = backend without 4K discovery).
+  std::optional<std::vector<uint32_t>> uhdFps;
   std::string stickyError;
   uint64_t stickyErrorAtMs = 0;
 
+  // The second stub camera reports no 4K mode (a conference set of a 4K and
+  // a 1080p camera).
+  bool secondWithoutUhd = false;
+  // startSet fails for these widths (a set that cannot be opened at 1080p).
+  std::vector<uint32_t> failStartSetWidths;
+
+  int listCalls = 0;
   int startCalls = 0;
   int startSetCalls = 0;
   int programSelectIndex = -1;
@@ -261,6 +284,27 @@ std::string sendRpc(const std::string &endpoint, const std::string &request) {
 }  // namespace
 
 int main() {
+  {
+    // Camera list entry: uhd_fps (ADR-0010, addendum "4K nur ohne Keying")
+    // is written where the backend read the device formats - a list, empty
+    // for a camera without 4K - and left out where it did not.
+    CameraInfo camera;
+    camera.cameraIndex = 0;
+    camera.label = "Camera";
+    if (contains(broadify::meeting::cameraToJson(camera), "uhd_fps")) {
+      fail("camera without read formats must not carry uhd_fps");
+    }
+    camera.uhdFps = std::vector<uint32_t>{};
+    if (!contains(broadify::meeting::cameraToJson(camera),
+                  ",\"active\":false,\"uhd_fps\":[]}")) {
+      fail("camera without 4K must report an empty uhd_fps");
+    }
+    camera.uhdFps = std::vector<uint32_t>{25u, 30u, 60u};
+    if (!contains(broadify::meeting::cameraToJson(camera),
+                  ",\"uhd_fps\":[25,30,60]}")) {
+      fail("camera with 4K must list its uhd_fps");
+    }
+  }
   {
     // Recording status: the audio counters are additive and optional. A
     // recorder that fills them (Windows) serializes numbers, one that does
@@ -478,6 +522,7 @@ int main() {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.keyerMetrics.vcamPublishMs = 1.25;
     state.keyerMetrics.vcamPublishDropped = 7u;
+    state.keyerMetrics.previewDownscaleMs = 1.75;
 #if defined(_WIN32)
     state.keyerMetrics.cameraUploadMs = 0.33;
     state.keyerMetrics.frameOverheadMs = 4.5;
@@ -490,10 +535,11 @@ int main() {
       rpc("{\"id\":\"5\",\"method\":\"keyer.get\"}");
   if (!contains(keyer, "\"vcam_publish_ms\":1.250000") ||
       !contains(keyer, "\"vcam_publish_dropped\":7") ||
+      !contains(keyer, "\"preview_downscale_ms\":1.750000") ||
       !contains(keyer, "\"empty_valid\":true") ||
       !contains(keyer, "\"no_subject\":true")) {
     stopServer();
-    fail("keyer.get did not include vcam publish/no-subject fields");
+    fail("keyer.get did not include vcam publish/preview downscale/no-subject fields");
   }
   // No backend has checked a model hash yet (CoreML/Vision on macOS never do):
   // the flag must be null, not a misleading "false" (= hash mismatch).
@@ -760,10 +806,16 @@ int main() {
     camera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.00003, 60u, "half_rate"};
     const std::string withFormat =
         rpc("{\"id\":\"7f\",\"method\":\"state.get\"}");
+    // Plus how the program draws it (ADR-0010 addendum 2026-11-26): the
+    // 1280x720 canvas of this test shows the 1080p picture reduced, so
+    // nothing is enlarged and there is no reason.
     if (!contains(withFormat,
                   "\"camera_format\":{\"width\":1920,\"height\":1080,"
                   "\"fps\":30.00003,\"requested_fps\":60,"
-                  "\"match\":\"half_rate\"},")) {
+                  "\"match\":\"half_rate\",\"requested_width\":1280,"
+                  "\"requested_height\":720,\"rotation\":0,\"fit\":\"cover\","
+                  "\"scale_factor\":0.667,\"upscaled\":false,"
+                  "\"upscale_reason\":null},")) {
       stopServer();
       fail("state.get did not report the camera_format object");
     }
@@ -923,6 +975,336 @@ int main() {
       fail("portrait screen.start did not request landscape capture bounds");
     }
   }
+  // Portrait program with an upright camera that delivers 4K at 30 fps,
+  // released up to 30 fps (ADR-0010 addendum 2026-11-26): the capture plan,
+  // keying lowering the camera, recapture, rotation and the status fields.
+  {
+    StubCameraSource uhdCamera;
+    uhdCamera.uhdFps = std::vector<uint32_t>{30u};
+    StubScreenCaptureSource uhdScreen;
+    MeetingState uhdState;
+    PreviewFrameStore uhdPreviewFrames;
+    MeetingRecorder uhdRecorder;
+    Options uhdOptions;
+    uhdOptions.width = 1080;
+    uhdOptions.height = 1920;
+    uhdOptions.fps = 30;
+    uhdOptions.cameraUhdPortraitMaxFps = 30;
+    std::atomic<bool> uhdRunning{true};
+    auto uhdRpc = [&](const std::string &request) {
+      return handleRpc(request, uhdState, uhdCamera, uhdScreen,
+                       uhdPreviewFrames, uhdRecorder, nullptr, uhdOptions,
+                       uhdRunning);
+    };
+    auto cameraFormat = [&](uint32_t width, uint32_t height) {
+      uhdCamera.captureFormat = CameraCaptureFormat{width, height, 30.0, 30u, "exact"};
+      const std::string state = uhdRpc("{\"id\":\"u0\",\"method\":\"state.get\"}");
+      const size_t begin = state.find("\"camera_format\":");
+      return begin == std::string::npos ? std::string() : state.substr(begin, state.find('}', begin) - begin + 1u);
+    };
+
+    const std::string started =
+        uhdRpc("{\"id\":\"u1\",\"method\":\"camera.start\",\"camera_index\":0}");
+    if (!contains(started, "\"reopened\":true") || uhdCamera.lastWidth != 3840u ||
+        uhdCamera.lastHeight != 2160u || uhdCamera.lastFps != 30u) {
+      fail("portrait camera.start did not request 4K from a camera with 4K at the program rate");
+    }
+    const std::string uhdFormat = cameraFormat(3840u, 2160u);
+    if (!contains(uhdFormat, "\"requested_width\":3840,\"requested_height\":2160,"
+                             "\"rotation\":0,\"fit\":\"cover\",\"scale_factor\":0.889,"
+                             "\"upscaled\":false,\"upscale_reason\":null")) {
+      std::cerr << uhdFormat << std::endl;
+      fail("camera_format did not report the reduced 4K picture");
+    }
+    // The device ran 1080p although 4K was asked for: device.
+    if (!contains(cameraFormat(1920u, 1080u),
+                  "\"scale_factor\":1.778,\"upscaled\":true,\"upscale_reason\":\"device\"")) {
+      fail("camera_format did not report a smaller device picture as device");
+    }
+
+    // Keying on: the camera is opened again at 1080p before keying runs.
+    const int startSetsBeforeKeying = uhdCamera.startSetCalls;
+    const std::string keyed = uhdRpc(
+        "{\"id\":\"u2\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    if (!contains(keyed, "\"camera_reopened\":true") ||
+        uhdCamera.startSetCalls != startSetsBeforeKeying + 1 ||
+        uhdCamera.lastWidth != 1920u || uhdCamera.lastHeight != 1080u ||
+        !contains(keyed, "\"settings\":{\"enabled\":true")) {
+      fail("keyer.configure did not lower the 4K camera to 1080p before keying");
+    }
+    if (!contains(cameraFormat(1920u, 1080u),
+                  "\"fit\":\"height_fit\",\"scale_factor\":1.778,\"upscaled\":true,"
+                  "\"upscale_reason\":\"keyer\"")) {
+      fail("camera_format did not name keying as the reason");
+    }
+    // Keying off opens nothing (no surprise during a broadcast) ...
+    const std::string unkeyed = uhdRpc(
+        "{\"id\":\"u3\",\"method\":\"keyer.configure\",\"enabled\":false}");
+    if (!contains(unkeyed, "\"camera_reopened\":false") ||
+        uhdCamera.startSetCalls != startSetsBeforeKeying + 1) {
+      fail("keyer.configure enabled:false opened the camera again");
+    }
+    // ... nor does a start of the same camera without recapture ...
+    const int startsBefore = uhdCamera.startCalls;
+    const std::string again =
+        uhdRpc("{\"id\":\"u4\",\"method\":\"camera.start\",\"camera_index\":0}");
+    if (!contains(again, "\"reopened\":false") || uhdCamera.startCalls != startsBefore ||
+        uhdCamera.startSetCalls != startSetsBeforeKeying + 1) {
+      fail("camera.start of the running camera without recapture opened it again");
+    }
+    // ... "Restart camera" (recapture) goes back to 4K.
+    const std::string recaptured = uhdRpc(
+        "{\"id\":\"u5\",\"method\":\"camera.start\",\"camera_index\":0,\"recapture\":true}");
+    if (!contains(recaptured, "\"reopened\":true") || uhdCamera.lastWidth != 3840u ||
+        uhdCamera.lastHeight != 2160u) {
+      fail("camera.start with recapture did not open the camera in 4K again");
+    }
+    const int startSetsAfterRecapture = uhdCamera.startSetCalls;
+    const std::string unchanged = uhdRpc(
+        "{\"id\":\"u6\",\"method\":\"camera.start\",\"camera_index\":0,\"recapture\":true}");
+    if (!contains(unchanged, "\"reopened\":false") ||
+        uhdCamera.startSetCalls != startSetsAfterRecapture) {
+      fail("camera.start with recapture reopened although the plan did not change");
+    }
+
+    // Rotation: only 0/90/180/270, a stable_key is required.
+    for (const char *request :
+         {"{\"id\":\"r1\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":45}",
+          "{\"id\":\"r2\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":90.5}",
+          "{\"id\":\"r3\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\"}",
+          "{\"id\":\"r4\",\"method\":\"camera.rotation.set\",\"rotation\":90}"}) {
+      if (!contains(uhdRpc(request), "\"code\":\"invalid_request\"")) {
+        fail("camera.rotation.set accepted an invalid request");
+      }
+    }
+    // 90 on the program camera: the plan becomes 1920x1080 (turned: exactly
+    // the canvas), so it is opened again.
+    const std::string turned = uhdRpc(
+        "{\"id\":\"r5\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":90}");
+    if (!contains(turned, "\"ok\":true,\"stable_key\":\"camera-a-key\",\"rotation\":90,\"reopened\":true") ||
+        uhdCamera.lastWidth != 1920u || uhdCamera.lastHeight != 1080u) {
+      fail("camera.rotation.set 90 did not reopen the program camera at 1920x1080");
+    }
+    {
+      std::lock_guard<std::mutex> lock(uhdState.mutex);
+      if (uhdState.cameraRotations.count("camera-a-key") != 1u ||
+          uhdState.cameraRotations.at("camera-a-key") != 90u ||
+          uhdState.cameraRotationByIndex.count(0) != 1u ||
+          uhdState.cameraRotationByIndex.at(0) != 90u) {
+        fail("camera.rotation.set did not store the rotation for the pipeline");
+      }
+    }
+    if (!contains(cameraFormat(1920u, 1080u),
+                  "\"requested_width\":1920,\"requested_height\":1080,\"rotation\":90,"
+                  "\"fit\":\"cover\",\"scale_factor\":1.000,\"upscaled\":false,"
+                  "\"upscale_reason\":null")) {
+      fail("camera_format did not report the turned camera at factor 1");
+    }
+    // 270 keeps the same plan: no reopen. 0 goes back to 4K and drops the entry.
+    const int startSetsTurned = uhdCamera.startSetCalls;
+    if (!contains(uhdRpc("{\"id\":\"r6\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":270}"),
+                  "\"reopened\":false") ||
+        uhdCamera.startSetCalls != startSetsTurned) {
+      fail("camera.rotation.set 270 reopened although the plan did not change");
+    }
+    if (!contains(uhdRpc("{\"id\":\"r7\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":0}"),
+                  "\"reopened\":true") ||
+        uhdCamera.lastWidth != 3840u) {
+      fail("camera.rotation.set 0 did not reopen the camera in 4K");
+    }
+    {
+      std::lock_guard<std::mutex> lock(uhdState.mutex);
+      if (!uhdState.cameraRotations.empty() || !uhdState.cameraRotationByIndex.empty()) {
+        fail("camera.rotation.set 0 did not remove the rotation");
+      }
+    }
+    // A rotation of another camera does not touch the program camera.
+    const int startSetsOther = uhdCamera.startSetCalls;
+    if (!contains(uhdRpc("{\"id\":\"r8\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":90}"),
+                  "\"reopened\":false") ||
+        uhdCamera.startSetCalls != startSetsOther) {
+      fail("camera.rotation.set of another camera reopened the program camera");
+    }
+
+    // Without the host option the same camera stays at 1080p: host.
+    Options noHost = uhdOptions;
+    noHost.cameraUhdPortraitMaxFps = 0;
+    StubCameraSource hostCamera;
+    hostCamera.uhdFps = std::vector<uint32_t>{30u};
+    MeetingState hostState;
+    std::atomic<bool> hostRunning{true};
+    (void)handleRpc("{\"id\":\"h1\",\"method\":\"camera.start\",\"camera_index\":0}",
+                    hostState, hostCamera, uhdScreen, uhdPreviewFrames, uhdRecorder,
+                    nullptr, noHost, hostRunning);
+    hostCamera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact"};
+    const std::string hostStateJson =
+        handleRpc("{\"id\":\"h2\",\"method\":\"state.get\"}", hostState, hostCamera,
+                  uhdScreen, uhdPreviewFrames, uhdRecorder, nullptr, noHost, hostRunning);
+    if (hostCamera.lastWidth != 1920u ||
+        !contains(hostStateJson, "\"upscaled\":true,\"upscale_reason\":\"host\"")) {
+      fail("portrait camera without the host option was not reported as host");
+    }
+
+    // A turned camera in a landscape program is contained (columns).
+    Options landscape;
+    landscape.width = 1920;
+    landscape.height = 1080;
+    landscape.fps = 30;
+    StubCameraSource turnedCamera;
+    MeetingState turnedState;
+    std::atomic<bool> turnedRunning{true};
+    auto turnedRpc = [&](const std::string &request) {
+      return handleRpc(request, turnedState, turnedCamera, uhdScreen, uhdPreviewFrames,
+                       uhdRecorder, nullptr, landscape, turnedRunning);
+    };
+    (void)turnedRpc("{\"id\":\"t1\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":270}");
+    (void)turnedRpc("{\"id\":\"t2\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\"}");
+    turnedCamera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact"};
+    const std::string turnedJson = turnedRpc("{\"id\":\"t3\",\"method\":\"state.get\"}");
+    if (turnedCamera.lastWidth != 1920u || turnedCamera.lastHeight != 1080u ||
+        !contains(turnedJson, "\"requested_width\":1920,\"requested_height\":1080,"
+                              "\"rotation\":270,\"fit\":\"contain\",\"scale_factor\":0.563,"
+                              "\"upscaled\":false,\"upscale_reason\":null")) {
+      std::cerr << turnedJson << std::endl;
+      fail("a turned camera in a landscape program was not contained");
+    }
+  }
+
+  // Review findings 2026-11-26: enumerations, a failed keyer reopen and the
+  // reason of a conference camera.
+  {
+    StubCameraSource reviewCamera;
+    reviewCamera.uhdFps = std::vector<uint32_t>{30u};
+    StubScreenCaptureSource reviewScreen;
+    MeetingState reviewState;
+    PreviewFrameStore reviewPreviewFrames;
+    MeetingRecorder reviewRecorder;
+    Options reviewOptions;
+    reviewOptions.width = 1080;
+    reviewOptions.height = 1920;
+    reviewOptions.fps = 30;
+    reviewOptions.cameraUhdPortraitMaxFps = 30;
+    std::atomic<bool> reviewRunning{true};
+    auto reviewRpc = [&](const std::string &request) {
+      return handleRpc(request, reviewState, reviewCamera, reviewScreen,
+                       reviewPreviewFrames, reviewRecorder, nullptr, reviewOptions,
+                       reviewRunning);
+    };
+
+    // The bridge replays stored rotations into a new helper before any
+    // camera runs: no enumeration (on macOS it can wait on the camera
+    // permission prompt), only the map.
+    const std::string stored = reviewRpc(
+        "{\"id\":\"v1\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":90}");
+    if (!contains(stored, "\"ok\":true") || !contains(stored, "\"reopened\":false") ||
+        reviewCamera.listCalls != 0) {
+      fail("camera.rotation.set without a running camera enumerated the cameras");
+    }
+    {
+      std::lock_guard<std::mutex> lock(reviewState.mutex);
+      if (reviewState.cameraRotations.count("camera-b-key") != 1u ||
+          !reviewState.cameraRotationByIndex.empty()) {
+        fail("camera.rotation.set without a running camera did not only store the rotation");
+      }
+    }
+    // The camera start builds the index map with one enumeration.
+    (void)reviewRpc("{\"id\":\"v2\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\"}");
+    {
+      std::lock_guard<std::mutex> lock(reviewState.mutex);
+      if (reviewState.cameraRotationByIndex.count(1) != 1u ||
+          reviewState.cameraRotationByIndex.at(1) != 90u) {
+        fail("camera.start did not apply the rotation stored before it");
+      }
+    }
+    if (reviewCamera.listCalls != 1) {
+      fail("camera.start with a stable_key enumerated the cameras more than once");
+    }
+    // Starting the running camera again (connection flows of other clients)
+    // enumerates nothing by index, once by stable_key.
+    (void)reviewRpc("{\"id\":\"v3\",\"method\":\"camera.start\",\"camera_index\":1}");
+    if (reviewCamera.listCalls != 1) {
+      fail("camera.start of the running camera by index enumerated the cameras");
+    }
+    (void)reviewRpc("{\"id\":\"v4\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\"}");
+    if (reviewCamera.listCalls != 2 || reviewCamera.startCalls != 1) {
+      fail("camera.start of the running camera by stable_key enumerated more than once or reopened");
+    }
+
+    // Keying on while an upright 4K camera runs, and the set cannot be
+    // opened at 1080p: an error, keying stays off, the camera runs in 4K again.
+    (void)reviewRpc("{\"id\":\"v5\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":0}");
+    if (reviewCamera.lastWidth != 3840u) {
+      fail("camera.rotation.set 0 did not open the upright camera in 4K");
+    }
+    reviewCamera.failStartSetWidths = {1920u};
+    const std::string keyFailed = reviewRpc(
+        "{\"id\":\"v6\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    if (!contains(keyFailed, "\"code\":\"camera_reopen_failed\"") ||
+        !contains(keyFailed, "runs at its former size again")) {
+      std::cerr << keyFailed << std::endl;
+      fail("keyer.configure answered ok although the camera could not be lowered");
+    }
+    {
+      std::lock_guard<std::mutex> lock(reviewState.mutex);
+      if (reviewState.keyerEnabled || !reviewState.cameraRunning ||
+          reviewState.cameraStalled || reviewState.programCameraPlan.width != 3840u) {
+        fail("a failed keyer reopen left keying on or the camera off");
+      }
+    }
+    if (!reviewCamera.isRunning() || reviewCamera.lastWidth != 3840u) {
+      fail("a failed keyer reopen did not open the camera at its former size");
+    }
+    // Neither size opens any more: the error and the state say the camera
+    // is off, keying stays off.
+    reviewCamera.failStartSetWidths = {1920u, 3840u};
+    const std::string dark = reviewRpc(
+        "{\"id\":\"v7\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    if (!contains(dark, "\"code\":\"camera_reopen_failed\"") ||
+        !contains(dark, "and is off")) {
+      std::cerr << dark << std::endl;
+      fail("keyer.configure did not report a camera that could not be opened again");
+    }
+    {
+      std::lock_guard<std::mutex> lock(reviewState.mutex);
+      if (reviewState.keyerEnabled || reviewState.cameraRunning ||
+          reviewState.activeCameraIndex != -1) {
+        fail("a camera off after a failed keyer reopen was not reported off");
+      }
+    }
+    reviewCamera.failStartSetWidths.clear();
+
+    // A conference set planned for its first camera (4K): the second camera
+    // has no 4K mode and runs 1080p; in the program it is camera_size.
+    StubCameraSource setCamera;
+    setCamera.uhdFps = std::vector<uint32_t>{30u};
+    setCamera.secondWithoutUhd = true;
+    MeetingState setState;
+    std::atomic<bool> setRunning{true};
+    auto setRpc = [&](const std::string &request) {
+      return handleRpc(request, setState, setCamera, reviewScreen, reviewPreviewFrames,
+                       reviewRecorder, nullptr, reviewOptions, setRunning);
+    };
+    (void)setRpc(
+        "{\"id\":\"s1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
+        "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}");
+    if (setCamera.lastWidth != 3840u || setCamera.listCalls != 1) {
+      fail("camera.open_set did not plan 4K for its first camera with one enumeration");
+    }
+    (void)setRpc("{\"id\":\"s2\",\"method\":\"camera.program_select\",\"camera_index\":1}");
+    setCamera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact"};
+    const std::string setJson = setRpc("{\"id\":\"s3\",\"method\":\"state.get\"}");
+    if (!contains(setJson, "\"upscaled\":true,\"upscale_reason\":\"camera_size\"")) {
+      std::cerr << setJson << std::endl;
+      fail("the 1080p camera of a 4K set was not reported as camera_size");
+    }
+    // The first camera back in the program, run smaller than asked: device.
+    (void)setRpc("{\"id\":\"s4\",\"method\":\"camera.program_select\",\"camera_index\":0}");
+    if (!contains(setRpc("{\"id\":\"s5\",\"method\":\"state.get\"}"),
+                  "\"upscaled\":true,\"upscale_reason\":\"device\"")) {
+      fail("the first camera of a 4K set running 1080p was not reported as device");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }

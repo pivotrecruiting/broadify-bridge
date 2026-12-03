@@ -61,6 +61,33 @@ describe("meeting-recording-probe", () => {
       });
     });
 
+    it("keeps the 4K flag of each encoder; a helper without it reports none", () => {
+      const line =
+        '{"type":"recording_probe","backend":"videotoolbox","ok":true,"encoders":[' +
+        '{"codec":"h264","name":"Apple H.264 (HW)","uhd":true},' +
+        '{"codec":"prores_422","name":"AppleProResHW 422","uhd":false},' +
+        '{"codec":"hevc","name":"Apple HEVC (HW)"}]}';
+      expect(parseMeetingRecordingProbeOutput(line)).toEqual({
+        ok: true,
+        probe: {
+          backend: "videotoolbox",
+          encoders: [
+            { codec: "h264", name: "Apple H.264 (HW)", uhd: true },
+            { codec: "prores_422", name: "AppleProResHW 422", uhd: false },
+            { codec: "hevc", name: "Apple HEVC (HW)" },
+          ],
+        },
+      });
+    });
+
+    it("rejects a 4K flag that is not a boolean", () => {
+      expect(
+        parseMeetingRecordingProbeOutput(
+          '{"type":"recording_probe","backend":"x","ok":true,"encoders":[{"codec":"h264","name":"n","uhd":"yes"}]}',
+        ),
+      ).toEqual({ ok: false, reason: "invalid_output" });
+    });
+
     it("skips other helper output around the probe line", () => {
       const stdout = [
         "starting up",

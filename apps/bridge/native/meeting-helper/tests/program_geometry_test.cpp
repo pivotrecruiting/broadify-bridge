@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
 #define CHECK(expr)                                                     \
   do {                                                                  \
@@ -186,11 +187,103 @@ void testCameraPipInset() {
   CHECK(!cameraPipInsetGeometry(1920, 200, 100, 1000).visible);
 }
 
+bool near(double a, double b) { return std::abs(a - b) < 1e-6; }
+
+// Camera fit and draw scale (ADR-0010 addendum 2026-11-26): a turned camera
+// in a landscape program is contained, everything else keeps cover; the
+// factors of the status examples.
+void testCameraFit() {
+  using broadify::meeting::CameraFit;
+  using broadify::meeting::cameraContainRect;
+  using broadify::meeting::cameraDrawScale;
+  using broadify::meeting::cameraFitMode;
+  using broadify::meeting::cameraFitName;
+
+  // Portrait picture (turned 1080p) in a landscape program: contain.
+  CHECK(cameraFitMode(1080, 1920, 1920, 1080) == CameraFit::Contain);
+  CHECK(cameraFitMode(2160, 3840, 3840, 2160) == CameraFit::Contain);
+  // Landscape picture in a portrait program stays cover (as before), as do
+  // equal orientations.
+  CHECK(cameraFitMode(1920, 1080, 1080, 1920) == CameraFit::Cover);
+  CHECK(cameraFitMode(1920, 1080, 1920, 1080) == CameraFit::Cover);
+  CHECK(cameraFitMode(1080, 1920, 1080, 1920) == CameraFit::Cover);
+  CHECK(cameraFitMode(640, 480, 1920, 1080) == CameraFit::Cover);
+
+  CHECK(near(cameraDrawScale(1920, 1080, 1080, 1920, CameraFit::Cover), 1920.0 / 1080.0));
+  CHECK(near(cameraDrawScale(3840, 2160, 1080, 1920, CameraFit::Cover), 1920.0 / 2160.0));
+  CHECK(near(cameraDrawScale(1080, 1920, 1080, 1920, CameraFit::Cover), 1.0));
+  CHECK(near(cameraDrawScale(1080, 1920, 1920, 1080, CameraFit::Contain), 0.5625));
+  CHECK(near(cameraDrawScale(1920, 1080, 3840, 2160, CameraFit::Cover), 2.0));
+  CHECK(near(cameraDrawScale(1280, 720, 1920, 1080, CameraFit::Cover), 1.5));
+  CHECK(near(cameraDrawScale(1920, 1080, 1920, 1080, CameraFit::Cover), 1.0));
+  // Keyed presenter: by the canvas height.
+  CHECK(near(cameraDrawScale(1920, 1080, 1080, 1920, CameraFit::HeightFit), 1920.0 / 1080.0));
+  CHECK(near(cameraDrawScale(1080, 1920, 1920, 1080, CameraFit::HeightFit), 0.5625));
+  CHECK(near(cameraDrawScale(0, 0, 1920, 1080, CameraFit::Cover), 1.0));
+
+  const auto rect = cameraContainRect(1080, 1920, 1920, 1080);
+  CHECK(near(rect.width, 607.5));
+  CHECK(near(rect.height, 1080.0));
+  CHECK(near(rect.x, 656.25));
+  CHECK(near(rect.y, 0.0));
+
+  CHECK(std::string(cameraFitName(CameraFit::Cover)) == "cover");
+  CHECK(std::string(cameraFitName(CameraFit::Contain)) == "contain");
+  CHECK(std::string(cameraFitName(CameraFit::HeightFit)) == "height_fit");
+}
+
+// Scaler switches and per-frame sampling: Catmull-Rom only when the picture
+// is scaled, sharpening only when enlarged, bilinear switch = former picture.
+void testCameraSampling() {
+  using broadify::meeting::CameraScalerSettings;
+  using broadify::meeting::cameraSamplingFor;
+  using broadify::meeting::parseCameraScalerSettings;
+
+  const CameraScalerSettings defaults = parseCameraScalerSettings(nullptr, nullptr);
+  CHECK(defaults.bicubic);
+  CHECK(near(defaults.sharpen, 0.2));
+  CHECK(!parseCameraScalerSettings("bilinear", nullptr).bicubic);
+  CHECK(parseCameraScalerSettings("bicubic", nullptr).bicubic);
+  CHECK(parseCameraScalerSettings("lanczos", nullptr).bicubic);
+  CHECK(near(parseCameraScalerSettings(nullptr, "0").sharpen, 0.0));
+  CHECK(near(parseCameraScalerSettings(nullptr, "0.4").sharpen, 0.4f));
+  CHECK(near(parseCameraScalerSettings(nullptr, "3").sharpen, 0.5));
+  CHECK(near(parseCameraScalerSettings(nullptr, "-1").sharpen, 0.0));
+  CHECK(near(parseCameraScalerSettings(nullptr, "x").sharpen, 0.2f));
+  CHECK(near(parseCameraScalerSettings(nullptr, "").sharpen, 0.2f));
+
+  // Factor 1 (turned camera in portrait, 1080p in 1080p): today's path.
+  CHECK(!cameraSamplingFor(1.0, defaults, false).bicubic);
+  CHECK(cameraSamplingFor(1.0, defaults, false).sharpen == 0.0f);
+  // Enlarged 1.78x: Catmull-Rom + sharpening.
+  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults, false).bicubic);
+  CHECK(near(cameraSamplingFor(1920.0 / 1080.0, defaults, false).sharpen, 0.2f));
+  // Reduced 0.889x (4K portrait) and contained 0.5625x: Catmull-Rom, no sharpening.
+  CHECK(cameraSamplingFor(1920.0 / 2160.0, defaults, false).bicubic);
+  CHECK(cameraSamplingFor(1920.0 / 2160.0, defaults, false).sharpen == 0.0f);
+  CHECK(cameraSamplingFor(0.5625, defaults, false).sharpen == 0.0f);
+  // Slightly enlarged (below the threshold): Catmull-Rom without sharpening.
+  CHECK(cameraSamplingFor(1.04, defaults, false).bicubic);
+  CHECK(cameraSamplingFor(1.04, defaults, false).sharpen == 0.0f);
+  // The keyed presenter enlarged (9:16 keyed 1.78x, a speaker layout above
+  // 1.05, a 720p camera): Catmull-Rom, but no sharpening (halo at the edge).
+  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults, true).bicubic);
+  CHECK(cameraSamplingFor(1920.0 / 1080.0, defaults, true).sharpen == 0.0f);
+  CHECK(cameraSamplingFor(1.5, parseCameraScalerSettings(nullptr, "0.4"), true).sharpen == 0.0f);
+  CHECK(!cameraSamplingFor(1.0, defaults, true).bicubic);
+  // Bilinear switch: the former sampling at every factor.
+  const CameraScalerSettings bilinear = parseCameraScalerSettings("bilinear", "0.4");
+  CHECK(!cameraSamplingFor(1.778, bilinear, false).bicubic);
+  CHECK(cameraSamplingFor(1.778, bilinear, false).sharpen == 0.0f);
+}
+
 }  // namespace
 
 int main() {
+  testCameraSampling();
   testKeyedPresenterScale();
   testCameraPipInset();
+  testCameraFit();
   std::cout << "program_geometry_test passed\n";
   return 0;
 }

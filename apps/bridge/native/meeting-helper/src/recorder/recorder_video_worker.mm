@@ -69,13 +69,15 @@ void RecorderVideoWorker::stop() {
 }
 
 RecorderVideoWorker::Counters RecorderVideoWorker::counters() const {
+  // No worker lock: the counters are atomics, and the mailbox lock is only
+  // held for bookkeeping (its frame copy runs outside it).
   const RecorderFrameMailbox::Counters mailbox = mailbox_.counters();
-  std::lock_guard<std::mutex> lock(mutex_);
   Counters out;
   out.offered = mailbox.offered;
-  out.videoFrames = videoFrames_;
-  out.duplicatedFrames = duplicatedFrames_;
-  out.droppedFrames = cfrDroppedFrames_ + mailbox.replaced;
+  out.videoFrames = videoFrames_.load(std::memory_order_relaxed);
+  out.duplicatedFrames = duplicatedFrames_.load(std::memory_order_relaxed);
+  out.droppedFrames =
+      cfrDroppedFrames_.load(std::memory_order_relaxed) + mailbox.replaced;
   out.queuedFrames = mailbox_.pending();
   out.mailboxReplaced = mailbox.replaced;
   return out;
@@ -86,9 +88,22 @@ std::string RecorderVideoWorker::lastError() const {
   return lastError_;
 }
 
+bool RecorderVideoWorker::writingHalted() const {
+  return writingHalted_.load(std::memory_order_acquire);
+}
+
+void RecorderVideoWorker::setLastErrorOnce(const std::string &error) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (lastError_.empty()) {
+    lastError_ = error;
+  }
+}
+
 void RecorderVideoWorker::run() {
   RecorderMailboxFrame scratch;
+  diskCheckedAt_ = std::chrono::steady_clock::now();
   while (mailbox_.take(scratch)) {
+    checkDiskSpace();
     @autoreleasepool {
       encodeFrame(scratch);
     }
@@ -96,18 +111,44 @@ void RecorderVideoWorker::run() {
   }
 }
 
+void RecorderVideoWorker::checkDiskSpace() {
+  if (!config_.freeDiskBytes || config_.diskStopBytes == 0 ||
+      writingHalted_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - diskCheckedAt_ < config_.diskCheckInterval) {
+    return;
+  }
+  diskCheckedAt_ = now;
+  const std::optional<uint64_t> freeBytes = config_.freeDiskBytes();
+  if (!freeBytes || *freeBytes >= config_.diskStopBytes) {
+    return;
+  }
+  writingHalted_.store(true, std::memory_order_release);
+  setLastErrorOnce(kRecorderDiskFullError);
+  logRecorderEvent("disk_space_low",
+                   "free=" + std::to_string(*freeBytes) +
+                       " stop_below=" + std::to_string(config_.diskStopBytes) +
+                       " written=" +
+                       std::to_string(
+                           videoFrames_.load(std::memory_order_relaxed)) +
+                       ", writing stopped");
+}
+
 void RecorderVideoWorker::reportReplacedFrames() {
+  // Worker thread, or stop() after the join: never concurrent.
   const uint64_t replaced = mailbox_.counters().replaced;
   const auto now = std::chrono::steady_clock::now();
-  std::lock_guard<std::mutex> lock(mutex_);
   if (replaced == replacedReported_ ||
       now - replacedReportedAt_ < kReplacedReportInterval) {
     return;
   }
   logRecorderEvent("mailbox_replaced",
                    "replaced=" + std::to_string(replaced - replacedReported_) +
-                       " total=" + std::to_string(replaced) +
-                       " written=" + std::to_string(videoFrames_));
+                       " total=" + std::to_string(replaced) + " written=" +
+                       std::to_string(
+                           videoFrames_.load(std::memory_order_relaxed)));
   replacedReported_ = replaced;
   replacedReportedAt_ = now;
 }
@@ -115,7 +156,12 @@ void RecorderVideoWorker::reportReplacedFrames() {
 bool RecorderVideoWorker::waitForVideoInputReady() {
   const int64_t budgetUs = 1000000 / static_cast<int64_t>(config_.fps);
   int64_t waitedUs = 0;
-  while (!config_.videoInput.isReadyForMoreMediaData) {
+  const auto inputReady = [this] {
+    return config_.videoInputReadyOverride
+               ? config_.videoInputReadyOverride()
+               : static_cast<bool>(config_.videoInput.isReadyForMoreMediaData);
+  };
+  while (!inputReady()) {
     if (config_.writer.status != AVAssetWriterStatusWriting ||
         waitedUs >= budgetUs) {
       return false;
@@ -126,25 +172,37 @@ bool RecorderVideoWorker::waitForVideoInputReady() {
   return true;
 }
 
-void RecorderVideoWorker::noteWriterFailureLocked() {
-  if (config_.writer.status == AVAssetWriterStatusFailed &&
-      lastError_.empty()) {
-    // REC-02: a failed writer (disk full, I/O error) used to be silently
-    // ignored - the recording looked healthy while writing nothing. Surface
-    // it once via recording.status (which streams to the webapp).
-    lastError_ = config_.writer.error != nil
-                     ? ([[config_.writer.error localizedDescription] UTF8String]
-                            ?: "writer_failed")
-                     : "writer_failed";
-    logRecorderEvent("writer_failed",
-                     describeRecorderError(config_.writer.error, "writer_failed") +
-                         " after " + std::to_string(videoFrames_) + " frames");
+void RecorderVideoWorker::noteWriterFailure() {
+  if (config_.writer.status != AVAssetWriterStatusFailed) {
+    return;
   }
+  // REC-02: a failed writer (disk full, I/O error) used to be silently
+  // ignored - the recording looked healthy while writing nothing. Surface
+  // it once via recording.status (which streams to the webapp).
+  const std::string error =
+      config_.writer.error != nil
+          ? ([[config_.writer.error localizedDescription] UTF8String]
+                 ?: "writer_failed")
+          : "writer_failed";
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!lastError_.empty()) {
+      return;
+    }
+    lastError_ = error;
+  }
+  logRecorderEvent("writer_failed",
+                   describeRecorderError(config_.writer.error, "writer_failed") +
+                       " after " +
+                       std::to_string(
+                           videoFrames_.load(std::memory_order_relaxed)) +
+                       " frames");
 }
 
 void RecorderVideoWorker::encodeFrame(const RecorderMailboxFrame &frame) {
   if (config_.videoInput == nil || config_.videoAdaptor == nil ||
-      !CMTIME_IS_VALID(config_.sessionStart)) {
+      !CMTIME_IS_VALID(config_.sessionStart) ||
+      writingHalted_.load(std::memory_order_relaxed)) {
     return;
   }
   if (frame.width != config_.width || frame.height != config_.height ||
@@ -182,7 +240,8 @@ void RecorderVideoWorker::encodeFrame(const RecorderMailboxFrame &frame) {
                         kCVImageBufferYCbCrMatrix_ITU_R_709_2,
                         kCVAttachmentMode_ShouldPropagate);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  // From here on no lock is held: waiting for the encoder (up to one frame
+  // interval per sample) must not block counters() or lastError().
   if (!config_.cfrEnabled) {
     // Legacy host-clock PTS path (BROADIFY_MEETING_RECORDER_CFR=0): the
     // frame's capture time stamps the sample.
@@ -190,16 +249,16 @@ void RecorderVideoWorker::encodeFrame(const RecorderMailboxFrame &frame) {
         config_.sessionStart,
         CMTimeMake(static_cast<int64_t>(frame.captureElapsedNs), 1000000000));
     if (!waitForVideoInputReady()) {
-      ++cfrDroppedFrames_;
-      noteWriterFailureLocked();
+      cfrDroppedFrames_.fetch_add(1, std::memory_order_relaxed);
+      noteWriterFailure();
       CVPixelBufferRelease(pixelBuffer);
       return;
     }
     if ([config_.videoAdaptor appendPixelBuffer:pixelBuffer
                            withPresentationTime:presentationTime]) {
-      ++videoFrames_;
+      videoFrames_.fetch_add(1, std::memory_order_relaxed);
     } else {
-      noteWriterFailureLocked();
+      noteWriterFailure();
     }
     CVPixelBufferRelease(pixelBuffer);
     return;
@@ -214,8 +273,8 @@ void RecorderVideoWorker::encodeFrame(const RecorderMailboxFrame &frame) {
   uint32_t written = 0;
   for (uint32_t i = 0; i < plan.count; ++i) {
     if (!waitForVideoInputReady()) {
-      cfrDroppedFrames_ += plan.count - i;
-      noteWriterFailureLocked();
+      cfrDroppedFrames_.fetch_add(plan.count - i, std::memory_order_relaxed);
+      noteWriterFailure();
       if (!cfrDropLogged_) {
         logRecorderEvent("cfr_drop",
                          "encoder busy at frame " +
@@ -231,15 +290,17 @@ void RecorderVideoWorker::encodeFrame(const RecorderMailboxFrame &frame) {
     if ([config_.videoAdaptor appendPixelBuffer:pixelBuffer
                            withPresentationTime:presentationTime]) {
       ++written;
+      // Counted per sample, so recording.status sees progress during a
+      // fill of several copies.
+      videoFrames_.fetch_add(1, std::memory_order_relaxed);
     } else {
-      noteWriterFailureLocked();
+      noteWriterFailure();
       break;
     }
   }
   frameClock_.commit(written);
-  videoFrames_ += written;
   if (written > 1) {
-    duplicatedFrames_ += written - 1;
+    duplicatedFrames_.fetch_add(written - 1, std::memory_order_relaxed);
   }
   CVPixelBufferRelease(pixelBuffer);
 }

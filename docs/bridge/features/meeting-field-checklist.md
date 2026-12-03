@@ -17,6 +17,8 @@ Use the helper sidecar event log (`meeting-helper-events.log`) plus
 | Budget visible | Program-loop overhead is visible and causes tier/cadence reaction instead of hidden drops. | `frame_overhead_ms` and `budget_threshold_ms` are present; `keyer_budget_overrun` is followed by a tier step or `keyer_budget_recovered` within 2 s. |
 | Windows SHM | VCam DLL reaches SHM quickly after helper start. | VCam log transport switches away from TCP; expected within about 3 s when mappings are healthy. |
 | macOS keyed continuity | No raw/un-keyed camera frame appears during normal keyer cadence skips. | `keyer_degradation_stage_change` reports `fused`/`no_subject`, plus no unexpected `passthrough`; camera stalls emit `camera_stalled` and `camera_recovered`. |
+| Portrait camera (macOS, ADR-0010 addendum 2026-11-26) | Sharp 9:16: a camera mounted upright with `meeting_camera_rotation_set` 90/270, or a 4K camera at 25/30 fps with `BRIDGE_MEETING_UHD=1`. Only after the owner's go, see `docs/bridge/architecture/meeting-portrait-camera-design.md`, section 9. | `engine.camera_format`: turned camera `rotation` 90, `scale_factor` 1.000, `upscaled:false`; 4K camera `requested_width:3840`, `scale_factor` 0.889; 1080p camera upright `scale_factor` 1.778 with an `upscale_reason`; keying on in 4K logs `camera_capture_lowered`; a turned camera in 16:9 `fit:"contain"`. |
+| 4K program (macOS, `BRIDGE_MEETING_UHD=1`) | 3840x2160 holds its rate without keying; Teams/Zoom and the web preview stay 1080p. Only after the owner's go, see [4K program (macOS)](#4k-program-macos). | `state.get.program_format` 3840x2160; `engine.camera_format` 3840x2160 with a 4K camera; `compositor_backend:"metal"`; `keyer.get.metrics.program_fps` >= 29.9, `preview_downscale_ms` about 2, `recorder_ms`, `vcam_publish_dropped` not rising; raw-frame handshake 1920x1080. |
 
 ## Camera capture formats (macOS)
 
@@ -70,3 +72,42 @@ formats and ranges by hand:
 ```bash
 swift -e 'import AVFoundation; for d in AVCaptureDevice.devices(for: .video) { print(d.localizedName); for f in d.formats { let dim = CMVideoFormatDescriptionGetDimensions(f.formatDescription); print("  \(dim.width)x\(dim.height)", f.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)-\($0.maxFrameRate)" }) } }'
 ```
+
+## 4K program (macOS)
+
+ADR-0010, addendum "4K nur ohne Keying, macOS". Implemented and unit-tested,
+**not yet measured on a device**; the bridge reports `program_formats.uhd`
+only with `BRIDGE_MEETING_UHD=1`, and only on Apple Silicon with at least
+16 GB (`isMeetingUhdHost`). The device test (design doc
+`docs/bridge/architecture/meeting-4k-program-design.md`, section 8) needs the
+owner's go and a time window, the RC app closed and an own bridge identity,
+a camera that really delivers 3840x2160, at least 60 GB free on the internal
+SSD, and Teams or Zoom. About 60 to 75 minutes.
+
+What to read:
+
+- `get_status.capabilities.meeting`: `program_formats.uhd`,
+  `keyer_max_height: 1080`, `recording.codecs[].max_height: 2160`; the probe
+  duration in the bridge log (M1 Pro: 0.2 to 0.6 s with the 4K check).
+- `meeting_camera_list`: `uhd_fps` of the 4K camera (`[]` for the built-in
+  one). A 4K request logs `camera_format_selected` with
+  `requested_width:3840`, `session_preset:"AVCaptureSessionPreset3840x2160"`.
+- `keyer.get.metrics` for five minutes with a graphics animation:
+  `program_fps`, `program_frame_ms` (median and peak), `recorder_ms`,
+  `preview_downscale_ms`, `vcam_publish_ms`, `dropped_frames_per_sec`;
+  memory of helper and renderer (`footprint`) against 1080p. Once with the
+  logo at 40 % and two animated graphics planes (the heaviest CPU tick:
+  logo blend plus two 4K texture uploads of about 3 ms each).
+- While recording: `cfr_drop` and `disk_space_low` recorder events in the
+  helper event log; `cfr_drop` should not appear at 4K30.
+- Per codec a two-minute recording with the camera on a running stopwatch:
+  `ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,codec_tag_string,profile,level,width,height,r_frame_rate,avg_frame_rate,nb_frames,bit_rate -of json <file>`;
+  `nb_frames` about duration x 30, bit rate within 20 % of the table in
+  `meeting-recording.md`; frozen frames with
+  `ffmpeg -i <file> -vf freezedetect=n=0.003:d=0.2 -f null -`;
+  `recording.video_frames` and `dropped_frames` = 0.
+- Graphics: a single frame (`ffmpeg -ss 30 -i <file> -frames:v 1 out.png`)
+  shows lower third and content template sharp and placed as at 1080p.
+- Keying at 4K: the web app switches to 1080p first and shows its hint;
+  during a recording keying stays off with a message; a Stream Deck keyer
+  key flashes red with `error_code: "meeting_keyer_resolution_unsupported"`.

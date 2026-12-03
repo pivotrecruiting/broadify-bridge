@@ -119,6 +119,16 @@ jest.mock("../postpro/recording-upload-service.js", () => ({
     mockConfigureRecordingUpload(...args),
 }));
 
+const mockRotationGet = jest.fn((_stableKey: string): number => 0);
+const mockRotationSet = jest.fn(async (_stableKey: string, _rotation: number) => undefined);
+jest.mock("./meeting-camera-rotation-store.js", () => ({
+  getMeetingCameraRotationStore: () => ({
+    get: (stableKey: string) => mockRotationGet(stableKey),
+    set: (stableKey: string, rotation: number) => mockRotationSet(stableKey, rotation),
+    list: () => [],
+  }),
+}));
+
 const mockPickRecordingSavePath = jest.fn();
 jest.mock("./meeting-recording-dialog.js", () => ({
   pickRecordingSavePath: (...args: unknown[]) =>
@@ -158,6 +168,7 @@ const mockClient = {
   cameraPipSet: jest.fn(),
   cameraAudioLevels: jest.fn(),
   cameraAutoDirector: jest.fn(),
+  cameraRotationSet: jest.fn(),
   screenList: jest.fn(),
   screenStart: jest.fn(),
   screenStop: jest.fn(),
@@ -199,6 +210,18 @@ const KEYER_LIMIT_CAPABILITIES = {
   ...HIGH_FPS_CAPABILITIES,
   program_formats: { ...HIGH_FPS_CAPABILITIES.program_formats, keyer_max_fps: 30 },
 };
+/**
+ * The macOS block with the 4K program released (ADR-0010 addendum): keying
+ * up to 1080 lines and 30 fps, 4K landscape at 25/30 fps.
+ */
+const UHD_CAPABILITIES = {
+  ...KEYER_LIMIT_CAPABILITIES,
+  program_formats: {
+    ...KEYER_LIMIT_CAPABILITIES.program_formats,
+    keyer_max_height: 1080,
+    uhd: { width: 3840, height: 2160, fps: [25, 30] },
+  },
+};
 
 describe("meeting-command-handler", () => {
   beforeEach(() => {
@@ -208,6 +231,7 @@ describe("meeting-command-handler", () => {
     delete process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT;
     mockGetClient.mockReturnValue(mockClient);
     mockIsRunning.mockReturnValue(true);
+    mockRotationGet.mockImplementation(() => 0);
     mockGetProgramFormat.mockReturnValue(null);
     mockGetPendingStart.mockReturnValue(null);
     mockGetMeetingCapabilities.mockReturnValue(BASE_CAPABILITIES);
@@ -591,6 +615,83 @@ describe("meeting-command-handler", () => {
           );
         },
       );
+
+      describe("4K program (ADR-0010 addendum)", () => {
+        const UHD_PROGRAM = { width: 3840, height: 2160, fps: 30 };
+
+        beforeEach(() => {
+          mockGetMeetingCapabilities.mockReturnValue(UHD_CAPABILITIES);
+        });
+
+        it.each([25, 30])(
+          "starts a 4K engine at %i fps and pre-warms the planes at the program size",
+          async (fps) => {
+            const format = { ...UHD_PROGRAM, fps };
+            mockIsRunning.mockReturnValueOnce(false);
+            mockStart.mockResolvedValue({ state: "running", program_format: format });
+
+            const result = await handleMeetingCommand("meeting_engine_start", format);
+            await settlePrewarm();
+
+            expect(result.success).toBe(true);
+            expect(mockStart).toHaveBeenCalledWith(format);
+            // The web app configures 3840x2160 planes for a 4K program; a
+            // pre-warm at 1920x1080 would start the renderers cold twice.
+            expect(mockMeetingBackGraphicsConfigureOutputs).toHaveBeenCalledWith(
+              expect.objectContaining({ format }),
+            );
+            expect(mockMeetingFrontGraphicsConfigureOutputs).toHaveBeenCalledWith(
+              expect.objectContaining({ format }),
+            );
+          },
+        );
+
+        it("keeps pre-warming a 1080p engine at 1920x1080", async () => {
+          mockIsRunning.mockReturnValueOnce(false);
+          mockStart.mockResolvedValue({ state: "running", program_format: LANDSCAPE });
+
+          await handleMeetingCommand("meeting_engine_start", LANDSCAPE);
+          await settlePrewarm();
+
+          expect(mockMeetingBackGraphicsConfigureOutputs).toHaveBeenCalledWith(
+            expect.objectContaining({ format: LANDSCAPE }),
+          );
+        });
+
+        it.each([
+          ["4K in portrait", { width: 2160, height: 3840, fps: 30 }, "2160x3840@30"],
+          ["4K at 50 fps", { ...UHD_PROGRAM, fps: 50 }, "3840x2160@50"],
+          ["4K at 60 fps", { ...UHD_PROGRAM, fps: 60 }, "3840x2160@60"],
+          ["a size between 1080p and 4K", { width: 2560, height: 1440, fps: 30 }, "2560x1440@30"],
+        ])("refuses %s as an unsupported program format", async (_name, payload, described) => {
+          await primeGraphicsState();
+          mockIsRunning.mockReturnValue(false);
+
+          const result = await handleMeetingCommand("meeting_engine_start", payload);
+
+          expect(result).toEqual({
+            success: false,
+            error: `The meeting program format ${described} is not supported by this bridge.`,
+            errorCode: "meeting_program_format_unsupported",
+          });
+          await expectNoStartSideEffects();
+        });
+
+        it("requires a restart to go from 1080p to 4K, like any other format change", async () => {
+          await primeGraphicsState();
+          mockGetProgramFormat.mockReturnValue(LANDSCAPE);
+          mockGetStatus.mockReturnValue({ state: "running", program_format: LANDSCAPE });
+          mockClient.recordingStatus.mockResolvedValue({ recording: { active: false } });
+
+          const result = await handleMeetingCommand("meeting_engine_start", UHD_PROGRAM);
+
+          expect(result.errorCode).toBe("meeting_engine_restart_required");
+          expect(result.error).toBe(
+            "The meeting engine is running at 1920x1080@30; stop it before starting 3840x2160@30.",
+          );
+          await expectNoStartSideEffects();
+        });
+      });
 
       it("starts the engine at every advertised frame rate", async () => {
         mockIsRunning.mockReturnValueOnce(false);
@@ -995,6 +1096,21 @@ describe("meeting-command-handler", () => {
       expect(result.data).toEqual([{ index: 0 }]);
     });
 
+    it("adds the rotation the bridge stores to every camera of the list", async () => {
+      mockClient.listCameras.mockResolvedValue([
+        { camera_index: 0, stable_key: "cam-a", uhd_fps: [] },
+        { camera_index: 1, stable_key: "cam-b" },
+      ]);
+      mockRotationGet.mockImplementation((stableKey) => (stableKey === "cam-a" ? 90 : 0));
+
+      const result = await handleMeetingCommand("meeting_camera_list", {});
+
+      expect(result.data).toEqual([
+        { camera_index: 0, stable_key: "cam-a", uhd_fps: [], rotation: 90 },
+        { camera_index: 1, stable_key: "cam-b", rotation: 0 },
+      ]);
+    });
+
     it("returns structured camera errors from the helper", async () => {
       mockClient.listCameras.mockRejectedValue(
         new MeetingHelperRequestError(
@@ -1252,6 +1368,95 @@ describe("meeting-command-handler", () => {
       });
     });
 
+    describe("keying resolution limit (4K, ADR-0010 addendum)", () => {
+      const UHD_PROGRAM = { width: 3840, height: 2160, fps: 30 };
+
+      beforeEach(() => {
+        mockGetMeetingCapabilities.mockReturnValue(UHD_CAPABILITIES);
+        mockClient.keyerConfigure.mockResolvedValue({ settings: {} });
+      });
+
+      it.each([25, 30])(
+        "refuses to turn keying on while a 4K program runs at %i fps, before the helper is asked",
+        async (fps) => {
+          mockGetProgramFormat.mockReturnValue({ ...UHD_PROGRAM, fps });
+
+          const result = await handleMeetingCommand("meeting_keyer_configure", {
+            enabled: true,
+            background_mode: "transparent",
+          });
+
+          expect(result).toEqual({
+            success: false,
+            error: "Keying runs at up to 1080 lines; the meeting program has 2160.",
+            errorCode: "meeting_keyer_resolution_unsupported",
+            data: { program_height: 2160, keyer_max_height: 1080 },
+          });
+          expect(mockClient.keyerConfigure).not.toHaveBeenCalled();
+          expect(mockNoteKeyerConfigured).not.toHaveBeenCalled();
+          expect(mockRequestStatusPublish).not.toHaveBeenCalled();
+        },
+      );
+
+      it("reports the resolution before the frame rate", async () => {
+        mockGetProgramFormat.mockReturnValue({ ...UHD_PROGRAM, fps: 60 });
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.errorCode).toBe("meeting_keyer_resolution_unsupported");
+        expect(mockClient.keyerConfigure).not.toHaveBeenCalled();
+      });
+
+      it("still refuses a 1080p program above the frame-rate limit with the frame-rate code", async () => {
+        mockGetProgramFormat.mockReturnValue({ width: 1920, height: 1080, fps: 60 });
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.errorCode).toBe("meeting_keyer_fps_unsupported");
+      });
+
+      it.each([
+        ["a 1080p landscape program", { width: 1920, height: 1080, fps: 30 }],
+        ["a portrait program", { width: 1080, height: 1920, fps: 30 }],
+      ])("turns keying on for %s", async (_label, format) => {
+        mockGetProgramFormat.mockReturnValue(format);
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.success).toBe(true);
+        expect(mockClient.keyerConfigure).toHaveBeenCalledWith({ enabled: true });
+      });
+
+      it.each([
+        ["keying off", { enabled: false, background_mode: "transparent" }],
+        ["no keying switch", { background_asset_id: "asset-1", quality_mode: "fast" }],
+      ])("forwards a patch with %s on a 4K program", async (_label, patch) => {
+        mockGetProgramFormat.mockReturnValue(UHD_PROGRAM);
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", patch);
+
+        expect(result.success).toBe(true);
+        expect(mockClient.keyerConfigure).toHaveBeenCalledWith(patch);
+      });
+
+      it("knows no size limit when the capability block carries none", async () => {
+        mockGetMeetingCapabilities.mockReturnValue(KEYER_LIMIT_CAPABILITIES);
+        mockGetProgramFormat.mockReturnValue(UHD_PROGRAM);
+
+        const result = await handleMeetingCommand("meeting_keyer_configure", {
+          enabled: true,
+        });
+
+        expect(result.success).toBe(true);
+      });
+    });
+
     it("forwards automatic keyer configuration without forcing a model", async () => {
       mockClient.keyerConfigure.mockResolvedValue({ enabled: true });
 
@@ -1455,6 +1660,123 @@ describe("meeting-command-handler", () => {
         fps: 30,
       });
       expect(result.success).toBe(true);
+    });
+  });
+
+  describe("meeting_camera_rotation_set (ADR-0010 addendum 2026-11-26)", () => {
+    beforeEach(() => {
+      mockGetMeetingCapabilities.mockReturnValue({ ...BASE_CAPABILITIES, camera_rotation: true });
+    });
+
+    it("stores the rotation and hands it to the running helper", async () => {
+      mockClient.cameraRotationSet.mockResolvedValue({
+        ok: true,
+        stable_key: "cam-a",
+        rotation: 90,
+        reopened: true,
+      });
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+
+      expect(mockRotationSet).toHaveBeenCalledWith("cam-a", 90);
+      expect(mockClient.cameraRotationSet).toHaveBeenCalledWith({
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+      expect(result).toEqual({
+        success: true,
+        data: { stable_key: "cam-a", rotation: 90, applied: true, reopened: true },
+      });
+      expect(mockRequestStatusPublish).toHaveBeenCalledWith("camera_rotation_set");
+    });
+
+    it("stores the rotation without a running engine (applied from the next start)", async () => {
+      mockIsRunning.mockReturnValue(false);
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 270,
+      });
+
+      expect(mockRotationSet).toHaveBeenCalledWith("cam-a", 270);
+      expect(mockClient.cameraRotationSet).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        success: true,
+        data: { stable_key: "cam-a", rotation: 270, applied: false, reopened: false },
+      });
+    });
+
+    it.each([
+      ["a rotation of 45", { stable_key: "cam-a", rotation: 45 }],
+      ["a rotation as text", { stable_key: "cam-a", rotation: "90" }],
+      ["no stable_key", { rotation: 90 }],
+      ["an empty stable_key", { stable_key: "", rotation: 90 }],
+      ["an unknown field", { stable_key: "cam-a", rotation: 90, camera_index: 0 }],
+    ])("refuses %s", async (_name, payload) => {
+      await expect(
+        handleMeetingCommand("meeting_camera_rotation_set", payload),
+      ).rejects.toThrow("Invalid payload for meeting_camera_rotation_set");
+      expect(mockRotationSet).not.toHaveBeenCalled();
+    });
+
+    it("is refused where the platform has no camera rotation", async () => {
+      mockGetMeetingCapabilities.mockReturnValue(BASE_CAPABILITIES);
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+
+      expect(result).toMatchObject({
+        success: false,
+        errorCode: "meeting_camera_rotation_unsupported",
+      });
+      expect(mockRotationSet).not.toHaveBeenCalled();
+    });
+
+    it("returns the helper's error code when the helper refuses", async () => {
+      mockClient.cameraRotationSet.mockRejectedValue(
+        new MeetingHelperRequestError("camera_reopen_failed", "Camera could not be opened again."),
+      );
+
+      const result = await handleMeetingCommand("meeting_camera_rotation_set", {
+        stable_key: "cam-a",
+        rotation: 90,
+      });
+
+      expect(result).toEqual({
+        success: false,
+        error: "Camera could not be opened again.",
+        errorCode: "camera_reopen_failed",
+      });
+      // The rotation is stored and applied; the camera may now be off, so
+      // every client reads the new state.
+      expect(mockRotationSet).toHaveBeenCalledWith("cam-a", 90);
+      expect(mockRequestStatusPublish).toHaveBeenCalledWith("camera_rotation_set");
+    });
+  });
+
+  describe("meeting_camera_start recapture", () => {
+    it("passes recapture through to the helper", async () => {
+      mockClient.cameraStart.mockResolvedValue({ ok: true, reopened: true });
+
+      await handleMeetingCommand("meeting_camera_start", {
+        stable_key: "cam-a",
+        recapture: true,
+      });
+
+      expect(mockClient.cameraStart).toHaveBeenCalledWith(
+        expect.objectContaining({ stable_key: "cam-a", recapture: true }),
+      );
+    });
+
+    it("refuses a non-boolean recapture", async () => {
+      await expect(
+        handleMeetingCommand("meeting_camera_start", { stable_key: "cam-a", recapture: "yes" }),
+      ).rejects.toThrow("Invalid payload for meeting_camera_start");
     });
   });
 
@@ -2398,6 +2720,56 @@ describe("meeting-command-handler", () => {
         height: 0.5,
       });
       expect(sentHtml()).toContain("left:960px;top:540px;width:960px;height:540px;");
+    });
+
+    it("draws content layers on 4K planes from the 1080p stage scaled by 2", async () => {
+      const sentLayer = () =>
+        mockMeetingBackGraphicsSendInternalLayer.mock.calls.at(-1)?.[0] as {
+          html: string;
+          layout?: unknown;
+        };
+      mockGetProgramFormat.mockReturnValue({ width: 3840, height: 2160, fps: 30 });
+      await handleMeetingCommand("meeting_graphics_configure_outputs", {
+        width: 3840,
+        height: 2160,
+        fps: 29,
+      });
+
+      await handleMeetingCommand("meeting_browser_source_set", {
+        url: "https://example.test/source",
+        mode: "fullscreen",
+      });
+      expect(sentLayer().html).toContain("width:1920px;height:1080px;");
+      expect(sentLayer().layout).toEqual({ x: 0, y: 0, scale: 2 });
+
+      await handleMeetingCommand("meeting_content_video_set", {
+        asset_id: "asset-video",
+        mode: "pip",
+        x: 0.5,
+        y: 0.5,
+        width: 0.5,
+        height: 0.5,
+      });
+      expect(sentLayer().html).toContain("left:960px;top:540px;width:960px;height:540px;");
+      expect(sentLayer().layout).toEqual({ x: 0, y: 0, scale: 2 });
+    });
+
+    it("sends no layout while the stage fills the planes (1080p)", async () => {
+      mockGetProgramFormat.mockReturnValue({ width: 1920, height: 1080, fps: 30 });
+      await handleMeetingCommand("meeting_graphics_configure_outputs", {
+        width: 1920,
+        height: 1080,
+        fps: 28,
+      });
+
+      await handleMeetingCommand("meeting_browser_source_set", {
+        url: "https://example.test/source",
+        mode: "fullscreen",
+      });
+
+      expect(mockMeetingBackGraphicsSendInternalLayer.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+        "layout",
+      );
     });
 
     it("places content layers on the plane size of a portrait program", async () => {

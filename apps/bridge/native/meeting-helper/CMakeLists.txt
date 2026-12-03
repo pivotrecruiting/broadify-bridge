@@ -82,6 +82,7 @@ set(MEETING_HELPER_SOURCES
   ../vcam-helper/Shared/src/framebus_reader.c
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
+  src/capture/camera_capture_plan.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
   src/capture/screen_capture_source.cpp
@@ -89,6 +90,7 @@ set(MEETING_HELPER_SOURCES
   src/compose/background_image_cache.cpp
   src/compose/compositor.cpp
   src/compose/d3d_adapter_select.cpp
+  src/compose/fitted_image.cpp
   src/compose/media_page_cache.cpp
   src/common/options.cpp
   src/control/control_server.cpp
@@ -124,6 +126,7 @@ set(MEETING_HELPER_SOURCES
   src/recorder/recorder_frame_mailbox.cpp
   src/recorder/recording_probe.cpp
   src/util/frame_fit.cpp
+  src/util/frame_rotate.cpp
   src/util/sha256.cpp
   src/util/pixel_swizzle.cpp
   src/util/win_qos.cpp
@@ -500,6 +503,21 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/background_image_cache_test.cpp
     src/compose/background_image_cache.cpp
   )
+  # Camera capture size per program, rotation and the upscale reasons
+  # (ADR-0010 addendum 2026-11-26).
+  add_executable(camera_capture_plan_test
+    tests/camera_capture_plan_test.cpp
+    src/capture/camera_capture_plan.cpp
+  )
+  # Camera frame buffers circulate instead of one allocation per frame.
+  add_executable(camera_frame_recycler_test
+    tests/camera_frame_recycler_test.cpp
+  )
+  # Clockwise camera rotation: vImage path (macOS) equals the scalar path.
+  add_executable(frame_rotate_test
+    tests/frame_rotate_test.cpp
+    src/util/frame_rotate.cpp
+  )
   # argv/env decoding keeps UTF-8 path bytes intact (--models-dir, --event-log).
   add_executable(options_test
     tests/options_test.cpp
@@ -514,6 +532,12 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(frame_fit_test
     tests/frame_fit_test.cpp
     src/util/frame_fit.cpp
+  )
+  # The cornerbug scaled once and blended per tick: byte-identical to the
+  # per-frame drawImageFit, and far cheaper at 4K.
+  add_executable(fitted_image_test
+    tests/fitted_image_test.cpp
+    src/compose/fitted_image.cpp
   )
   add_executable(tier_handover_test
     tests/tier_handover_test.cpp
@@ -576,6 +600,7 @@ if(MEETING_HELPER_BUILD_TESTS)
   endif()
   set(CONTROL_SERVER_TEST_SOURCES
     tests/control_server_test.cpp
+    src/capture/camera_capture_plan.cpp
     src/common/options.cpp
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
@@ -587,6 +612,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     src/preview/vcam_shm_layout.cpp
     src/preview/vcam_shm_ring_win.cpp
     src/recorder/meeting_recorder_stub.cpp
+    src/util/frame_rotate.cpp
     src/util/pixel_swizzle.cpp
   )
   if(WIN32)
@@ -658,8 +684,12 @@ if(MEETING_HELPER_BUILD_TESTS)
     media_page_cache_test
     background_image_cache_test
     options_test
+    camera_capture_plan_test
+    camera_frame_recycler_test
+    frame_rotate_test
     program_geometry_test
     frame_fit_test
+    fitted_image_test
     tier_handover_test
     matting_backend_test
     matting_common_test
@@ -690,7 +720,10 @@ if(MEETING_HELPER_BUILD_TESTS)
         target_link_libraries(${helper_test} PRIVATE shell32)
       endif()
     elseif(APPLE AND (helper_test STREQUAL "raw_frame_server_test" OR
-                      helper_test STREQUAL "frame_fit_test"))
+                      helper_test STREQUAL "frame_fit_test" OR
+                      helper_test STREQUAL "frame_rotate_test" OR
+                      helper_test STREQUAL "control_server_test" OR
+                      helper_test STREQUAL "program_stream_rpc_test"))
       target_link_libraries(${helper_test} PRIVATE "-framework Accelerate")
     endif()
     if(NOT WIN32 AND (helper_test STREQUAL "liveness_watchdog_test" OR
@@ -753,12 +786,14 @@ if(MEETING_HELPER_BUILD_TESTS)
       tests/compositor_background_render_test.cpp
       src/compose/background_image_cache.cpp
       src/compose/compositor.cpp
+      src/compose/fitted_image.cpp
       src/compose/media_page_cache.cpp
       src/compose/metal_compositor.mm
       src/compose/metal_device.mm
     )
     target_include_directories(compositor_background_render_test PRIVATE src)
     target_link_libraries(compositor_background_render_test PRIVATE helper_common
+      "-framework Accelerate"
       "-framework CoreGraphics"
       "-framework CoreVideo"
       "-framework Foundation"
@@ -770,6 +805,46 @@ if(MEETING_HELPER_BUILD_TESTS)
     set_tests_properties(compositor_background_render_cpu_test PROPERTIES
       ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0"
     )
+    # Camera fit through the production compositor (ADR-0010 addendum
+    # 2026-11-26): a turned camera in a landscape program is contained, the
+    # CPU path resamples an enlarged picture. GPU and CPU path, like above.
+    add_executable(compositor_camera_fit_test
+      tests/compositor_camera_fit_test.cpp
+      src/compose/background_image_cache.cpp
+      src/compose/compositor.cpp
+      src/compose/fitted_image.cpp
+      src/compose/media_page_cache.cpp
+      src/compose/metal_compositor.mm
+      src/compose/metal_device.mm
+    )
+    target_include_directories(compositor_camera_fit_test PRIVATE src)
+    target_link_libraries(compositor_camera_fit_test PRIVATE helper_common
+      "-framework Accelerate"
+      "-framework CoreGraphics"
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework ImageIO"
+      "-framework Metal"
+    )
+    add_test(NAME compositor_camera_fit_test COMMAND compositor_camera_fit_test)
+    add_test(NAME compositor_camera_fit_cpu_test COMMAND compositor_camera_fit_test)
+    set_tests_properties(compositor_camera_fit_cpu_test PROPERTIES
+      ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0"
+    )
+    # Catmull-Rom camera scaler and sharpening of the Metal compositor on a
+    # synthetic texture against a CPU reference (skips without Metal).
+    add_executable(metal_camera_scaler_test
+      tests/metal_camera_scaler_test.cpp
+      src/compose/metal_compositor.mm
+      src/compose/metal_device.mm
+    )
+    target_include_directories(metal_camera_scaler_test PRIVATE src)
+    target_link_libraries(metal_camera_scaler_test PRIVATE helper_common
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework Metal"
+    )
+    add_test(NAME metal_camera_scaler_test COMMAND metal_camera_scaler_test)
     # Regression for the program-stream pixel buffer overflow: drives the
     # production pool + RGBA->BGRA copy without WebRTC (run it under
     # -fsanitize=address to see the pre-fix write past the buffer).

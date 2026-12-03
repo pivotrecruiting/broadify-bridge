@@ -63,6 +63,14 @@ int main() {
   CHECK(defaults.fps == 30u);
   CHECK(defaults.previewPort == 9123u);
   CHECK(defaults.parentPid == -1);
+  // Without the option a portrait program never captures 4K (host gate).
+  CHECK(defaults.cameraUhdPortraitMaxFps == 0u);
+  const Options uhdPortrait = parseOptions(std::vector<std::string>{
+      "meeting-helper", "--camera-uhd-portrait-max-fps", "30"});
+  CHECK(uhdPortrait.cameraUhdPortraitMaxFps == 30u);
+  const Options uhdPortraitBad = parseOptions(std::vector<std::string>{
+      "meeting-helper", "--camera-uhd-portrait-max-fps", "x"});
+  CHECK(uhdPortraitBad.cameraUhdPortraitMaxFps == 0u);
 
   // Capture backends are always asked for a landscape size: a landscape
   // canvas passes through unchanged, a portrait canvas is transposed.

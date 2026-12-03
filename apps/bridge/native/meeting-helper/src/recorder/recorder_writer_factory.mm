@@ -9,9 +9,16 @@
 
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <algorithm>
+
 namespace broadify::meeting {
 
 namespace {
+
+// Above this shorter edge the start gate asks whether an encoder of the
+// codec takes the size (recordingEncoderTakesSize); every codec's hardware
+// encoder takes 1080p, which the probe's plain list covers.
+constexpr uint32_t kRecorderUhdCheckMinShortEdge = 1080u;
 
 AVVideoCodecType videoCodecType(RecordingCodec codec) {
   switch (codec) {
@@ -139,8 +146,13 @@ RecorderWriterBundle makeRecorderWriter(const std::string &outputPath,
                                         uint32_t fps, RecordingCodec codec) {
   RecorderWriterBundle bundle;
   // Refused here with the stable token, before a file exists; the encoder
-  // specification below is what holds the writer itself to hardware.
-  if (!recordingProbeHasEncoder(probeRecordingEncoders(), codec)) {
+  // specification below is what holds the writer itself to hardware. The
+  // plain encoder list, not the probe: the probe's 4K check of every encoder
+  // took 74 to 150 ms per start. Only a recording above 1080 lines asks
+  // whether an encoder of its codec takes its size.
+  if (!recordingProbeHasEncoder(listRecordingEncoders(), codec) ||
+      (std::min(width, height) > kRecorderUhdCheckMinShortEdge &&
+       !recordingEncoderTakesSize(codec, width, height))) {
     bundle.error = kRecordingCodecUnsupportedError;
     return bundle;
   }

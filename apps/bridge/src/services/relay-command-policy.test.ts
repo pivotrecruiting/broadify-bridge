@@ -149,6 +149,20 @@ describe("relay-command-policy", () => {
     );
   });
 
+  it("runs the camera rotation on the camera lane with the camera start budget", () => {
+    expect(getRelayCommandPolicy("meeting_camera_rotation_set")).toEqual(
+      expect.objectContaining({
+        executionMode: "side_effect",
+        timeoutClass: "helper_start",
+        relayTimeoutMs: 35_000,
+        concurrencyKey: "meeting.camera",
+        invalidates: ["meeting.state", "meeting.camera"],
+        replayPolicy: "after_state_check",
+        responseMode: "sync",
+      }),
+    );
+  });
+
   it("treats the recording upload opt-in as a fast, idempotent side effect on its own lane", () => {
     expect(getRelayCommandPolicy("meeting_recording_upload_configure")).toEqual(
       expect.objectContaining({

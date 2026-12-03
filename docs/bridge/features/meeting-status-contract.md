@@ -384,6 +384,103 @@ durchgereicht:
   `half_rate` genau zweimal. Aufnahme, Grafik und Bildschirminhalte haben die
   volle Rate. Das ist kein Fehler und keine Ablehnung; die Web-App zeigt
   einen Hinweis.
+- Bei einem 4K-Programm (3840x2160) fordert die Kamera 3840x2160 an. Hat sie
+  keinen 4K-Modus, waehlt die Auswahl die naechstkleinere Groesse
+  (`camera_format` z. B. `1920x1080`); das Programm bleibt 4K, nichts wird
+  abgelehnt.
+
+Seit dem Nachtrag 2026-11-26 zu ADR-0010 (Hochformat aus 4K, Kameradrehung)
+sagt `camera_format` ausserdem, wie das Programm das Bild zeichnet
+(`MeetingCameraFormatT` in `packages/protocol`); aeltere Bridges liefern nur
+die fuenf Felder oben:
+
+```jsonc
+{
+  "width": 1920, "height": 1080, "fps": 50.0, "requested_fps": 50, "match": "tolerant", // wie oben (Geraetewerte, ungedreht)
+  "requested_width": 1920, // number, angeforderte Groesse nach Plan, z. B. 3840 fuer 9:16 aus einer 4K-Kamera
+  "requested_height": 1080, // number
+  "rotation": 0, // 0|90|180|270, angewandte Drehung (meeting_camera_rotation_set)
+  "fit": "cover", // "cover" | "contain" (gedrehte Kamera im Querformat, Saeulen) | "height_fit" (Keying)
+  "scale_factor": 1.778, // number, Programm-Pixel je Kamera-Pixel des gezeichneten (gedrehten) Bilds, ohne Sprecher-Layout, 3 Stellen
+  "upscaled": true, // boolean, scale_factor > 1.05
+  "upscale_reason": "camera_size" // "camera_size" | "host" | "camera_fps" | "program_fps" | "keyer" | "device" | null (nur bei upscaled)
+}
+```
+
+- Aufnahmegroesse (`planCameraCapture` im Helper): Querformat-Programm =
+  Programmgroesse; Hochformat mit Drehung 90/270 = 1920x1080 (gedreht genau
+  1080x1920, Faktor 1); Hochformat mit Drehung 0/180 = 3840x2160, wenn
+  `capabilities.meeting.camera_uhd_portrait` die Programm-Bildrate nennt, die
+  Kamera 4K in dieser Rate hat (`uhd_fps`) und Keying aus ist (Faktor 0,889),
+  sonst 1920x1080 mit Grund. Eine Kamera mit 4K nur bis 30 fps wird von einem
+  50/60-fps-Programm nie in 4K angefragt (`camera_fps`).
+- `upscale_reason`: `camera_size` kein ausreichend grosser Modus (kein 4K,
+  720p im 1080p-Programm); `host` dieser Rechner holt kein 4K fuer 9:16
+  (keine `camera_uhd_portrait`); `camera_fps` 4K nicht in der Programmrate;
+  `program_fps` 4K-Kamerabild fuer diese Rate nicht freigegeben; `keyer`
+  Keying lief beim Oeffnen (nach dem Ausschalten `meeting_camera_start` mit
+  `recapture: true`); `device` 4K angefragt, Geraet laeuft kleiner.
+- Keying an, waehrend die Kamera in 4K laeuft: der Helper oeffnet sie zuerst
+  in 1080p neu (`keyer.configure` antwortet `camera_reopened: true`, Ereignis
+  `camera_capture_lowered`), das Bild steht dabei kurz. Keying aus oeffnet
+  nichts neu.
+- `meeting_camera_start` nimmt `recapture?: boolean`: fuer die laufende
+  Kamera plant der Helper neu und oeffnet nur, wenn sich die Anforderung
+  aendert (`reopened`). Ohne `recapture` oeffnet ein Start derselben Kamera
+  wie bisher nichts neu.
+
+#### `meeting_camera_list`: `uhd_fps` (ADR-0010, Nachtrag 4K)
+
+Die Kameraliste kommt unveraendert aus dem Helper (`camera.list`). Unter
+macOS traegt jede Kamera zusaetzlich:
+
+```jsonc
+{
+  "camera_index": 0,
+  // ... bisherige Felder ...
+  "uhd_fps": [25, 30] // number[], optional, seit Nov 2026; Programm-Bildraten (25/30/50/60), die die Kamera in mindestens 3840x2160 liefert, aufsteigend; [] = kein 4K-Modus
+}
+```
+
+- Ermittelt aus `AVCaptureDevice.formats` mit derselben Toleranz wie die
+  Formatwahl (30.00003 zaehlt als 30, 29.97 nicht). Nur lesende Zugriffe:
+  keine Capture-Sitzung, kein `lockForConfiguration`, kein Wechsel von
+  `activeFormat`; eine laufende Programmkamera bleibt unberuehrt.
+- Fehlt unter Windows und auf aelteren Bridges. Die Web-App nutzt es fuer den
+  Hinweis vor einem Wechsel auf 4K ("Diese Kamera liefert kein 4K"); die Bridge
+  lehnt ein 4K-Programm mit einer Kamera ohne 4K nicht ab.
+- `rotation` (0|90|180|270, seit dem Nachtrag 2026-11-26): die Drehung, die die
+  Bridge fuer diese Kamera gespeichert hat (`stable_key`), sonst 0; auf allen
+  Plattformen, fehlt auf aelteren Bridges (= 0).
+
+#### `meeting_camera_rotation_set` (ADR-0010, Nachtrag 2026-11-26)
+
+Payload strikt `{ "stable_key": string (1..1024), "rotation": 0|90|180|270 }`
+(im Uhrzeigersinn). Ergebnis `MeetingCameraRotationSetResultT`:
+
+```jsonc
+{ "stable_key": "…", "rotation": 90, "applied": true, "reopened": true }
+```
+
+- Gespeichert in `<userDataDir>/meeting/camera-rotations.json`
+  (`MeetingCameraRotationStore`, hoechstens 32 Kameras, 0 entfernt den
+  Eintrag), nicht in der Web-App: ein Tablet mit altem Stand kann sie nicht
+  zurueckstellen. Die Bridge spielt alle gespeicherten Drehungen in jeden
+  neuen Helper ein, bevor sie ihn als `running` meldet (Start und
+  Absturz-Neustart).
+- `applied: false` ohne laufende Engine (gilt ab dem naechsten Start);
+  `reopened: true`, wenn die Programmkamera neu geoeffnet wurde, weil sich die
+  Aufnahmegroesse mit der Drehung aendert (9:16: 4K aufrecht gegen 1080p
+  gedreht).
+- Der Helper dreht jedes neue Kamerabild direkt nach dem Kopieren, vor
+  Keyer, Compositor und allen Ausgaengen. Ein Hochkant-Bild im
+  Querformat-Programm wird ganz gezeigt (`fit: "contain"`, Saeulen links und
+  rechts).
+- Ohne `capabilities.meeting.camera_rotation` (Windows in v1) lehnt die
+  Bridge mit `meeting_camera_rotation_unsupported` ab. Relay-Policy:
+  Seiteneffekt auf der Kamera-Spur (`meeting.camera`), Budget wie
+  `meeting_camera_start`, invalidiert `meeting.state` und `meeting.camera`;
+  Status-Push `camera_rotation_set`.
 
 #### Programmformate und Aufnahme-Faehigkeiten (ADR-0010)
 
@@ -399,19 +496,23 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
     "max_width": 1920, // number, groesste Breite einer Querformat-Leinwand
     "max_height": 1080, // number, groesste Hoehe einer Querformat-Leinwand
     "fps": [25, 30, 50, 60], // number[], zulaessige Bildraten (macOS; sonst [25, 30])
-    "keyer_max_fps": 30 // number, optional, seit Nov 2026; hoechste Programm-Bildrate, bei der Keying laeuft
+    "keyer_max_fps": 30, // number, optional, seit Nov 2026; hoechste Programm-Bildrate, bei der Keying laeuft
+    "keyer_max_height": 1080, // number, optional, seit Nov 2026 (4K); laengste kurze Programmkante, bei der Keying laeuft
+    "uhd": { "width": 3840, "height": 2160, "fps": [25, 30] } // object, optional, seit Nov 2026; 4K-Programm, nur macOS, nur Querformat, nie mit Keying; bis zum Geraetetest nur mit BRIDGE_MEETING_UHD=1
   },
   "recording_probe": "done", // "pending" | "done" | "failed", optional, Zustand der Encoder-Probe
   "recording": { // object, optional, seit ADR-0010; steht genau bei recording_probe "done"
     "codecs": [ // leer: kein Hardware-Encoder gefunden
-      { "codec": "h264", "container": "mp4", "max_height": 1080, "max_fps": 60 },
-      { "codec": "hevc", "container": "mp4", "max_height": 1080, "max_fps": 60 },
-      { "codec": "prores_422", "container": "mov", "max_height": 1080, "max_fps": 60 }
+      { "codec": "h264", "container": "mp4", "max_height": 2160, "max_fps": 60 }, // 2160 nur mit "uhd" und 4K-faehigem Encoder
+      { "codec": "hevc", "container": "mp4", "max_height": 2160, "max_fps": 60 },
+      { "codec": "prores_422", "container": "mov", "max_height": 2160, "max_fps": 60 }
     ],
     "upload_copy": false // boolean, reserviert fuer die Upload-Kopie eines ProRes-Masters; heute immer false
   },
   "recording_upload": true, // boolean, optional, seit Nov 2026 (ADR-0011); Bridge kann fertige H.264/HEVC-Aufnahmen zur Plattform hochladen
-  "graphics_format_guard": true // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
+  "graphics_format_guard": true, // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
+  "camera_rotation": true, // boolean, optional, seit Nov 2026; meeting_camera_rotation_set, nur macOS in v1
+  "camera_uhd_portrait": { "fps": [25, 30] } // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB, bis zum Geraetetest nur mit BRIDGE_MEETING_UHD=1
 }
 ```
 
@@ -423,10 +524,31 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   und 30 fps; unter macOS zusaetzlich 50 und 60 fps
   (`MEETING_PROGRAM_FORMAT_LIMITS` in
   `services/meeting/meeting-capabilities.ts`). Windows bleibt bei 25/30, bis
-  50/60 fps dort am Geraet gemessen sind; 4K wird erst nach einer Messung
-  gemeldet. Ueber 30 fps bekommen virtuelle Kamera und Programm-Vorschauen
-  jedes zweite Programmbild (60 -> 30, 50 -> 25), die Aufnahme jedes; siehe
+  50/60 fps dort am Geraet gemessen sind. Ueber 30 fps bekommen virtuelle
+  Kamera und Programm-Vorschauen jedes zweite Programmbild (60 -> 30,
+  50 -> 25), die Aufnahme jedes; siehe
   [meeting-recording.md](./meeting-recording.md), Abschnitt 50 and 60 fps.
+- `program_formats.uhd` ist das 4K-Programm ausserhalb des Grundrahmens
+  (ADR-0010, Nachtrag "4K nur ohne Keying, macOS"): `meeting_engine_start`
+  nimmt genau `uhd.width x uhd.height` im Querformat mit einer Bildrate aus
+  `uhd.fps` an (heute `3840x2160` mit 25 oder 30 fps). Alles andere ueber
+  dem Grundrahmen - `2160x3840`, 4K mit 50/60 fps, Groessen zwischen 1080p
+  und 4K - bleibt `meeting_program_format_unsupported`. `max_width` /
+  `max_height` bleiben `1920x1080`: der Rahmen, in dem Hochformat und Keying
+  gelten und den jede Web-App versteht (eine Web-App seit #338 boete jede
+  Hoehe bis `max_height` an, auch im Hochformat und mit Keying). Nur macOS,
+  und dort nur auf Apple Silicon (`process.arch` `arm64`; ein Intel-Build
+  meldet `x64`, auch unter Rosetta) mit mindestens 16 GB Arbeitsspeicher
+  (`isMeetingUhdHost`, Review 2026-11-24: gemessen ist bisher nur ein M1 Pro);
+  bis der Geraetetest traegt, nur mit `BRIDGE_MEETING_UHD=1` (auch `true`,
+  `on`). `uhd` haengt nicht an der Encoder-Probe. Ein Wechsel zwischen 1080p
+  und 4K ist ein Engine-Neustart (`meeting_engine_restart_required` wie bei
+  jedem Formatwechsel). Virtuelle Kamera, WebRTC-Programmstrom und
+  MJPEG-Vorschau bekommen 1920x1080 (einmal exakt 2:1 heruntergerechnet), die
+  Aufnahme jedes Bild in 3840x2160. Die Grafik-Ebenen sind 3840x2160 (das
+  Vorwaermen beim Engine-Start nutzt die Programmgroesse); interne
+  Inhalts-Ebenen (Videodatei, Browser-Quelle) behalten die 1920x1080-Buehne
+  und bekommen `layout.scale = 2`.
 - `program_formats.keyer_max_fps` ist die hoechste Programm-Bildrate, bei der
   Keying laeuft: heute `30` auf jeder Plattform (eine Stelle:
   `BASE_MEETING_PROGRAM_FORMAT_LIMITS` in
@@ -464,6 +586,24 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
     Sache der Web-App. Eine Stream-Deck-Taste, die Keying bei 50/60 fps
     einschaltet, wird deshalb abgelehnt: die Taste blinkt rot,
     `streamdeck_error` traegt `error_code: "meeting_keyer_fps_unsupported"`.
+- `program_formats.keyer_max_height` ist die laengste kurze Programmkante, bei
+  der Keying laeuft: heute `1080` auf jeder Plattform, auch ohne `uhd`
+  (`BASE_MEETING_PROGRAM_FORMAT_LIMITS`). Fehlt es, ist die Bridge aelter als
+  der 4K-Stand; die Web-App unterscheidet daran "aeltere Bridge" von "dieser
+  Rechner kann kein 4K". Regeln wie bei `keyer_max_fps`:
+  - `meeting_keyer_configure` mit `enabled: true` auf einem Programm, dessen
+    kurze Kante laenger ist, wird abgelehnt:
+    `errorCode: "meeting_keyer_resolution_unsupported"` mit
+    `data { program_height, keyer_max_height }` (`program_height` = kurze
+    Kante). Diese Pruefung kommt **vor** der Bildraten-Pruefung, ein
+    4K-Programm meldet also immer diesen Code. Vor jeder Wirkung wie oben;
+    `enabled: false` und Patches ohne `enabled` gehen durch.
+  - `meeting_engine_start` prueft nichts (gleiche Begruendung wie oben). Der
+    Absturz-Neustart spielt eine gemerkte Einstellung mit Keying in ein
+    4K-Programm mit `enabled: false` ein und loggt eine Warnung.
+  - Die Bridge senkt die Aufloesung nie selbst; die Web-App stellt vor dem
+    Einschalten in einem Formatwechsel auf 1080p. Stream Deck: Taste blinkt
+    rot, `streamdeck_error.error_code: "meeting_keyer_resolution_unsupported"`.
 - `recording_probe` ist der Zustand der Encoder-Probe hinter `recording`:
   `pending` = noch kein Ergebnis (nicht gestartet, laeuft, oder ein
   voruebergehender Fehler mit verbleibenden Versuchen; spaetere `get_status`
@@ -485,14 +625,23 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   ProRes-Hardware meldet also `h264` und `hevc`, Windows meldet `h264` auch
   mit HEVC-Hardware. `container` folgt aus dem Codec (`h264`/`hevc`: `mp4`,
   ProRes: `mov`; `MEETING_RECORDING_CODEC_FORMATS`). `max_height` ist der Wert
-  aus `program_formats`; `max_fps` ist das Minimum aus der hoechsten Bildrate
+  aus `program_formats` (1080), oder die kurze Kante von `program_formats.uhd`
+  (2160), wenn `uhd` gemeldet ist **und** die Probe fuer diesen Codec einen
+  Hardware-Encoder gefunden hat, der 3840x2160 annimmt (Feld `uhd` der
+  Probe-Zeile). Ein Codec ohne 4K-Encoder wird fuer ein 4K-Programm mit
+  `program_format_exceeded` abgelehnt; `max_fps` ist das Minimum aus der hoechsten Bildrate
   der Plattform und der Grenze des Codecs in `MEETING_RECORDER_CODEC_MAX_FPS`
   (macOS: 60 fuer jeden Codec, Windows: 30 fuer `h264`) und kann damit fuer
   einen einzelnen Codec unter `program_formats` liegen.
 - Die Encoder-Liste kommt aus `meeting-helper --probe-recording`
   (`services/meeting/meeting-recording-probe.ts`): die Bridge startet den
   Helper dafuer als eigenen, kurzlebigen Prozess (keine Engine, kein Geraet),
-  beim ersten `get_status`, mit 5 s Timeout. Ein Ergebnis gilt fuer den
+  beim ersten `get_status`, mit 5 s Timeout. Je Encoder traegt die
+  Probe-Zeile seit dem 4K-Stand `uhd: true|false`: unter macOS legt
+  VideoToolbox den Encoder dafuer kurz fuer 3840x2160 mit Hardware-Pflicht an
+  (`VTCopySupportedPropertyDictionaryForEncoder`; kein Bild, kein Geraet;
+  gemessen auf einem M1 Pro: alle fuenf Codecs `true`, Probe 0,2 bis 0,6 s),
+  unter Windows immer `false`. Ein Ergebnis gilt fuer den
   Bridge-Lauf. Scheitert die Probe endgueltig (Helper fehlt, unlesbare
   Ausgabe, Enumeration fehlgeschlagen), fehlt `recording` fuer diesen
   Bridge-Lauf. Scheitert sie voruebergehend (Timeout, Startfehler), fehlt

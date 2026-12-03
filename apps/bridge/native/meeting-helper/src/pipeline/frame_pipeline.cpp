@@ -27,6 +27,8 @@
 #include "preview/vcam_shm_publisher.h"
 #endif
 #include "recorder/meeting_recorder.h"
+#include "util/frame_fit.h"
+#include "util/frame_rotate.h"
 #include "util/helper_event_log.h"
 #include "util/json_utils.h"
 #include "util/win_qos.h"
@@ -41,6 +43,7 @@
 #include <cstdlib>
 #include <deque>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -776,8 +779,17 @@ struct PipelineRuntimeState {
   int pipCameraIndex = -1;
   bool autoDirectorEnabled = false;
   float autoDirectorThreshold = 0.02f;
+  // Clockwise rotation (degrees) of each open camera by index
+  // (MeetingState::cameraRotationByIndex), copied once per tick.
+  std::map<int, uint32_t> cameraRotationByIndex;
   std::string mode = "idle";
 };
+
+// Rotation of the camera at `cameraIndex` for this tick.
+CameraRotation runtimeCameraRotation(const PipelineRuntimeState &runtime,
+                                     int cameraIndex) {
+  return cameraRotationForIndex(runtime.cameraRotationByIndex, cameraIndex);
+}
 
 bool hasActiveOutputConsumer(const PipelineRuntimeState &runtime) {
   return runtime.framebusRunning || runtime.previewClients > 0 ||
@@ -1932,6 +1944,22 @@ void runFramePipeline(const Options &options,
       std::chrono::duration<double>(1.0 / static_cast<double>(targetFps)));
   auto nextFrameAt = std::chrono::steady_clock::now();
   PreviewPublishGate previewPublishGate(frameInterval, outputDivisor(targetFps));
+  // What PreviewFrameStore carries (ADR-0010, addendum "4K nur ohne
+  // Keying"): the program up to 1080 lines; the 4K program downscaled once,
+  // exactly 2:1, into previewFrame, so the virtual camera, the WebRTC program
+  // stream and the MJPEG preview get 1920x1080 as at 1080p. The recorder
+  // still gets every program frame at full size.
+  const FrameGeometry previewGeometry =
+      previewOutputGeometry(options.width, options.height);
+  const bool downscalePreview = previewGeometry.width != options.width ||
+                                previewGeometry.height != options.height;
+  std::vector<uint8_t> previewFrame(
+      downscalePreview ? static_cast<size_t>(previewGeometry.width) *
+                             previewGeometry.height * 4u
+                       : 0u);
+  // Wall time of the last preview downscale (-1 while there is none):
+  // keyer.get metrics preview_downscale_ms.
+  double lastPreviewDownscaleMs = -1.0;
   uint64_t frameIndex = 0;
   std::vector<uint8_t> programFrame;
 #if defined(_WIN32)
@@ -1940,6 +1968,9 @@ void runFramePipeline(const Options &options,
   VideoFrame latestCameraFrame;
   VideoFrame latestPipFrame;
   VideoFrame latestScreenFrame;
+  // Second buffer of the camera rotation: each new (program or PiP) camera
+  // frame is turned into it and swapped in, so both keep their capacity.
+  VideoFrame rotatedCameraScratch;
   uint64_t lastPipCameraTimestampNs = 0u;
   uint64_t lastCameraTimestampNs = 0u;
   uint64_t lastScreenTimestampNs = 0u;
@@ -2012,6 +2043,7 @@ void runFramePipeline(const Options &options,
       runtime.pipCameraIndex = state.pipCameraIndex;
       runtime.autoDirectorEnabled = state.autoDirectorEnabled;
       runtime.autoDirectorThreshold = state.autoDirectorThreshold;
+      runtime.cameraRotationByIndex = state.cameraRotationByIndex;
     }
 
     // Conference auto-director: cut the program to the loudest camera. Runs
@@ -2112,6 +2144,8 @@ void runFramePipeline(const Options &options,
           : -1.0;
       previousProgramStartNs = programStartNs;
       const auto cameraCopyStart = std::chrono::steady_clock::now();
+      // Time spent turning program and PiP camera pictures in this tick.
+      double cameraRotateMs = 0.0;
       // Copy straight into latestCameraFrame: the intermediate local frame
       // cost an extra full-frame copy (~3.7 MB) per camera frame.
       const bool hasNewCameraFrame = runtime.cameraRunning &&
@@ -2122,6 +2156,17 @@ void runFramePipeline(const Options &options,
 #endif
           !latestCameraFrame.rgba.empty();
       if (hasNewCameraFrame) {
+        // A camera mounted upright: turn its picture back once per new frame,
+        // before keyer, compositor and every sink (ADR-0010 addendum
+        // 2026-11-26). The timestamp is carried over. Timed apart from the
+        // copy (camera_rotate_ms), so camera_copy_ms keeps its meaning.
+        const auto rotateStart = std::chrono::steady_clock::now();
+        if (turnCameraFrameInPlace(
+                latestCameraFrame,
+                runtimeCameraRotation(runtime, camera.activeCameraIndex()),
+                rotatedCameraScratch)) {
+          cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
+        }
         lastCameraTimestampNs = latestCameraFrame.timestampNs;
         lastCameraFrameAt = programStart;
         cameraWatchdogStartAt = programStart;
@@ -2185,7 +2230,16 @@ void runFramePipeline(const Options &options,
                 "{\"type\":\"camera_stalled\",\"event\":\"reopen\","
               "\"reopen_count_lifetime\":" +
                 std::to_string(cameraReopenBackoff.reopenCount) + "}");
-            const CaptureRequestSize captureSize = captureRequestSize(options);
+            // The size the program camera was last opened with (its
+            // capture plan), the landscape canvas equivalent before that.
+            CaptureRequestSize captureSize = captureRequestSize(options);
+            {
+              std::lock_guard<std::mutex> lock(state.mutex);
+              if (state.programCameraPlanned) {
+                captureSize.width = state.programCameraPlan.width;
+                captureSize.height = state.programCameraPlan.height;
+              }
+            }
             camera.reopen(captureSize.width, captureSize.height, options.fps);
           }
 #endif
@@ -2198,8 +2252,17 @@ void runFramePipeline(const Options &options,
                              runtime.pipCameraIndex >= 0 &&
                              runtime.pipCameraIndex != camera.activeCameraIndex();
       if (pipActive) {
-        camera.copyLatestFrameFrom(runtime.pipCameraIndex,
-                                   lastPipCameraTimestampNs, latestPipFrame);
+        const bool hasNewPipFrame = camera.copyLatestFrameFrom(
+            runtime.pipCameraIndex, lastPipCameraTimestampNs, latestPipFrame);
+        if (hasNewPipFrame) {
+          const auto rotateStart = std::chrono::steady_clock::now();
+          if (turnCameraFrameInPlace(
+                  latestPipFrame,
+                  runtimeCameraRotation(runtime, runtime.pipCameraIndex),
+                  rotatedCameraScratch)) {
+            cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
+          }
+        }
         if (!latestPipFrame.rgba.empty()) {
           lastPipCameraTimestampNs = latestPipFrame.timestampNs;
         }
@@ -3678,11 +3741,39 @@ void runFramePipeline(const Options &options,
           !programFrame.empty() &&
           previewPublishGate.shouldPublish(shouldRenderProgram,
                                            previewConsumerActive, programStart);
+      double downscaleRanMs = -1.0;
+      if (shouldPublishPreview && downscalePreview) {
+        // Only while a preview consumer is active and the gate publishes:
+        // at most 30 downscales per second.
+        const auto downscaleStart = std::chrono::steady_clock::now();
+        const bool downscaled =
+            programFrame.size() ==
+                static_cast<size_t>(options.width) * options.height * 4u &&
+            downscaleRgbaHalf(programFrame.data(), options.width,
+                              options.height,
+                              static_cast<size_t>(options.width) * 4u,
+                              previewFrame.data(),
+                              static_cast<size_t>(previewGeometry.width) * 4u);
+        downscaleRanMs =
+            elapsedMs(downscaleStart, std::chrono::steady_clock::now());
+        // A program frame of another size cannot be halved; it is not
+        // published rather than handed out at a size the consumers were
+        // not set up for.
+        shouldPublishPreview = downscaled;
+      }
+      lastPreviewDownscaleMs = previewDownscaleMetric(
+          lastPreviewDownscaleMs, previewConsumerActive, downscaleRanMs);
       if (shouldPublishPreview) {
 #if defined(_WIN32)
         const auto stagePreviewStart = std::chrono::steady_clock::now();
 #endif
-        previewFrames.publish(options.width, options.height, programFrame.data(), programFrame.size());
+        if (downscalePreview) {
+          previewFrames.publish(previewGeometry.width, previewGeometry.height,
+                                previewFrame.data(), previewFrame.size());
+        } else {
+          previewFrames.publish(options.width, options.height,
+                                programFrame.data(), programFrame.size());
+        }
 #if defined(_WIN32)
         stagePreviewMs =
             elapsedMs(stagePreviewStart, std::chrono::steady_clock::now());
@@ -3714,7 +3805,8 @@ void runFramePipeline(const Options &options,
 
       const auto programEnd = std::chrono::steady_clock::now();
       const double programFrameMs = elapsedMs(programStart, programEnd);
-      const double cameraCopyMs = elapsedMs(cameraCopyStart, cameraCopyEnd);
+      const double cameraCopyMs =
+          std::max(0.0, elapsedMs(cameraCopyStart, cameraCopyEnd) - cameraRotateMs);
 #if defined(_WIN32)
       const double cameraUploadMs = d3d11CompositorCameraUploadMs();
       if (fusedInferenceRanThisFrame && fusedInferenceSessionRunMs > 0.0) {
@@ -3791,7 +3883,10 @@ void runFramePipeline(const Options &options,
 #endif
         state.keyerMetrics.programFrameMs = programFrameMs;
         state.keyerMetrics.recorderMs = stageRecorderMs;
+        state.keyerMetrics.previewDownscaleMs = lastPreviewDownscaleMs;
         state.keyerMetrics.cameraCopyMs = cameraCopyMs;
+        state.keyerMetrics.cameraRotateMs =
+            runtime.cameraRotationByIndex.empty() ? -1.0 : cameraRotateMs;
         state.keyerMetrics.programFps = programRate.value(programEnd);
         state.keyerMetrics.programFrameIntervalMs = programFrameIntervalMs;
 #if defined(_WIN32)

@@ -20,6 +20,7 @@ using broadify::helper::kRecorderMinFreeDiskMinutes;
 using broadify::helper::RecordingCodec;
 using broadify::helper::recorderKeyframeInterval;
 using broadify::helper::recorderMinFreeDiskBytes;
+using broadify::helper::recorderStopFreeDiskBytes;
 using broadify::helper::recorderVideoBitrateBps;
 using broadify::helper::recorderVideoDataRateBps;
 

@@ -5,6 +5,7 @@
 #include <iostream>
 #include <vector>
 
+using broadify::meeting::previewDownscaleMetric;
 using broadify::meeting::PipelineWorkTriggers;
 using broadify::meeting::PreviewPublishGate;
 using broadify::meeting::clampFramePacingDeadline;
@@ -229,6 +230,18 @@ int main() {
                    fps30CameraArrival, epoch, epoch + interval, interval) ==
                    fps30CameraArrival,
                "30 fps camera renders on arrival");
+
+  // preview_downscale_ms (review 2026-11-24): the time of a downscale that
+  // ran; the last one while a consumer is active and the gate skips a tick;
+  // -1 once no preview consumer is active, not the last value.
+  ok &= expect(previewDownscaleMetric(-1.0, true, 1.8) == 1.8,
+               "preview downscale metric: a downscale that ran");
+  ok &= expect(previewDownscaleMetric(1.8, true) == 1.8,
+               "preview downscale metric: kept while the gate skips a tick");
+  ok &= expect(previewDownscaleMetric(1.8, false) == -1.0,
+               "preview downscale metric: -1 once the consumers stopped");
+  ok &= expect(previewDownscaleMetric(-1.0, false) == -1.0,
+               "preview downscale metric: -1 without consumers (1080p, no preview)");
 
   return ok ? 0 : 1;
 }

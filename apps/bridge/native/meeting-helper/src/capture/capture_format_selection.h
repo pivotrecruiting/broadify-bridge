@@ -79,4 +79,24 @@ CaptureFormatSelection selectCaptureFormat(
 // "half_rate", "nearest", "none").
 const char *captureFormatMatchName(CaptureFormatMatch match);
 
+// Smallest device format that counts as 4K for the camera list.
+constexpr uint32_t kUhdCaptureWidth = 3840u;
+constexpr uint32_t kUhdCaptureHeight = 2160u;
+
+// Program frame rates (25, 30, 50, 60; ascending) a camera delivers in a
+// format of at least kUhdCaptureWidth x kUhdCaptureHeight, with the same
+// tolerance as the selection (kFpsTolerance: a Cam Link 4K's 30.00003 counts
+// as 30, 29.97 does not). Empty when the camera has no such mode. Feeds
+// `uhd_fps` of the camera list (ADR-0010, addendum "4K nur ohne Keying"),
+// so the web app can tell before a switch whether the camera delivers 4K.
+std::vector<uint32_t> cameraUhdFrameRates(
+    const std::vector<CaptureFormatCandidate> &candidates);
+
+// Whether the camera has any mode of at least kUhdCaptureWidth x
+// kUhdCaptureHeight at any rate, also one no program uses (29.97, 24). Lets
+// the capture plan say `camera_fps` ("4K, not at this rate") instead of
+// `camera_size` ("no 4K") for a camera whose 4K rates are all outside
+// `uhd_fps`.
+bool cameraHasUhdMode(const std::vector<CaptureFormatCandidate> &candidates);
+
 }  // namespace broadify::meeting

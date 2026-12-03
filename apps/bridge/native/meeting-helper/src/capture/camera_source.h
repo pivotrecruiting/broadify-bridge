@@ -24,18 +24,45 @@ struct CameraInfo {
   bool continuityCandidate = false;
   bool available = true;
   bool active = false;
+  // Program frame rates the camera delivers in 4K (cameraUhdFrameRates),
+  // ascending; empty = no 4K mode. Unset on backends that do not read the
+  // device formats (Windows, stub): `uhd_fps` is then left out of the JSON.
+  std::optional<std::vector<uint32_t>> uhdFps;
+  // Any mode of at least 3840x2160, at any rate (cameraHasUhdMode); only for
+  // the capture plan's reason, not in the JSON.
+  bool hasUhdMode = false;
 };
 
 // Capture format of the program camera: what the device reports as active
 // once it runs, next to the rate that was requested (the program's) and how
 // the format was chosen (captureFormatMatchName). A camera below the program
 // rate has each of its frames shown more than once.
+// How the program draws that picture (ADR-0010 addendum 2026-11-26): what
+// the capture plan asked for, the rotation applied before keyer and
+// compositor, the fit and the resulting factor. Filled by the control server
+// for state.get; the backends leave it empty.
+struct CameraCaptureDraw {
+  uint32_t requestedWidth = 0;
+  uint32_t requestedHeight = 0;
+  uint32_t rotation = 0;
+  // "cover" | "contain" | "height_fit" (cameraFitName).
+  std::string fit = "cover";
+  // Program pixels per camera pixel of the drawn (turned) picture, without
+  // the speaker layout, 3 decimals.
+  double scaleFactor = 1.0;
+  // scaleFactor > kCameraUpscaleThreshold.
+  bool upscaled = false;
+  // cameraUpscaleReasonName, empty (null) unless upscaled.
+  std::string upscaleReason;
+};
+
 struct CameraCaptureFormat {
   uint32_t width = 0;
   uint32_t height = 0;
   double fps = 0.0;
   uint32_t requestedFps = 0;
   std::string match;
+  std::optional<CameraCaptureDraw> draw;
 };
 
 struct VideoFrame {

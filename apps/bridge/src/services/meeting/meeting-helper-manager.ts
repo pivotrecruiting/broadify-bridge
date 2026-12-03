@@ -32,10 +32,17 @@ import { meetingContentSourceState } from "./meeting-content-source-state.js";
 import type { MeetingProgramFormatT } from "@broadify/protocol";
 import {
   findKeyerFpsExcess,
+  findKeyerResolutionExcess,
+  getMeetingCameraUhdPortrait,
   getMeetingProgramFormatLimits,
   resolveMeetingProgramFormat,
+  type MeetingHostT,
   type MeetingRecordingProbeStateT,
 } from "./meeting-capabilities.js";
+import {
+  getMeetingCameraRotationStore,
+  type MeetingCameraRotationEntryT,
+} from "./meeting-camera-rotation-store.js";
 import {
   isTransientMeetingRecordingProbeFailure,
   MEETING_RECORDING_PROBE_MAX_ATTEMPTS,
@@ -113,6 +120,9 @@ const HELPER_RESTART_MAX_ATTEMPTS = HELPER_RESTART_POLICY.maxAttempts;
 const MEETING_HELPER_FORWARDED_ENV_KEYS = [
   "BROADIFY_MEETING_AUTO_DEGRADE",
   "BROADIFY_MEETING_CAMERA_MAX_HEIGHT",
+  // Camera scaler A/B of the device test (ADR-0010 addendum 2026-11-26).
+  "BROADIFY_MEETING_CAMERA_SCALER",
+  "BROADIFY_MEETING_CAMERA_SHARPEN",
   "BROADIFY_MEETING_COREML_UNITS",
   "BROADIFY_MEETING_RECORDER_CFR",
   "BROADIFY_MEETING_EMPTY_SUBJECT",
@@ -280,6 +290,48 @@ export function resolveMeetingHelperForwardedEnvArgs(
     }
   }
   return args;
+}
+
+/**
+ * `--camera-uhd-portrait-max-fps <n>` where `camera_uhd_portrait` is released
+ * (`getMeetingCameraUhdPortrait`): the highest of its frame rates. Nothing
+ * otherwise, which the helper reads as "this host does not capture 4K for a
+ * portrait program" (upscale_reason `host`).
+ */
+export function resolveMeetingHelperCameraUhdPortraitArgs(
+  hostPlatform: NodeJS.Platform = platform(),
+  environment: NodeJS.ProcessEnv = process.env,
+  host?: MeetingHostT,
+): string[] {
+  const uhdPortrait = getMeetingCameraUhdPortrait(hostPlatform, environment, host);
+  if (!uhdPortrait || uhdPortrait.fps.length === 0) {
+    return [];
+  }
+  return ["--camera-uhd-portrait-max-fps", String(Math.max(...uhdPortrait.fps))];
+}
+
+/**
+ * Hands the stored camera rotations to a freshly started helper, before it
+ * is reported as running - so before any client starts a camera, also after
+ * a crash restart (both go through startInternal). Best effort: a refused
+ * entry is logged and the others still go in.
+ */
+export async function pushMeetingCameraRotations(
+  client: Pick<MeetingHelperClient, "cameraRotationSet">,
+  rotations: MeetingCameraRotationEntryT[],
+  logger: Pick<LoggerT, "warn">,
+): Promise<void> {
+  for (const entry of rotations) {
+    try {
+      await client.cameraRotationSet({
+        stable_key: entry.stable_key,
+        rotation: entry.rotation,
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn(`[Meeting] Camera rotation could not be handed to the helper: ${message}`);
+    }
+  }
 }
 
 function meetingHelperArgsForLog(args: string[]): string {
@@ -948,11 +1000,27 @@ export class MeetingHelperManager {
    * restarted helper. Best effort: a failed replay is logged, not fatal -
    * the operator can still fix it manually, which without this would be the
    * only option.
+   *
+   * The keyer goes first: the helper plans the camera capture with keying in
+   * mind (keying runs up to 1080p), so a camera replayed before it would be
+   * opened in 4K (portrait from an upright 4K camera) and at once opened
+   * again at 1080p by the keyer patch.
    */
   private async restoreRuntimeConfig(): Promise<void> {
     const client = this.client;
     if (!client) {
       return;
+    }
+    const keyerConfig = this.resolveKeyerRestoreConfig();
+    if (keyerConfig) {
+      try {
+        await client.keyerConfigure(keyerConfig);
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        getLogger().warn(
+          `[Meeting] Restore of keyer config after helper restart failed: ${message}`,
+        );
+      }
     }
     for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
       const options = this.restorableCameraCalls.get(method);
@@ -978,42 +1046,39 @@ export class MeetingHelperManager {
         );
       }
     }
-    const keyerConfig = this.resolveKeyerRestoreConfig();
-    if (keyerConfig) {
-      try {
-        await client.keyerConfigure(keyerConfig);
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        getLogger().warn(
-          `[Meeting] Restore of keyer config after helper restart failed: ${message}`,
-        );
-      }
-    }
   }
 
   /**
-   * The keyer config to replay, held to the keying frame-rate limit like a
-   * `meeting_keyer_configure` (`findKeyerFpsExcess`). The config can stem
-   * from a slower engine: a user start during crash recovery spawns the
-   * helper with its own frame rate and replays nothing, and the config noted
-   * before the crash stays until the web app pushes its own. A later crash
-   * replays it with keying off rather than keying a program it cannot hold.
+   * The keyer config to replay, held to the keying size and frame-rate
+   * limits like a `meeting_keyer_configure` (`findKeyerResolutionExcess`,
+   * then `findKeyerFpsExcess`). The config can stem from another engine: a
+   * user start during crash recovery spawns the helper with its own format
+   * and replays nothing, and the config noted before the crash stays until
+   * the web app pushes its own. A later crash replays it with keying off
+   * rather than keying a program it cannot hold.
    */
   private resolveKeyerRestoreConfig(): Record<string, unknown> | null {
     const config = this.keyerRestoreConfig;
     if (config?.enabled !== true) {
       return config;
     }
-    const excess = findKeyerFpsExcess(
-      this.getProgramFormat(),
-      getMeetingProgramFormatLimits(),
-    );
-    if (!excess) {
+    const programFormat = this.getProgramFormat();
+    const limits = getMeetingProgramFormatLimits();
+    const resolutionExcess = findKeyerResolutionExcess(programFormat, limits);
+    const fpsExcess = resolutionExcess
+      ? null
+      : findKeyerFpsExcess(programFormat, limits);
+    if (resolutionExcess) {
+      getLogger().warn(
+        `[Meeting] Keying is not restored after the helper restart: the program has ${resolutionExcess.program_height} lines, keying runs at up to ${resolutionExcess.keyer_max_height}.`,
+      );
+    } else if (fpsExcess) {
+      getLogger().warn(
+        `[Meeting] Keying is not restored after the helper restart: the program runs at ${fpsExcess.program_fps} fps, keying at up to ${fpsExcess.keyer_max_fps} fps.`,
+      );
+    } else {
       return config;
     }
-    getLogger().warn(
-      `[Meeting] Keying is not restored after the helper restart: the program runs at ${excess.program_fps} fps, keying at up to ${excess.keyer_max_fps} fps.`,
-    );
     this.keyerRestoreConfig = { ...config, enabled: false };
     return this.keyerRestoreConfig;
   }
@@ -1406,6 +1471,7 @@ export class MeetingHelperManager {
         modelsDir,
         "--event-log",
         resolveHelperEventLogPath(),
+        ...resolveMeetingHelperCameraUhdPortraitArgs(),
         ...resolveMeetingHelperForwardedEnvArgs(),
       ];
 
@@ -1491,6 +1557,15 @@ export class MeetingHelperManager {
         return this.getStatus();
       }
 
+      let storedRotations: MeetingCameraRotationEntryT[] = [];
+      try {
+        storedRotations = getMeetingCameraRotationStore().list();
+      } catch (error: unknown) {
+        logger.warn(
+          `[Meeting] Camera rotations could not be read: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      await pushMeetingCameraRotations(client, storedRotations, logger);
       this.client = client;
       this.state = "running";
       this.lastRunningSince = Date.now();

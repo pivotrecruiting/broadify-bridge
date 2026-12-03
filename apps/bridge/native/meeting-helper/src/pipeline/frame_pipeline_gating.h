@@ -77,6 +77,14 @@ class PreviewPublishGate {
   std::chrono::steady_clock::time_point lastPublishAt_{};
 };
 
+// keyer.get metrics preview_downscale_ms for this tick: the time of the
+// downscale that ran (downscaleRanMs), otherwise the last value while a
+// preview consumer is active (the gate skips ticks above 30 fps), and -1
+// once no preview consumer is active, when no downscale runs at all. Review
+// 2026-11-24: the last value stayed after the consumers stopped.
+double previewDownscaleMetric(double lastMs, bool previewConsumerActive,
+                              double downscaleRanMs = -1.0);
+
 // Factor for the fused keyer's dropout holds, which count keyer runs: one per
 // new camera frame the program takes, so at most the program rate. Above
 // 30 runs per second the limits double (outputDivisor), which makes 50 and

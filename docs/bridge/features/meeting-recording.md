@@ -211,7 +211,7 @@ than ~8 s died at a fragment commit while the same configuration survives
 isolated stress runs — the pre-fragment configuration has hours of successful
 field recordings. Recorder incidents (`writer_failed`, `finish_failed`,
 `finalize_timeout`, `rename_failed`, `no_frames`, `mailbox_replaced`,
-`cfr_drop`, `cfr_discontinuity`, `completed`) are emitted as
+`cfr_drop`, `cfr_discontinuity`, `disk_space_low`, `completed`) are emitted as
 `{"type":"meeting_recorder",...}` events through the helper event log
 (`util/helper_event_log`): stdout plus the `--event-log` sidecar file
 (`meeting-helper-events.log` in the bridge user-data dir). The sidecar matters
@@ -258,6 +258,27 @@ recorder now splits the work:
   cannot keep up. `keyer.get.metrics.recorder_ms` reports the tick-side cost
   of the recorder tap on both platforms (macOS: the mailbox copy only;
   Windows additionally in the `keyer_budget_overrun` event as `recorder_ms`).
+- No lock across the encoder wait (review 2026-11-24): the worker's counters
+  are atomics and its one mutex only guards the error text, so
+  `counters()`/`lastError()` never wait while the worker waits up to one
+  frame interval per sample for a busy encoder. `MeetingRecorder::status()`
+  copies the worker pointer under the recorder mutex and reads the counters
+  outside it. Before, the 2 s `recording.status` poll could hold the
+  recorder mutex for up to ~133 ms behind a busy encoder and with it the
+  program tick (`appendVideoFrame`) and the microphone callback.
+  `meeting_recorder_writer_test` holds the worker in that wait
+  (`videoInputReadyOverride`) and requires both calls to answer in under
+  20 ms (the old code took 215 ms).
+- A slot whose sample is dropped (`cfr_drop`) is retried by the next frame:
+  the CFR clock commits only what was written, so the next plan covers the
+  dropped slots again (up to four copies). `dropped_frames` therefore counts
+  samples not written at their own time; the file still has every slot
+  unless the program stalls for more than four frames. The writer test's 4K
+  burst case (H.264 2160p30, every fifth frame three slots late and the next
+  one right behind, as after a stall of the program tick) keeps drops at or
+  below a tenth of the slots and every slot in the file (M1 Pro: 0 dropped
+  of 93, three runs); a fully unpaced run at three times real time drops
+  about a third and is no production case.
 
 ### Empty or failed recordings (`no_frames`, Nov 2026)
 
@@ -467,7 +488,23 @@ At 50 and 60 fps (macOS, see
 | `prores_422` | 294 Mbit/s | 132 GB | 245 Mbit/s | 110 GB |
 | `prores_422_hq` | 440 Mbit/s | 198 GB | 367 Mbit/s | 165 GB |
 
-- H.264: 0.35 bit/px, clamped to 2-40 Mbit/s (`recorderVideoBitrateBps`,
+At 3840x2160 (the 4K program, macOS, see [4K program](#4k-program-macos-without-keying)):
+
+| `codec` | 4K30 | per hour | 4K25 | per hour |
+| --- | --- | --- | --- | --- |
+| `h264` | 87.1 Mbit/s | 39 GB | 72.6 Mbit/s | 33 GB |
+| `hevc` | 52.3 Mbit/s | 24 GB | 43.5 Mbit/s | 20 GB |
+| `prores_422_lt` | 408 Mbit/s | 184 GB | 340 Mbit/s | 153 GB |
+| `prores_422` | 588 Mbit/s | 265 GB | 490 Mbit/s | 221 GB |
+| `prores_422_hq` | 880 Mbit/s | 396 GB | 733 Mbit/s | 330 GB |
+
+- H.264: 0.35 bit/px, clamped to 2-40 Mbit/s up to 1080 lines; above 1080
+  lines (shorter edge) the cap grows with the pixel count relative to
+  1920x1080 (`recorderMaxBitrateBps`: 160 Mbit/s at 4K, so 4K60 would be
+  held to 160 instead of 174). Every frame of up to 1080 lines keeps the
+  40 Mbit/s cap, however wide, so every 1080p value and the PGM recording
+  (capped at 1080 lines by `selectRecordingTarget`) are unchanged
+  (`recorderVideoBitrateBps`,
   shared with the PGM recording since ADR-0006 and unchanged by the codecs:
   `recording_encode_policy_test` pins that the H.264 rate by codec equals that
   function value for value). The 40 Mbit/s cap stays for 50/60 fps: 1080p50
@@ -479,10 +516,13 @@ At 50 and 60 fps (macOS, see
   verification tests measured about half the bitrate at equal quality, for
   offline encoders with B-frames and look-ahead; the recorder runs a
   real-time hardware encoder without frame reordering, so the policy keeps a
-  margin instead of the full 50 %. It inherits the H.264 clamp (no higher
-  resolution cap yet; that comes with 4K).
+  margin instead of the full 50 %. It inherits the H.264 clamp, including the
+  larger 4K cap.
 - ProRes: Apple's targets at 1920x1080 29.97 fps (102 / 147 / 220 Mbit/s),
-  scaled with pixels and frame rate.
+  scaled with pixels and frame rate. The white paper's own 4K table (April
+  2022, "Target Data Rates", 3840 x 2160 30p: 410 / 589 / 884 Mbit/s for
+  LT / 422 / HQ) confirms the linear rule at 4K within 0.5 % (408 / 588 /
+  880), so 4K needs no separate anchor.
 
 ### Free disk space
 
@@ -500,20 +540,44 @@ a take; the floor is a start check, not a forecast for the whole recording.
 | `prores_422` | 5.5 GB | 4.6 GB | 11 GB | 9.2 GB |
 | `prores_422_hq` | 8.3 GB | 6.9 GB | 16.5 GB | 13.8 GB |
 
+At 4K30: `h264` 3.3 GB, `hevc` 2.0 GB, `prores_422_lt` 15.3 GB, `prores_422`
+22 GB, `prores_422_hq` 33 GB.
+
 The refusal carries `data { required_bytes, free_bytes }`. The helper reports
 the numbers in `recording.disk_space_low`; the bridge reads them from
 `recording.status` after the refused start (best effort: if that read fails,
-the `errorCode` comes without `data`). A disk that fills up during a
-recording still surfaces through `recording.last_error` (REC-02).
+the `errorCode` comes without `data`).
+
+**While recording** (review 2026-11-24): the start check runs once, and a
+writer that runs into a full disk fails and its `.part` file is deleted -
+for ProRes 422 HQ 4K30 (396 GB/h) the 33 GB floor is five minutes, an hour
+of recording lost at once. The video worker therefore asks the volume every
+2 s (`statvfs`, `Config::freeDiskBytes`) and stops writing for good below
+`recorderStopFreeDiskBytes`: 30 s at the expected data rate, at least
+256 MiB, at most half the start floor (H.264 1080p30 256 MiB, ProRes 422 HQ
+1080p30 0.8 GB, H.264 4K30 0.33 GB, ProRes 422 HQ 4K30 3.3 GB). From then on
+neither video nor microphone samples are appended, `recording.last_error` is
+`disk_full` (the token web apps already map to "not enough free disk space
+for the recording") and a `disk_space_low` recorder event is logged; the
+recording stays active until it is stopped, and the file written so far is
+finished intact. Free space that cannot be read decides nothing. A disk
+that fails otherwise still surfaces the writer error through
+`recording.last_error` (REC-02).
 
 ### Hardware encoders only
 
 A recording never runs on a software encoder (ADR-0010, the doctrine of
 ADR-0002/0006/0009). On macOS two things hold that:
 
-1. `makeRecorderWriter` asks the VideoToolbox encoder list (the same
-   enumeration as `--probe-recording`) and refuses a codec without a hardware
-   encoder with `meeting_recording_codec_unsupported` before a file exists.
+1. `makeRecorderWriter` asks the VideoToolbox encoder list
+   (`listRecordingEncoders`: the enumeration of `--probe-recording` without
+   its 4K check, a registry read of about 0.2 ms) and refuses a codec without
+   a hardware encoder with `meeting_recording_codec_unsupported` before a
+   file exists. Only a recording above 1080 lines also asks whether an
+   encoder of its codec takes its size (`recordingEncoderTakesSize`, one
+   encoder instantiated). Before (review 2026-11-24) every start ran the
+   probe's 4K check of all five encoders, 74 to 150 ms on the control
+   thread, also at 1080p.
 2. Every video input carries
    `kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder` in
    `AVVideoEncoderSpecificationKey`. AVAssetWriter evaluates it in
@@ -589,7 +653,11 @@ hold:
 
 So a Mac without ProRes hardware reports `h264` and `hevc` only, and Windows
 reports `h264` even with an HEVC encoder. `container` comes from the codec
-table. `max_height` is that of `program_formats`; `max_fps` is the lower of
+table. `max_height` is that of `program_formats` (1080), or 2160 where the
+platform reports the 4K program (`program_formats.uhd`) and the probe found
+a hardware encoder of that codec that takes 3840x2160 (its `uhd` flag); a
+codec without one is refused for a 4K program with
+`program_format_exceeded`. `max_fps` is the lower of
 the platform's highest program frame rate and the codec's own cap in
 `MEETING_RECORDER_CODEC_MAX_FPS` (macOS: 60 for every codec; Windows: 30 for
 `h264`). That table is the one place to lower when a device measurement
@@ -773,6 +841,66 @@ camera in Teams/Zoom, and screen capture without a camera at 60 fps (the
 loop holds an absolute frame grid only with a camera or with no source; with
 screen capture alone it wakes on every new screen frame, so its ticks follow
 the screen source).
+
+## 4K program (macOS, without keying)
+
+ADR-0010, addendum "4K nur ohne Keying, macOS" (owner's decision
+2026-11-24); design and device-test plan in
+`docs/bridge/architecture/meeting-4k-program-design.md`. **Implemented, not
+measured on a device; reported only with `BRIDGE_MEETING_UHD=1`** until the
+device test has passed.
+
+- **Contract:** `program_formats.uhd { width: 3840, height: 2160, fps: [25,
+  30] }` (macOS on Apple Silicon with at least 16 GB only,
+  `isMeetingUhdHost`: Intel Macs and 8 GB Macs are not measured) and
+  `program_formats.keyer_max_height: 1080` (every platform). `meeting_engine_start` takes exactly 3840x2160 in landscape at
+  25 or 30 fps; portrait 4K, 4K50/60 and sizes in between are
+  `meeting_program_format_unsupported`. A resolution change is an engine
+  restart like any format change.
+- **Never with keying:** `meeting_keyer_configure` with `enabled: true` on a
+  4K program is refused with `meeting_keyer_resolution_unsupported` and
+  `data { program_height, keyer_max_height }`, checked before the frame-rate
+  limit, before the helper is asked. Crash recovery replays keying off.
+  Lowering to 1080p is the web app's job (one format switch, then keying,
+  then a lasting hint); the Stream Deck key flashes red with the code.
+- **Recording:** every program frame at 3840x2160 through the same recorder
+  (size comes from the request). Data rates above; codecs per `max_height`.
+  `meeting_recorder_writer_test` writes a 4K30 file per codec from synthetic
+  frames, offered at the program rate (M1 Pro: 60 of 60 frames, no drop),
+  and checks that the coded level covers size, rate and bitrate (H.264 Table
+  A-1, H.265 Table A.8/A.9; M1 Pro: H.264 4K30 High 5.1, HEVC 4K30 Main tier
+  5.2, both 1080p25 at 4.0). Before 4K50/60: HEVC 4K60 at 96 Mbit/s is above
+  what Main tier allows at levels 5.2 and 6.0 (60 Mbit/s); level and tier
+  have to be checked first.
+- **Previews stay 1080p:** right before `PreviewFrameStore.publish` the
+  program loop downscales a frame above 1080 lines once, exactly 2:1
+  (`downscaleRgbaHalf`, `util/frame_fit`), into a fixed 1920x1080 buffer, only
+  while a preview consumer is active and the gate publishes. Virtual camera,
+  WebRTC program stream and MJPEG get what they get at 1080p;
+  `ProgramStreamConfig` and the raw-frame handshake use the preview size
+  (`previewOutputGeometry`). `keyer.get` metrics: `preview_downscale_ms`
+  (median 1.7 ms on an M1 Pro, CPU only; `vImageScale`, the `fitContainRgba`
+  path, takes 12 ms); -1 while no preview consumer is active
+  (`previewDownscaleMetric`), not the last value.
+- **Logo (cornerbug):** blended on the CPU on top of the Metal result on
+  every tick. Sampled per frame (bilinear in doubles) it cost 25.8 ms per 4K
+  tick at the slider's 40 % (about 5 ms at the default 18 %, review
+  2026-11-24). It is now scaled once per logo and size (`FittedImageCache`,
+  `compose/fitted_image`) and only blended per tick, copying opaque runs
+  and blending the soft edges: byte-identical to the former path
+  (`fitted_image_test`), 17 ms down to 0.7 ms for a 1024 px logo at 40 % of
+  4K on an M1 Pro.
+- **Camera:** requests 3840x2160 (`AVCaptureSessionPreset3840x2160` where the
+  camera has it); a camera without a 4K mode delivers its next size and the
+  program stays 4K. `meeting_camera_list` carries `uhd_fps` per camera.
+- **Graphics:** planes at 3840x2160 (pre-warmed at that size), drawn without
+  supersampling (render scale 1); internal content layers keep the 1920x1080
+  stage with `layout.scale = 2`.
+- **Upload:** the 50 GiB limit per recording (ADR-0011) is reached after
+  about 1 h 22 min of H.264 4K30 and 2 h 17 min of HEVC 4K30.
+- **Not measured:** a real 4K camera, the program tick and memory at 4K,
+  moving pictures through each encoder, graphics sharpness, Teams/Zoom on a
+  4K program, the probe's 4K check on other Macs (field checklist).
 
 ### Audio track starts about 0.1 s after the video (macOS)
 

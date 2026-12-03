@@ -761,10 +761,14 @@ int main(int argc, char **argv) {
   VcamShmRingWin vcamShm;
   MeetingRecorder recorder;
   // What PreviewFrameStore delivers: every program frame up to 30 fps, every
-  // second one above (the pipeline's PreviewPublishGate).
+  // second one above (the pipeline's PreviewPublishGate), and up to 1080
+  // lines: the 4K program arrives there as 1920x1080 (previewOutputGeometry,
+  // ADR-0010 addendum "4K nur ohne Keying").
   const uint32_t previewFps = options.fps / outputDivisor(options.fps);
+  const FrameGeometry previewGeometry =
+      previewOutputGeometry(options.width, options.height);
   // WebRTC program stream for the web app's viewer; idle (no copies, no encoder) without viewers.
-  ProgramStream programStream(previewFrames, state, ProgramStreamConfig{options.width, options.height, previewFps});
+  ProgramStream programStream(previewFrames, state, ProgramStreamConfig{previewGeometry.width, previewGeometry.height, previewFps});
   programStream.start();
 
   std::promise<void> controlListening;
@@ -838,9 +842,10 @@ int main(int argc, char **argv) {
 #endif
                      std::ref(recorder), std::ref(g_running));
   std::thread preview(runMjpegServer, options.previewPort, std::ref(previewFrames), std::ref(state), std::ref(g_running));
-  // Program geometry; the raw-frame server advertises and delivers the 16:9
-  // virtual-camera geometry derived from it (vcamOutputGeometry).
-  const RawFrameStreamGeometry vcamGeometry{options.width, options.height, previewFps};
+  // Preview geometry (the program up to 1080 lines); the raw-frame server
+  // advertises and delivers the 16:9 virtual-camera geometry derived from it
+  // (vcamOutputGeometry).
+  const RawFrameStreamGeometry vcamGeometry{previewGeometry.width, previewGeometry.height, previewFps};
   std::thread vcamRaw(runRawFrameServer, options.vcamFramePort, vcamGeometry, std::ref(previewFrames), std::ref(state), std::ref(g_running));
   std::thread vcamShmLifecycle([&options, &state, &vcamShm
 #if defined(_WIN32)

@@ -1,3 +1,5 @@
+import os from "node:os";
+
 import type {
   MeetingCapabilitiesT,
   MeetingProgramFormatT,
@@ -23,6 +25,60 @@ export const MEETING_ENGINE_RESTART_REQUIRED_CODE =
 export const MEETING_RECORDING_CODEC_UNSUPPORTED_CODE =
   "meeting_recording_codec_unsupported";
 export const MEETING_KEYER_FPS_UNSUPPORTED_CODE = "meeting_keyer_fps_unsupported";
+export const MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE =
+  "meeting_keyer_resolution_unsupported";
+
+/**
+ * Release switch of the 4K program (ADR-0010, addendum "4K nur ohne Keying,
+ * macOS"): `program_formats.uhd` is reported only with
+ * BRIDGE_MEETING_UHD=1/true/on until the device test has passed. Everything
+ * else of the 4K work (`keyer_max_height`, the probe's `uhd` flag, the
+ * camera list's `uhd_fps`, the data rates) is in effect without it. Once
+ * the device test carries, the switch goes and the `darwin` entry of
+ * `MEETING_PROGRAM_FORMAT_LIMITS` reports `uhd` on every machine that
+ * passes `isMeetingUhdHost`.
+ */
+export const MEETING_UHD_ENV = "BRIDGE_MEETING_UHD";
+
+export function isMeetingUhdReleased(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = (env[MEETING_UHD_ENV] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "on";
+}
+
+/** The machine the bridge runs on, as far as the 4K program cares. */
+export type MeetingHostT = {
+  /** `process.arch` of the bridge build: "arm64" on Apple Silicon. */
+  arch: string;
+  /** Physical memory in bytes (`os.totalmem()`). */
+  totalMemoryBytes: number;
+};
+
+export function currentMeetingHost(): MeetingHostT {
+  return { arch: process.arch, totalMemoryBytes: os.totalmem() };
+}
+
+/**
+ * Least physical memory a Mac needs for the 4K program: about 0.7 GB more
+ * in the helper and 199 MB of graphics shared memory than at 1080p, and
+ * roughly 15 GB/s of frame copies at 4K30 (design section 4.4, review
+ * 2026-11-24). Base 8 GB Macs are left out until a device test on one of
+ * them measures otherwise.
+ */
+export const MEETING_UHD_MIN_MEMORY_BYTES = 16 * 1024 ** 3;
+
+/**
+ * Whether this machine may run the 4K program: an Apple Silicon build
+ * (`arm64`; an Intel build reports `x64`, also under Rosetta) with at
+ * least `MEETING_UHD_MIN_MEMORY_BYTES`. The encoder probe only says that an
+ * encoder takes the size, not that the machine keeps up, and only an M1 Pro
+ * has been measured; this keeps the envelope to the machines it is meant
+ * for until more are measured.
+ */
+export function isMeetingUhdHost(host: MeetingHostT): boolean {
+  return host.arch === "arm64" && host.totalMemoryBytes >= MEETING_UHD_MIN_MEMORY_BYTES;
+}
 
 type MeetingProgramFormatLimitsT = NonNullable<
   MeetingCapabilitiesT["program_formats"]
@@ -39,34 +95,108 @@ type MeetingProgramFormatLimitsT = NonNullable<
  * place to raise when a keyer holds more. Measured on an M1 Pro (ADR-0010):
  * one keyer run takes about 22 ms, so a 60 fps program reaches about 31
  * ticks per second with the keyer and 59.97 without it.
+ *
+ * `keyer_max_height` is the longest shorter program edge keying runs at: the
+ * keyer already holds only 30 fps at 1080p, so a 4K program is never keyed
+ * (owner decision 2026-11-24). Reported on every platform, so the web app
+ * can tell an older bridge from a machine without 4K.
  */
 const BASE_MEETING_PROGRAM_FORMAT_LIMITS: MeetingProgramFormatLimitsT = {
   max_width: 1920,
   max_height: 1080,
   fps: [25, 30],
   keyer_max_fps: 30,
+  keyer_max_height: 1080,
+};
+
+/**
+ * The 4K program (ADR-0010, addendum "4K nur ohne Keying, macOS"): exactly
+ * 3840x2160 in landscape, never with keying, at 25 or 30 fps until a device
+ * test with a 4K60 camera measures more. Its own field instead of a larger
+ * `max_width`/`max_height`: a web app since #338 offers every height up to
+ * `max_height`, also in portrait and with keying.
+ */
+const MEETING_UHD_PROGRAM_FORMAT: NonNullable<MeetingProgramFormatLimitsT["uhd"]> = {
+  width: 3840,
+  height: 2160,
+  fps: [25, 30],
 };
 
 /**
  * Platforms whose program formats go beyond the base envelope. macOS runs
  * the program (and therefore the recording) at 50 and 60 fps as well; the
  * virtual camera and the previews get every second frame of those (ADR-0010).
- * Windows stays on the base envelope until 50/60 fps have been measured on a
- * device; 4K is added here once it has been measured.
+ * macOS also runs the 4K program (`uhd`), reported only behind
+ * `MEETING_UHD_ENV` until the device test. Windows stays on the base
+ * envelope: its camera is capped at 1080p30.
  */
 export const MEETING_PROGRAM_FORMAT_LIMITS: Readonly<
   Partial<Record<NodeJS.Platform, MeetingProgramFormatLimitsT>>
 > = {
-  darwin: { ...BASE_MEETING_PROGRAM_FORMAT_LIMITS, fps: [25, 30, 50, 60] },
+  darwin: {
+    ...BASE_MEETING_PROGRAM_FORMAT_LIMITS,
+    fps: [25, 30, 50, 60],
+    uhd: MEETING_UHD_PROGRAM_FORMAT,
+  },
 };
 
-/** The program formats of a platform, as a copy the caller may hand out. */
+/**
+ * The program formats of a platform, as a copy the caller may hand out.
+ * `uhd` is left out unless the release switch is set (`isMeetingUhdReleased`)
+ * and the machine qualifies (`isMeetingUhdHost`).
+ */
 export function getMeetingProgramFormatLimits(
   platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  host: MeetingHostT = currentMeetingHost(),
 ): MeetingProgramFormatLimitsT {
-  const limits =
+  const { uhd, ...limits } =
     MEETING_PROGRAM_FORMAT_LIMITS[platform] ?? BASE_MEETING_PROGRAM_FORMAT_LIMITS;
-  return { ...limits, fps: [...limits.fps] };
+  return {
+    ...limits,
+    fps: [...limits.fps],
+    ...(uhd && isMeetingUhdReleased(env) && isMeetingUhdHost(host)
+      ? { uhd: { ...uhd, fps: [...uhd.fps] } }
+      : {}),
+  };
+}
+
+/**
+ * Program frame rates at which a portrait program may capture an upright
+ * camera in 4K (ADR-0010, addendum 2026-11-26): 25 and 30 until a device
+ * test with a 4K60 camera measures more.
+ */
+export const MEETING_CAMERA_UHD_PORTRAIT_FPS: readonly number[] = [25, 30];
+
+export const MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE =
+  "meeting_camera_rotation_unsupported";
+
+/** Platforms whose helper turns the camera picture (`camera_rotation`). */
+const MEETING_CAMERA_ROTATION_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
+
+/** Whether `meeting_camera_rotation_set` is supported on this platform. */
+export function isMeetingCameraRotationSupported(
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return MEETING_CAMERA_ROTATION_PLATFORMS.includes(platform);
+}
+
+/**
+ * `capabilities.meeting.camera_uhd_portrait`: the 4K camera picture of a
+ * portrait program goes the same expensive way as the 4K program (4K capture
+ * session, BGRA conversion, copy and texture upload per frame), so it has the
+ * same gate - macOS, `isMeetingUhdHost` and the release switch
+ * (`isMeetingUhdReleased`) - and needs the portrait program. Null elsewhere.
+ */
+export function getMeetingCameraUhdPortrait(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  host: MeetingHostT = currentMeetingHost(),
+): { fps: number[] } | null {
+  if (platform !== "darwin" || !isMeetingUhdReleased(env) || !isMeetingUhdHost(host)) {
+    return null;
+  }
+  return { fps: [...MEETING_CAMERA_UHD_PORTRAIT_FPS] };
 }
 
 /**
@@ -138,21 +268,35 @@ type MeetingCapabilityDepsT = {
    * (`isRecordingUploadAvailable`, ADR-0011).
    */
   recordingUpload?: boolean;
+  /** Environment the release switches are read from (`MEETING_UHD_ENV`). */
+  env?: NodeJS.ProcessEnv;
+  /** The machine (`isMeetingUhdHost`); this one by default. */
+  host?: MeetingHostT;
 };
 
 /**
  * Recording capability for a probe result: the platform recorder's codecs
  * for which the machine has a hardware encoder (hardware only, no software
- * fallback - ADR-0010). Each records the largest program size of the
- * platform, at up to the platform's highest frame rate or the codec's own
- * cap (`MEETING_RECORDER_CODEC_MAX_FPS`), whichever is lower.
+ * fallback - ADR-0010). Each records the base envelope of the platform, and
+ * the 4K program (`uhd`) where the platform reports one and the probe found
+ * a hardware encoder of that codec that takes 3840x2160 (`encoder.uhd`); a
+ * codec without one reports `max_height` 1080 and the recording gate
+ * refuses it for a 4K program (`program_format_exceeded`). The frame rate
+ * goes up to the platform's highest rate or the codec's own cap
+ * (`MEETING_RECORDER_CODEC_MAX_FPS`), whichever is lower; a 4K program is
+ * bounded by `uhd.fps` on top of that.
  */
 function resolveRecordingCapability(
   probe: MeetingRecordingProbeT,
+  limits: MeetingProgramFormatLimitsT,
   platform: NodeJS.Platform,
 ): NonNullable<MeetingCapabilitiesT["recording"]> {
   const hardwareCodecs = new Set(probe.encoders.map((encoder) => encoder.codec));
-  const limits = getMeetingProgramFormatLimits(platform);
+  const uhdCodecs = new Set(
+    probe.encoders
+      .filter((encoder) => encoder.uhd === true)
+      .map((encoder) => encoder.codec),
+  );
   const platformMaxFps = Math.max(...limits.fps);
   const codecMaxFps = MEETING_RECORDER_CODEC_MAX_FPS[platform] ?? {};
   return {
@@ -161,7 +305,10 @@ function resolveRecordingCapability(
       .map((codec) => ({
         codec,
         container: meetingRecordingContainer(codec),
-        max_height: limits.max_height,
+        max_height:
+          limits.uhd && uhdCodecs.has(codec)
+            ? Math.min(limits.uhd.width, limits.uhd.height)
+            : limits.max_height,
         max_fps: Math.min(platformMaxFps, codecMaxFps[codec] ?? platformMaxFps),
       })),
     upload_copy: false,
@@ -181,7 +328,9 @@ function resolveRecordingCapability(
  * every platform, so it does not depend on `program_portrait`.
  *
  * `program_formats` bounds what `meeting_engine_start` accepts (ADR-0010),
- * and with `keyer_max_fps` the program frame rate keying may be turned on at.
+ * with `uhd` the 4K program behind its release switch, and with
+ * `keyer_max_height` / `keyer_max_fps` the program size and frame rate
+ * keying may be turned on at.
  *
  * `recording_probe` is the state of the helper's hardware-encoder probe and
  * `recording` its result: present exactly when the state is `done`. While
@@ -199,6 +348,11 @@ function resolveRecordingCapability(
  * laid out for another program format when the client sends
  * `rejectFormatMismatch: true` (ADR-0010, addendum 2026-11-26). A check in
  * the command router, so true on every platform.
+ *
+ * `camera_rotation` says that `meeting_camera_rotation_set` turns a camera
+ * picture (macOS only in v1: the helper code is platform-neutral, but it has
+ * not been checked on Windows hardware). `camera_uhd_portrait` is the 4K
+ * camera picture of a portrait program (`getMeetingCameraUhdPortrait`).
  */
 export function getMeetingCapabilities(
   deps: MeetingCapabilityDepsT = {},
@@ -208,20 +362,26 @@ export function getMeetingCapabilities(
     recordingProbe = null,
     recordingProbeState = "pending",
     recordingUpload = false,
+    env = process.env,
+    host = currentMeetingHost(),
   } = deps;
+  const programFormats = getMeetingProgramFormatLimits(platform, env, host);
+  const cameraUhdPortrait = getMeetingCameraUhdPortrait(platform, env, host);
   const recording = !MEETING_RECORDER_SUPPORTED_CODECS[platform]
     ? { codecs: [], upload_copy: false }
     : recordingProbe
-      ? resolveRecordingCapability(recordingProbe, platform)
+      ? resolveRecordingCapability(recordingProbe, programFormats, platform)
       : null;
   return {
     program_portrait: platform === "darwin",
     layer_canvas: true,
-    program_formats: getMeetingProgramFormatLimits(platform),
+    program_formats: programFormats,
     recording_probe: recording ? "done" : recordingProbeState,
     ...(recording ? { recording } : {}),
     recording_upload: recordingUpload,
     graphics_format_guard: true,
+    ...(isMeetingCameraRotationSupported(platform) ? { camera_rotation: true } : {}),
+    ...(cameraUhdPortrait ? { camera_uhd_portrait: cameraUhdPortrait } : {}),
   };
 }
 
@@ -285,6 +445,37 @@ export function findKeyerFpsExcess(
   return { program_fps: programFormat.fps, keyer_max_fps: keyerMaxFps };
 }
 
+/** A program larger than keying runs at, as the refusal reports it. */
+export type MeetingKeyerResolutionExcessT = {
+  /** The shorter edge of the program (its height in landscape). */
+  program_height: number;
+  keyer_max_height: number;
+};
+
+/**
+ * The arbiter for keying and the program size (ADR-0010, addendum "4K nur
+ * ohne Keying"): the excess when the shorter edge of a program of this
+ * format is longer than keying runs at (`program_formats.keyer_max_height`),
+ * null when keying may be on. Checked before `findKeyerFpsExcess`, so a 4K
+ * program at a high frame rate reports its size. No running program
+ * (`programFormat` null) and limits without `keyer_max_height` have nothing
+ * to exceed.
+ */
+export function findKeyerResolutionExcess(
+  programFormat: MeetingProgramFormatT | null,
+  limits: MeetingProgramFormatLimitsT | undefined,
+): MeetingKeyerResolutionExcessT | null {
+  const keyerMaxHeight = limits?.keyer_max_height;
+  if (!programFormat || keyerMaxHeight === undefined) {
+    return null;
+  }
+  const programHeight = Math.min(programFormat.width, programFormat.height);
+  if (programHeight <= keyerMaxHeight) {
+    return null;
+  }
+  return { program_height: programHeight, keyer_max_height: keyerMaxHeight };
+}
+
 /** Fills the engine defaults into a (partial) start payload. */
 export function resolveMeetingProgramFormat(options: {
   width?: number;
@@ -307,18 +498,28 @@ export function isPortraitGeometry(size: {
 
 /**
  * Whether a program format is within the limits, by default those advertised
- * on this platform. The limits bound a landscape canvas; a portrait canvas is
- * measured with its edges swapped (whether portrait is allowed at all is
- * `program_portrait`).
+ * on this platform. The base envelope bounds a landscape canvas; a portrait
+ * canvas is measured with its edges swapped (whether portrait is allowed at
+ * all is `program_portrait`). Beyond it only the 4K program itself passes:
+ * exactly `uhd.width` x `uhd.height` in landscape at one of `uhd.fps`.
  */
 export function isSupportedProgramFormat(
   format: MeetingProgramFormatT,
   limits: MeetingProgramFormatLimitsT = getMeetingProgramFormatLimits(),
 ): boolean {
-  return (
+  if (
     Math.max(format.width, format.height) <= limits.max_width &&
     Math.min(format.width, format.height) <= limits.max_height &&
     limits.fps.includes(format.fps)
+  ) {
+    return true;
+  }
+  const uhd = limits.uhd;
+  return (
+    uhd !== undefined &&
+    format.width === uhd.width &&
+    format.height === uhd.height &&
+    uhd.fps.includes(format.fps)
   );
 }
 

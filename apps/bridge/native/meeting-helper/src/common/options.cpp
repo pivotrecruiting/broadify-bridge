@@ -175,6 +175,8 @@ Options parseOptions(const std::vector<std::string> &args) {
       options.previewPort = parseU16(next(), options.previewPort);
     } else if (arg == "--vcam-frame-port") {
       options.vcamFramePort = parseU16(next(), options.vcamFramePort);
+    } else if (arg == "--camera-uhd-portrait-max-fps") {
+      options.cameraUhdPortraitMaxFps = parseU32(next(), 0u);
     } else if (arg == "--env") {
       // Re-export a KEY=VALUE pair into the process environment. macOS launches
       // the helper via `open`, which strips the caller's environment, so the

@@ -10,6 +10,7 @@ using broadify::meeting::RecordingCodec;
 using broadify::meeting::recordingCodecName;
 using broadify::meeting::RecordingEncoderInfo;
 using broadify::meeting::recordingProbeHasEncoder;
+using broadify::meeting::recordingProbeHasUhdEncoder;
 using broadify::meeting::recordingProbeJson;
 using broadify::meeting::RecordingProbeResult;
 
@@ -70,8 +71,8 @@ int main() {
     ok &= expect(
         recordingProbeJson(result) ==
             R"({"type":"recording_probe","backend":"mediafoundation","ok":true,"encoders":[)"
-            R"({"codec":"h264","name":"NVIDIA H.264 Encoder MFT","vendor":"nvidia"},)"
-            R"json({"codec":"hevc","name":"Apple HEVC (HW)"}]})json",
+            R"({"codec":"h264","name":"NVIDIA H.264 Encoder MFT","vendor":"nvidia","uhd":false},)"
+            R"json({"codec":"hevc","name":"Apple HEVC (HW)","uhd":false}]})json",
         "encoders serialise in order, vendor only when set");
     // The recorder's hardware gate: a codec counts only if it was enumerated.
     ok &= expect(recordingProbeHasEncoder(result, RecordingCodec::H264) &&
@@ -82,6 +83,34 @@ int main() {
     ok &= expect(!recordingProbeHasEncoder(RecordingProbeResult{},
                                            RecordingCodec::H264),
                  "a failed enumeration has no encoder");
+  }
+
+  // The 4K flag (ADR-0010, addendum "4K nur ohne Keying") is written for every
+  // encoder; a codec counts as 4K-capable when any of its encoders is.
+  {
+    RecordingProbeResult result;
+    result.backend = "videotoolbox";
+    result.ok = true;
+    result.encoders.push_back(
+        RecordingEncoderInfo{RecordingCodec::H264, "Apple H.264 (HW)", "", true});
+    result.encoders.push_back(
+        RecordingEncoderInfo{RecordingCodec::ProRes422, "AppleProResHW 422", "", false});
+    result.encoders.push_back(
+        RecordingEncoderInfo{RecordingCodec::ProRes422, "Second ProRes", "", true});
+    ok &= expect(
+        recordingProbeJson(result) ==
+            R"({"type":"recording_probe","backend":"videotoolbox","ok":true,"encoders":[)"
+            R"json({"codec":"h264","name":"Apple H.264 (HW)","uhd":true},)json"
+            R"({"codec":"prores_422","name":"AppleProResHW 422","uhd":false},)"
+            R"json({"codec":"prores_422","name":"Second ProRes","uhd":true}]})json",
+        "uhd is written per encoder");
+    ok &= expect(recordingProbeHasUhdEncoder(result, RecordingCodec::H264),
+                 "H.264 has a 4K encoder");
+    ok &= expect(recordingProbeHasUhdEncoder(result, RecordingCodec::ProRes422),
+                 "any 4K encoder of a codec counts");
+    ok &= expect(!recordingProbeHasUhdEncoder(result, RecordingCodec::Hevc),
+                 "a codec without an encoder has no 4K encoder");
+    ok &= expect(RecordingEncoderInfo{}.uhd == false, "uhd defaults to false");
   }
 
   // Encoder names come from the driver: quotes, backslashes and line breaks

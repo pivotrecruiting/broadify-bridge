@@ -1,5 +1,7 @@
 #include "control/control_server.h"
 
+#include "capture/camera_capture_plan.h"
+#include "compose/program_geometry.h"
 #include "live/program_stream.h"
 #include "live_stream/viewer_offer_parse.h"
 
@@ -8,6 +10,7 @@
 #include "preview/vcam_shm_ring_win.h"
 #include "preview/vcam_writer_generation.h"
 #include "recorder/meeting_recorder.h"
+#include "util/frame_rotate.h"
 #include "util/helper_event_log.h"
 #include "util/json_utils.h"
 
@@ -177,12 +180,31 @@ std::string keyerConfigSignature(const MeetingState &state) {
   return signature.str();
 }
 
-int resolveCameraIndex(CameraSource &camera, const std::string &stableKey,
+// The camera list of one RPC, enumerated on first use and at most once: an
+// enumeration is a device query (on macOS it can reach the camera permission
+// check), and connection flows of other clients repeat camera.start often.
+class CameraListOnce {
+ public:
+  explicit CameraListOnce(CameraSource &camera) : camera_(camera) {}
+
+  const std::vector<CameraInfo> &get() {
+    if (!cameras_) {
+      cameras_ = camera_.listCameras();
+    }
+    return *cameras_;
+  }
+
+ private:
+  CameraSource &camera_;
+  std::optional<std::vector<CameraInfo>> cameras_;
+};
+
+int resolveCameraIndex(CameraListOnce &listed, const std::string &stableKey,
                        int fallbackIndex) {
   if (stableKey.empty()) {
     return fallbackIndex;
   }
-  const std::vector<CameraInfo> cameras = camera.listCameras();
+  const std::vector<CameraInfo> &cameras = listed.get();
   const auto match = std::find_if(
       cameras.begin(), cameras.end(), [&stableKey](const CameraInfo &info) {
         return info.stableKey == stableKey || info.cameraId == stableKey;
@@ -190,8 +212,8 @@ int resolveCameraIndex(CameraSource &camera, const std::string &stableKey,
   return match == cameras.end() ? -1 : match->cameraIndex;
 }
 
-bool activeCameraMatches(CameraSource &camera, const std::string &stableKey,
-                         int cameraIndex) {
+bool activeCameraMatches(CameraSource &camera, CameraListOnce &listed,
+                         const std::string &stableKey, int cameraIndex) {
   if (!camera.isRunning()) {
     return false;
   }
@@ -212,7 +234,7 @@ bool activeCameraMatches(CameraSource &camera, const std::string &stableKey,
   if (stableKey.empty()) {
     return activeIndex == cameraIndex;
   }
-  const std::vector<CameraInfo> cameras = camera.listCameras();
+  const std::vector<CameraInfo> &cameras = listed.get();
   const auto match = std::find_if(
       cameras.begin(), cameras.end(), [activeIndex](const CameraInfo &info) {
         return info.cameraIndex == activeIndex;
@@ -225,6 +247,191 @@ void markProgramDirty(MeetingState &state, bool graphicsDirty = false) {
   state.programDirty = true;
   state.graphicsDirty = state.graphicsDirty || graphicsDirty;
   ++state.programRevision;
+}
+
+// --- Camera capture plan and rotation (ADR-0010 addendum 2026-11-26) -------
+
+const CameraInfo *findCameraByIndex(const std::vector<CameraInfo> &cameras,
+                                    int cameraIndex) {
+  const auto match = std::find_if(
+      cameras.begin(), cameras.end(), [cameraIndex](const CameraInfo &info) {
+        return info.cameraIndex == cameraIndex;
+      });
+  return match == cameras.end() ? nullptr : &*match;
+}
+
+// Rotation stored for a camera (by stable_key, else by camera_id); caller
+// holds state.mutex.
+uint32_t storedCameraRotationLocked(const MeetingState &state,
+                                    const CameraInfo &camera) {
+  auto match = state.cameraRotations.find(camera.stableKey);
+  if (match == state.cameraRotations.end() && !camera.cameraId.empty()) {
+    match = state.cameraRotations.find(camera.cameraId);
+  }
+  return match == state.cameraRotations.end() ? 0u : match->second;
+}
+
+// Rebuilds the index -> rotation map the pipeline reads (it never
+// enumerates cameras itself).
+void refreshCameraRotationIndex(MeetingState &state,
+                                const std::vector<CameraInfo> &cameras) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.cameraRotationByIndex.clear();
+  for (const CameraInfo &camera : cameras) {
+    const uint32_t rotation = storedCameraRotationLocked(state, camera);
+    if (rotation != 0u) {
+      state.cameraRotationByIndex[camera.cameraIndex] = rotation;
+    }
+  }
+}
+
+// Capture size for `cameraIndex` as the program camera: program format,
+// the camera's rotation and 4K modes, keying (now, or `keyerEnabled` when the
+// caller is about to change it) and the host's release (planCameraCapture).
+CameraCapturePlan planProgramCamera(MeetingState &state, const Options &options,
+                                    const std::vector<CameraInfo> &cameras,
+                                    int cameraIndex,
+                                    std::optional<bool> keyerEnabled = std::nullopt) {
+  CameraCapturePlanInput input;
+  input.programWidth = options.width;
+  input.programHeight = options.height;
+  input.programFps = options.fps;
+  input.uhdPortraitMaxFps = options.cameraUhdPortraitMaxFps;
+  const CameraInfo *info = findCameraByIndex(cameras, cameraIndex);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    input.keyerEnabled = keyerEnabled.value_or(state.keyerEnabled);
+    input.rotationDegrees = info != nullptr ? storedCameraRotationLocked(state, *info) : 0u;
+  }
+  if (info != nullptr) {
+    input.cameraUhdFps = info->uhdFps;
+    input.cameraHasUhdMode = info->hasUhdMode;
+  }
+  return planCameraCapture(input);
+}
+
+void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &plan) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.programCameraPlanned = true;
+  state.programCameraPlan = plan;
+}
+
+// The reason each camera of an open set gives on its own (its own plan), for
+// the status of whichever camera is in the program: a conference set is
+// opened at one size, planned for its first camera, and a 1080p-only camera
+// cut to the program after a 4K one has `camera_size`, not `device`.
+void rememberCameraPlanReasons(MeetingState &state, const Options &options,
+                               const std::vector<CameraInfo> &cameras,
+                               const std::vector<int> &indices) {
+  std::map<int, CameraUpscaleReason> reasons;
+  for (const int index : indices) {
+    reasons[index] = planProgramCamera(state, options, cameras, index).reason;
+  }
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.cameraPlanReasonByIndex = std::move(reasons);
+}
+
+// Whether the program camera was opened with another size than `plan` asks
+// for (nothing to compare before the first plan).
+bool programCameraPlanChanges(MeetingState &state, const CameraCapturePlan &plan) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return !state.programCameraPlanned ||
+         state.programCameraPlan.width != plan.width ||
+         state.programCameraPlan.height != plan.height;
+}
+
+// Opens the cameras that are open again in the size of `plan`, program camera
+// first so it stays the program feed. The backend's reopen where it has one
+// (Windows), a fresh start of the same set otherwise (macOS).
+// The open cameras, program camera first (it stays the program feed of a
+// fresh startSet).
+std::vector<int> openCamerasProgramFirst(CameraSource &camera) {
+  std::vector<int> openSet = camera.activeCameraSet();
+  const auto program =
+      std::find(openSet.begin(), openSet.end(), camera.activeCameraIndex());
+  if (program != openSet.end()) {
+    std::rotate(openSet.begin(), program, program + 1);
+  }
+  return openSet;
+}
+
+// Opens `openSet` (program camera first) in the size of `plan`: the
+// backend's reopen where it has one (Windows), a fresh start of the set
+// otherwise (macOS, which stops the set first).
+bool reopenCameraSetWithPlan(CameraSource &camera, MeetingState &state,
+                             const std::vector<int> &openSet,
+                             const CameraCapturePlan &plan, uint32_t fps) {
+  if (openSet.empty()) {
+    return false;
+  }
+  const bool reopened = camera.reopen(plan.width, plan.height, fps) ||
+                        camera.startSet(openSet, plan.width, plan.height, fps);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.cameraRunning = camera.isRunning();
+    state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
+    state.cameraStalled = false;
+    markProgramDirty(state);
+  }
+  if (reopened) {
+    rememberProgramCameraPlan(state, plan);
+  }
+  return reopened;
+}
+
+bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
+                           const CameraCapturePlan &plan, uint32_t fps) {
+  return reopenCameraSetWithPlan(camera, state, openCamerasProgramFirst(camera),
+                                 plan, fps);
+}
+
+// camera_format of state.get with how the program draws it; caller holds
+// state.mutex.
+std::optional<CameraCaptureFormat> programCaptureFormatLocked(
+    const MeetingState &state, const CameraSource &camera, const Options &options) {
+  std::optional<CameraCaptureFormat> format = camera.programCaptureFormat();
+  if (!format || format->width == 0u || format->height == 0u) {
+    return format;
+  }
+  CameraCapturePlan plan = state.programCameraPlan;
+  if (!state.programCameraPlanned) {
+    CameraCapturePlanInput input;
+    input.programWidth = options.width;
+    input.programHeight = options.height;
+    input.programFps = options.fps;
+    plan = planCameraCapture(input);
+  }
+  // Another camera of the set in the program: its own reason first (the set
+  // was planned for the first camera).
+  const auto ownReason = state.cameraPlanReasonByIndex.find(state.activeCameraIndex);
+  if (ownReason != state.cameraPlanReasonByIndex.end() &&
+      ownReason->second != CameraUpscaleReason::None) {
+    plan.reason = ownReason->second;
+  }
+  const auto rotationEntry = state.cameraRotationByIndex.find(state.activeCameraIndex);
+  const uint32_t rotation =
+      rotationEntry == state.cameraRotationByIndex.end() ? 0u : rotationEntry->second;
+  const bool swap = rotation == 90u || rotation == 270u;
+  const uint32_t drawnWidth = swap ? format->height : format->width;
+  const uint32_t drawnHeight = swap ? format->width : format->height;
+  const CameraFit fit = state.keyerEnabled
+                            ? CameraFit::HeightFit
+                            : cameraFitMode(drawnWidth, drawnHeight, options.width,
+                                            options.height);
+  const double scale =
+      cameraDrawScale(drawnWidth, drawnHeight, options.width, options.height, fit);
+  CameraCaptureDraw draw;
+  draw.requestedWidth = plan.width;
+  draw.requestedHeight = plan.height;
+  draw.rotation = rotation;
+  draw.fit = cameraFitName(fit);
+  draw.scaleFactor = std::round(scale * 1000.0) / 1000.0;
+  draw.upscaled = scale > kCameraUpscaleThreshold;
+  const char *reason = cameraUpscaleReasonName(resolveCameraUpscaleReason(
+      plan, format->width, format->height, draw.upscaled));
+  draw.upscaleReason = reason != nullptr ? reason : "";
+  format->draw = draw;
+  return format;
 }
 
 std::string keyerMetricsJson(const KeyerMetrics &metrics) {
@@ -254,6 +461,7 @@ std::string keyerMetricsJson(const KeyerMetrics &metrics) {
          << ",\"program_frame_interval_ms\":" << metricNumber(metrics.programFrameIntervalMs)
          << ",\"program_frame_ms\":" << metricNumber(metrics.programFrameMs)
          << ",\"recorder_ms\":" << metricNumber(metrics.recorderMs)
+         << ",\"preview_downscale_ms\":" << metricNumber(metrics.previewDownscaleMs)
          << ",\"mjpeg_encode_ms\":" << metricNumber(metrics.mjpegEncodeMs)
          << ",\"vcam_publish_ms\":" << metricNumber(metrics.vcamPublishMs)
          << ",\"keyer_fps\":" << metricNumber(metrics.keyerFps)
@@ -268,6 +476,7 @@ std::string keyerMetricsJson(const KeyerMetrics &metrics) {
          << ",\"vcam_publish_dropped\":" << metrics.vcamPublishDropped
          << ",\"camera_texture_uploads\":" << metrics.cameraTextureUploads
          << ",\"staging_readback_depth\":" << metrics.stagingReadbackDepth
+         << ",\"camera_rotate_ms\":" << metricNumber(metrics.cameraRotateMs)
          << "}";
   return result.str();
 }
@@ -406,6 +615,73 @@ std::string recordingStatusJson(const RecordingStatus &s) {
 
 namespace {
 
+// keyer.get body (also the answer of keyer.configure).
+std::string keyerGetJson(MeetingState &state, VcamShmRingWin *vcamShm) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  std::ostringstream result;
+  result << "{\"settings\":{\"enabled\":" << (state.keyerEnabled ? "true" : "false")
+         << ",\"model\":\"" << jsonEscape(state.requestedKeyerModel) << "\",\"background_type\":\"mode\",\"background_mode\":\""
+         << jsonEscape(state.backgroundMode)
+         << "\",\"background_asset_id\":" << nullableJsonString(state.backgroundAssetId)
+         << ",\"background_template_id\":" << nullableJsonString(state.backgroundTemplateId)
+         << ",\"background_image_set\":" << (state.backgroundImagePath.empty() ? "false" : "true")
+         << ",\"quality_mode\":\"" << jsonEscape(state.qualityMode)
+         << "\",\"performance_mode\":\"" << jsonEscape(state.performanceMode)
+         << "\",\"mask_erode_px\":" << state.maskErodePx
+         << ",\"mask_dilate_px\":" << state.maskDilatePx
+         << ",\"mask_feather_px\":" << state.maskFeatherPx
+         << ",\"dynamic_dilation\":" << (state.dynamicDilation ? "true" : "false")
+         << ",\"temporal_blend_enabled\":" << (state.temporalBlendEnabled ? "true" : "false")
+         << ",\"edge_stabilization_enabled\":" << (state.edgeStabilizationEnabled ? "true" : "false")
+         << ",\"edge_stabilization_strength\":" << state.edgeStabilizationStrength
+         << ",\"fresh_mask_age_ms\":" << state.degradationSettings.freshMaskAgeMs
+         << ",\"max_mask_age_ms\":" << state.degradationSettings.maxMaskAgeMs << "},"
+         << "\"status\":{\"active_keyer\":\"" << jsonEscape(state.activeKeyer)
+         << "\",\"fallback_active\":" << (state.fallbackActive ? "true" : "false")
+         << ",\"keyer_degraded\":" << (state.keyerDegraded ? "true" : "false")
+         << ",\"keyer_ready\":" << (state.keyerReady ? "true" : "false")
+         << ",\"fallback_reason\":" << (state.fallbackReason.empty() ? "null" : "\"" + jsonEscape(state.fallbackReason) + "\"")
+         << ",\"degradation_stage\":\"" << jsonEscape(state.degradationStage)
+         << "\",\"empty_valid\":"
+         << (state.degradationStage == "no_subject" ||
+                     state.degradationStage == "background_only"
+                 ? "true"
+                 : "false")
+         << ",\"no_subject\":"
+         << (state.degradationStage == "no_subject" ? "true" : "false")
+         << ",\"compositor\":\"" << jsonEscape(state.compositorBackend)
+         << "\",\"gpu_adapter\":" << (state.gpuAdapter.empty() ? "null" : "\"" + jsonEscape(state.gpuAdapter) + "\"")
+         << ",\"compositor_adapter\":" << (state.compositorAdapter.empty() ? "null" : "\"" + jsonEscape(state.compositorAdapter) + "\"")
+         << ",\"stale_mask_active\":" << (state.staleMaskActive ? "true" : "false")
+         << ",\"model\":\"" << jsonEscape(state.requestedKeyerModel)
+         << "\",\"backend\":\"" << jsonEscape(state.keyerBackend)
+         << "\",\"quality_mode\":\"" << jsonEscape(state.activeQualityMode)
+         << "\",\"performance_mode\":\"" << jsonEscape(state.performanceMode)
+         << "\",\"active_performance_mode\":" << (state.activePerformanceMode.empty() ? "null" : "\"" + jsonEscape(state.activePerformanceMode) + "\"")
+         << ",\"provider\":" << (state.provider.empty() ? "null" : "\"" + jsonEscape(state.provider) + "\"")
+         << ",\"inference_ms\":" << (state.inferenceMs >= 0.0 ? std::to_string(state.inferenceMs) : "null")
+         << ",\"model_hash_ok\":" << nullableJsonBool(state.modelHashOk)
+         << ",\"model_path\":" << (state.modelPath.empty() ? "null" : "\"" + jsonEscape(state.modelPath) + "\"")
+         << ",\"pipeline_mode\":\"" << jsonEscape(state.pipelineMode)
+         << "\",\"keyer_pipeline_mode\":" << (state.keyerPipelineMode.empty() ? "null" : "\"" + jsonEscape(state.keyerPipelineMode) + "\"")
+         << ",\"preview_clients\":" << state.previewClientCount
+         << ",\"vcam_clients\":" << state.vcamClientCount
+         << ",\"vcam_transport_status\":\""
+         << jsonEscape(state.vcamTransport == "shm" && vcamShm != nullptr &&
+                               !vcamShm->active()
+                           ? "shm_pending"
+                           : state.vcamTransport)
+         << "\""
+         << ",\"program_dirty\":" << (state.programDirty ? "true" : "false")
+         << ",\"graphics_dirty\":" << (state.graphicsDirty ? "true" : "false")
+         << ",\"rendered_frames\":" << state.renderedFrames
+         << ",\"reused_frames\":" << state.reusedFrames
+         << ",\"published_preview_frames\":" << state.publishedPreviewFrames
+         << ",\"written_framebus_frames\":" << state.writtenFramebusFrames
+         << ",\"metrics\":" << keyerMetricsJson(state.keyerMetrics) << "}}";
+  return result.str();
+}
+
 std::string recordingStatusResponse(MeetingRecorder &recorder) {
   return recordingStatusJson(recorder.status());
 }
@@ -503,7 +779,7 @@ std::string handleRpc(const std::string &line,
            << "\"camera_stalled\":" << (state.cameraStalled ? "true" : "false") << ","
            // What the program camera delivers; below the program rate each
            // of its frames is shown more than once (the web app says so).
-           << "\"camera_format\":" << cameraCaptureFormatToJson(camera.programCaptureFormat()) << ","
+           << "\"camera_format\":" << cameraCaptureFormatToJson(programCaptureFormatLocked(state, camera, options)) << ","
            << "\"preview_running\":true,"
            << "\"active_camera_index\":" << (state.activeCameraIndex >= 0 ? std::to_string(state.activeCameraIndex) : "null") << ","
            << "\"pip_camera_index\":" << (state.pipCameraIndex >= 0 ? std::to_string(state.pipCameraIndex) : "null") << ","
@@ -572,8 +848,9 @@ std::string handleRpc(const std::string &line,
 
   if (method == "camera.select") {
     const std::string stableKey = extractStringField(line, "stable_key");
+    CameraListOnce listed(camera);
     const int cameraIndex = resolveCameraIndex(
-        camera, stableKey, extractIntField(line, "camera_index", 0));
+        listed, stableKey, extractIntField(line, "camera_index", 0));
     if (cameraIndex < 0) {
       return errorResponse(id, "camera_select_failed",
                            "Requested camera stable_key is not available.");
@@ -587,8 +864,9 @@ std::string handleRpc(const std::string &line,
 
   if (method == "camera.start") {
     const std::string stableKey = extractStringField(line, "stable_key");
+    CameraListOnce listed(camera);
     int cameraIndex = resolveCameraIndex(
-        camera, stableKey, extractIntField(line, "camera_index", camera.activeCameraIndex()));
+        listed, stableKey, extractIntField(line, "camera_index", camera.activeCameraIndex()));
     if (cameraIndex < 0 && stableKey.empty()) {
       // Defensive fallback for an index-less start: a fresh machine's setup
       // page can issue camera.start before any camera is selected
@@ -597,7 +875,7 @@ std::string handleRpc(const std::string &line,
       // most machines) instead of camera_start_failed. A concrete stable_key
       // that does not resolve is still a hard error (below) — never silently
       // open a different camera than the one that was asked for.
-      const std::vector<CameraInfo> cameras = camera.listCameras();
+      const std::vector<CameraInfo> &cameras = listed.get();
       const auto firstAvailable = std::find_if(
           cameras.begin(), cameras.end(),
           [](const CameraInfo &info) { return info.available; });
@@ -617,17 +895,42 @@ std::string handleRpc(const std::string &line,
       std::lock_guard<std::mutex> lock(state.mutex);
       cameraStalled = state.cameraStalled;
     }
-    if (!cameraStalled && activeCameraMatches(camera, stableKey, cameraIndex)) {
+    if (!cameraStalled && activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
+      // Same camera again: no reopen (connection flows of other clients
+      // start it repeatedly), and no enumeration for the plan either.
+      // `recapture` (e.g. "Restart camera" after keying was turned off) opens
+      // it again when the plan asks for another size.
+      if (extractBoolField(line, "recapture", false)) {
+        const CameraCapturePlan plan =
+            planProgramCamera(state, options, listed.get(), cameraIndex);
+        if (programCameraPlanChanges(state, plan)) {
+          if (!reopenCamerasWithPlan(camera, state, plan, options.fps)) {
+            return errorResponse(id, "camera_start_failed", camera.lastError());
+          }
+          rememberCameraPlanReasons(state, options, listed.get(),
+                                    camera.activeCameraSet());
+          refreshCameraRotationIndex(state, listed.get());
+          return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
+        }
+      }
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = true;
       state.activeCameraIndex = cameraIndex;
       state.cameraStalled = false;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
-    // Cameras only offer landscape modes: a portrait canvas still requests
-    // the landscape equivalent and the compositor cover-fits it.
-    const CaptureRequestSize captureSize = captureRequestSize(options);
-    const bool started = camera.start(cameraIndex, captureSize.width, captureSize.height, options.fps);
+    // Capture size from the plan (planCameraCapture): the program size in
+    // landscape; in portrait 1920x1080, or 3840x2160 from an upright camera
+    // with 4K at the program rate where the host allows it.
+    const std::vector<CameraInfo> &cameras = listed.get();
+    const CameraCapturePlan plan =
+        planProgramCamera(state, options, cameras, cameraIndex);
+    const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
+    if (started) {
+      rememberProgramCameraPlan(state, plan);
+      rememberCameraPlanReasons(state, options, cameras, {cameraIndex});
+      refreshCameraRotationIndex(state, cameras);
+    }
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = started;
@@ -649,8 +952,12 @@ std::string handleRpc(const std::string &line,
     if (!camera.isRunning()) {
       return okResponse(id, "{\"ok\":true,\"reopened\":false}");
     }
-    const CaptureRequestSize captureSize = captureRequestSize(options);
-    const bool reopened = camera.reopen(captureSize.width, captureSize.height, options.fps);
+    const CameraCapturePlan plan = planProgramCamera(
+        state, options, camera.listCameras(), camera.activeCameraIndex());
+    const bool reopened = camera.reopen(plan.width, plan.height, options.fps);
+    if (reopened) {
+      rememberProgramCameraPlan(state, plan);
+    }
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = camera.isRunning();
@@ -662,6 +969,60 @@ std::string handleRpc(const std::string &line,
       return errorResponse(id, "camera_reopen_failed", camera.lastError());
     }
     return okResponse(id, "{\"ok\":true,\"reopened\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + "}");
+  }
+
+  // Clockwise rotation of one camera's picture (a camera mounted upright),
+  // applied by the pipeline before keyer and compositor. Takes effect with
+  // the next camera frame; a program camera whose capture size changes with
+  // it (portrait: 4K upright vs 1080p turned) is opened again.
+  if (method == "camera.rotation.set") {
+    const std::string stableKey = extractStringField(line, "stable_key");
+    const double degrees = hasField(line, "rotation")
+                               ? extractDoubleField(line, "rotation", -1.0)
+                               : -1.0;
+    const std::optional<CameraRotation> rotation =
+        stableKey.empty() || degrees != std::floor(degrees)
+            ? std::nullopt
+            : cameraRotationFromDegrees(static_cast<int64_t>(degrees));
+    if (!rotation) {
+      return errorResponse(id, "invalid_request",
+                           "camera.rotation.set requires stable_key and a rotation of 0, 90, 180 or 270.");
+    }
+    {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      if (*rotation == CameraRotation::None) {
+        state.cameraRotations.erase(stableKey);
+      } else {
+        state.cameraRotations[stableKey] = cameraRotationDegrees(*rotation);
+      }
+      markProgramDirty(state);
+    }
+    bool reopened = false;
+    // Without a running camera only the map changes: the bridge replays every
+    // stored rotation into a new helper before it reports it running, and an
+    // enumeration there could wait on the camera permission prompt (macOS,
+    // not yet determined). Every camera start rebuilds the index map.
+    if (camera.isRunning()) {
+      const std::vector<CameraInfo> cameras = camera.listCameras();
+      refreshCameraRotationIndex(state, cameras);
+      rememberCameraPlanReasons(state, options, cameras, camera.activeCameraSet());
+      const CameraInfo *program = findCameraByIndex(cameras, camera.activeCameraIndex());
+      if (program != nullptr &&
+          (program->stableKey == stableKey || program->cameraId == stableKey)) {
+        const CameraCapturePlan plan =
+            planProgramCamera(state, options, cameras, program->cameraIndex);
+        if (programCameraPlanChanges(state, plan)) {
+          reopened = reopenCamerasWithPlan(camera, state, plan, options.fps);
+          if (!reopened) {
+            return errorResponse(id, "camera_reopen_failed", camera.lastError());
+          }
+        }
+      }
+    }
+    return okResponse(id, "{\"ok\":true,\"stable_key\":\"" + jsonEscape(stableKey) +
+                              "\",\"rotation\":" +
+                              std::to_string(cameraRotationDegrees(*rotation)) +
+                              ",\"reopened\":" + (reopened ? "true" : "false") + "}");
   }
 
   if (method == "camera.stop") {
@@ -839,6 +1200,7 @@ std::string handleRpc(const std::string &line,
   // "camera_indices":[0,1,2] — the first becomes the program feed. The others
   // stay running so program_select can cut between them with no reopen.
   if (method == "camera.open_set") {
+    CameraListOnce listed(camera);
     std::vector<int> indices;
     const std::string key = "\"camera_indices\"";
     const size_t keyPos = line.find(key);
@@ -871,16 +1233,23 @@ std::string handleRpc(const std::string &line,
       for (size_t i = 0; i < stableKeys.size(); ++i) {
         const int fallback =
             i < indices.size() ? indices[i] : -1;
-        const int index = resolveCameraIndex(camera, stableKeys[i], fallback);
+        const int index = resolveCameraIndex(listed, stableKeys[i], fallback);
         if (index >= 0) {
           resolved.push_back(index);
         }
       }
       indices = std::move(resolved);
     }
-    const CaptureRequestSize captureSize = captureRequestSize(options);
-    const bool started = camera.startSet(indices, captureSize.width,
-                                         captureSize.height, options.fps);
+    // One size for the whole set, planned for the program camera (the first).
+    const std::vector<CameraInfo> &cameras = listed.get();
+    const CameraCapturePlan plan = planProgramCamera(
+        state, options, cameras, indices.empty() ? -1 : indices.front());
+    const bool started = camera.startSet(indices, plan.width, plan.height, options.fps);
+    if (started) {
+      rememberProgramCameraPlan(state, plan);
+      rememberCameraPlanReasons(state, options, cameras, indices);
+      refreshCameraRotationIndex(state, cameras);
+    }
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = started;
@@ -909,8 +1278,9 @@ std::string handleRpc(const std::string &line,
   // Conference: cut the program feed to an already-open camera (seamless).
   if (method == "camera.program_select") {
     const std::string stableKey = extractStringField(line, "stable_key");
+    CameraListOnce listed(camera);
     const int cameraIndex =
-        resolveCameraIndex(camera, stableKey, extractIntField(line, "camera_index", 0));
+        resolveCameraIndex(listed, stableKey, extractIntField(line, "camera_index", 0));
     if (cameraIndex < 0) {
       return errorResponse(id, "camera_program_select_failed",
                            "Requested camera stable_key is not available.");
@@ -972,72 +1342,61 @@ std::string handleRpc(const std::string &line,
   }
 
   if (method == "keyer.get") {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    std::ostringstream result;
-    result << "{\"settings\":{\"enabled\":" << (state.keyerEnabled ? "true" : "false")
-           << ",\"model\":\"" << jsonEscape(state.requestedKeyerModel) << "\",\"background_type\":\"mode\",\"background_mode\":\""
-           << jsonEscape(state.backgroundMode)
-           << "\",\"background_asset_id\":" << nullableJsonString(state.backgroundAssetId)
-           << ",\"background_template_id\":" << nullableJsonString(state.backgroundTemplateId)
-           << ",\"background_image_set\":" << (state.backgroundImagePath.empty() ? "false" : "true")
-           << ",\"quality_mode\":\"" << jsonEscape(state.qualityMode)
-           << "\",\"performance_mode\":\"" << jsonEscape(state.performanceMode)
-           << "\",\"mask_erode_px\":" << state.maskErodePx
-           << ",\"mask_dilate_px\":" << state.maskDilatePx
-           << ",\"mask_feather_px\":" << state.maskFeatherPx
-           << ",\"dynamic_dilation\":" << (state.dynamicDilation ? "true" : "false")
-           << ",\"temporal_blend_enabled\":" << (state.temporalBlendEnabled ? "true" : "false")
-           << ",\"edge_stabilization_enabled\":" << (state.edgeStabilizationEnabled ? "true" : "false")
-           << ",\"edge_stabilization_strength\":" << state.edgeStabilizationStrength
-           << ",\"fresh_mask_age_ms\":" << state.degradationSettings.freshMaskAgeMs
-           << ",\"max_mask_age_ms\":" << state.degradationSettings.maxMaskAgeMs << "},"
-           << "\"status\":{\"active_keyer\":\"" << jsonEscape(state.activeKeyer)
-           << "\",\"fallback_active\":" << (state.fallbackActive ? "true" : "false")
-           << ",\"keyer_degraded\":" << (state.keyerDegraded ? "true" : "false")
-           << ",\"keyer_ready\":" << (state.keyerReady ? "true" : "false")
-           << ",\"fallback_reason\":" << (state.fallbackReason.empty() ? "null" : "\"" + jsonEscape(state.fallbackReason) + "\"")
-           << ",\"degradation_stage\":\"" << jsonEscape(state.degradationStage)
-           << "\",\"empty_valid\":"
-           << (state.degradationStage == "no_subject" ||
-                       state.degradationStage == "background_only"
-                   ? "true"
-                   : "false")
-           << ",\"no_subject\":"
-           << (state.degradationStage == "no_subject" ? "true" : "false")
-           << ",\"compositor\":\"" << jsonEscape(state.compositorBackend)
-           << "\",\"gpu_adapter\":" << (state.gpuAdapter.empty() ? "null" : "\"" + jsonEscape(state.gpuAdapter) + "\"")
-           << ",\"compositor_adapter\":" << (state.compositorAdapter.empty() ? "null" : "\"" + jsonEscape(state.compositorAdapter) + "\"")
-           << ",\"stale_mask_active\":" << (state.staleMaskActive ? "true" : "false")
-           << ",\"model\":\"" << jsonEscape(state.requestedKeyerModel)
-           << "\",\"backend\":\"" << jsonEscape(state.keyerBackend)
-           << "\",\"quality_mode\":\"" << jsonEscape(state.activeQualityMode)
-           << "\",\"performance_mode\":\"" << jsonEscape(state.performanceMode)
-           << "\",\"active_performance_mode\":" << (state.activePerformanceMode.empty() ? "null" : "\"" + jsonEscape(state.activePerformanceMode) + "\"")
-           << ",\"provider\":" << (state.provider.empty() ? "null" : "\"" + jsonEscape(state.provider) + "\"")
-           << ",\"inference_ms\":" << (state.inferenceMs >= 0.0 ? std::to_string(state.inferenceMs) : "null")
-           << ",\"model_hash_ok\":" << nullableJsonBool(state.modelHashOk)
-           << ",\"model_path\":" << (state.modelPath.empty() ? "null" : "\"" + jsonEscape(state.modelPath) + "\"")
-           << ",\"pipeline_mode\":\"" << jsonEscape(state.pipelineMode)
-           << "\",\"keyer_pipeline_mode\":" << (state.keyerPipelineMode.empty() ? "null" : "\"" + jsonEscape(state.keyerPipelineMode) + "\"")
-           << ",\"preview_clients\":" << state.previewClientCount
-           << ",\"vcam_clients\":" << state.vcamClientCount
-           << ",\"vcam_transport_status\":\""
-           << jsonEscape(state.vcamTransport == "shm" && vcamShm != nullptr &&
-                                 !vcamShm->active()
-                             ? "shm_pending"
-                             : state.vcamTransport)
-           << "\""
-           << ",\"program_dirty\":" << (state.programDirty ? "true" : "false")
-           << ",\"graphics_dirty\":" << (state.graphicsDirty ? "true" : "false")
-           << ",\"rendered_frames\":" << state.renderedFrames
-           << ",\"reused_frames\":" << state.reusedFrames
-           << ",\"published_preview_frames\":" << state.publishedPreviewFrames
-           << ",\"written_framebus_frames\":" << state.writtenFramebusFrames
-           << ",\"metrics\":" << keyerMetricsJson(state.keyerMetrics) << "}}";
-    return okResponse(id, result.str());
+    return okResponse(id, keyerGetJson(state, vcamShm));
   }
 
   if (method == "keyer.configure") {
+    // Keying runs up to 1080p: turning it on while the program camera runs
+    // in 4K (portrait from an upright 4K camera) first opens the camera
+    // again at the plan's 1080p, then turns keying on. The picture stands
+    // still for the reopen; a running recording repeats the last frame.
+    bool cameraReopened = false;
+    bool cameraAboveKeyerSize = false;
+    {
+      // Only a camera opened above 1080 lines can need it; this keeps the
+      // device enumeration off every other (idempotent) keyer patch.
+      std::lock_guard<std::mutex> lock(state.mutex);
+      cameraAboveKeyerSize = state.programCameraPlanned &&
+                             state.programCameraPlan.height > 1080u;
+    }
+    if (cameraAboveKeyerSize && hasField(line, "enabled") &&
+        extractBoolField(line, "enabled", false) && camera.isRunning()) {
+      const CameraCapturePlan keyedPlan = planProgramCamera(
+          state, options, camera.listCameras(), camera.activeCameraIndex(), true);
+      bool lowers = false;
+      {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        lowers = state.programCameraPlanned &&
+                 keyedPlan.height < state.programCameraPlan.height;
+      }
+      if (lowers) {
+        CameraCapturePlan runningPlan;
+        {
+          std::lock_guard<std::mutex> lock(state.mutex);
+          runningPlan = state.programCameraPlan;
+        }
+        const std::vector<int> openSet = openCamerasProgramFirst(camera);
+        if (!reopenCameraSetWithPlan(camera, state, openSet, keyedPlan, options.fps)) {
+          // The set could not be opened at 1080p (macOS stops it first).
+          // Keying stays off and the same cameras go back to the size they
+          // ran at; the caller gets an error instead of `ok` over a dark
+          // camera.
+          const std::string reopenError = camera.lastError();
+          const bool restored = reopenCameraSetWithPlan(camera, state, openSet,
+                                                        runningPlan, options.fps);
+          // Not restored: the state says the camera is off (cameraRunning
+          // false), the web app offers to start it again.
+          return errorResponse(
+              id, "camera_reopen_failed",
+              "The camera could not be opened at 1080p for keying" +
+                  std::string(restored ? "; it runs at its former size again"
+                                       : " and is off") +
+                  (reopenError.empty() ? std::string(".") : ": " + reopenError));
+        }
+        cameraReopened = true;
+        emitHelperEvent("{\"type\":\"camera_capture_lowered\",\"reason\":\"keyer\"}");
+      }
+    }
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       const std::string signatureBefore = keyerConfigSignature(state);
@@ -1102,9 +1461,11 @@ std::string handleRpc(const std::string &line,
         markProgramDirty(state);
       }
     }
-    return handleRpc("{\"id\":\"" + id + "\",\"method\":\"keyer.get\"}",
-                     state, camera, screen, previewFrames, recorder, vcamShm,
-                     options, running);
+    // keyer.get plus whether the camera was opened again for keying.
+    std::string body = keyerGetJson(state, vcamShm);
+    body.insert(1u, std::string("\"camera_reopened\":") +
+                        (cameraReopened ? "true" : "false") + ",");
+    return okResponse(id, body);
   }
 
   if (method == "keyer.reset") {

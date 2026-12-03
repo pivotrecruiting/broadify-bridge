@@ -59,6 +59,11 @@ struct MetalComposePlan {
   uint64_t frameIndex = 0;
   const VideoFrame *cameraFrame = nullptr;
   MetalLayerMapping camera;
+  // Camera sampling (cameraSamplingFor): Catmull-Rom instead of bilinear
+  // while the picture is scaled, plus an unsharp mask of this strength
+  // (0 = off) while it is enlarged. Metal only; D3D11 samples bilinear.
+  bool cameraBicubic = false;
+  float cameraSharpen = 0.0f;
   // Keyer mask (R8, stretched over the camera frame); applied in the shader.
   const uint8_t *cameraMask = nullptr;
   uint32_t maskWidth = 0;

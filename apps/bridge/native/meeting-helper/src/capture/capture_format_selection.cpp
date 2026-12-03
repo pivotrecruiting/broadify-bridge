@@ -214,6 +214,39 @@ CaptureFormatSelection selectCaptureFormat(
   return selectNearest(candidates, target, SizeRule::Any);
 }
 
+std::vector<uint32_t> cameraUhdFrameRates(
+    const std::vector<CaptureFormatCandidate> &candidates) {
+  static constexpr uint32_t kProgramFrameRates[] = {25u, 30u, 50u, 60u};
+  std::vector<uint32_t> rates;
+  for (const uint32_t fps : kProgramFrameRates) {
+    const bool delivered = std::any_of(
+        candidates.begin(), candidates.end(),
+        [fps](const CaptureFormatCandidate &candidate) {
+          return candidate.width >= kUhdCaptureWidth &&
+                 candidate.height >= kUhdCaptureHeight &&
+                 containingRange(candidate, static_cast<double>(fps)).match !=
+                     CaptureFormatMatch::None;
+        });
+    if (delivered) {
+      rates.push_back(fps);
+    }
+  }
+  return rates;
+}
+
+bool cameraHasUhdMode(const std::vector<CaptureFormatCandidate> &candidates) {
+  return std::any_of(candidates.begin(), candidates.end(),
+                     [](const CaptureFormatCandidate &candidate) {
+                       return candidate.width >= kUhdCaptureWidth &&
+                              candidate.height >= kUhdCaptureHeight &&
+                              std::any_of(candidate.frameRateRanges.begin(),
+                                          candidate.frameRateRanges.end(),
+                                          [](const CaptureFrameRateRange &range) {
+                                            return range.maxFps > 0.0;
+                                          });
+                     });
+}
+
 const char *captureFormatMatchName(CaptureFormatMatch match) {
   switch (match) {
     case CaptureFormatMatch::Exact:

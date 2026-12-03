@@ -44,8 +44,9 @@ struct ComposeUniforms {
   float frontBiasX;
 
   float frontBiasY;
-  float pad0;
-  float pad1;
+  // Camera sampling: 1 = Catmull-Rom, 0 = bilinear; unsharp-mask strength.
+  float camBicubic;
+  float camSharpen;
   float pad2;
 
   uint32_t mediaPresent;
@@ -112,8 +113,9 @@ struct ComposeUniforms {
   float frontBiasX;
 
   float frontBiasY;
-  float pad0;
-  float pad1;
+  // Camera sampling: 1 = Catmull-Rom, 0 = bilinear; unsharp-mask strength.
+  float camBicubic;
+  float camSharpen;
   float pad2;
 
   uint mediaPresent;
@@ -150,6 +152,52 @@ static float4 sampleLayer(texture2d<float> layer, float2 sourcePx) {
   const float2 dims = float2(layer.get_width(), layer.get_height());
   const float2 uv = (sourcePx + 0.5) / dims;
   return layer.sample(kLayerSampler, uv);
+}
+
+// Catmull-Rom (cubic, a = -0.5) lookup of the camera picture from nine
+// bilinear taps instead of sixteen point reads: the two middle taps of each
+// axis are merged into one bilinear tap at w2 / (w1 + w2). `sourcePx` uses the
+// same convention as sampleLayer (integer = texel center); clamp-to-edge
+// repeats the border texels. The result is clamped (the kernel overshoots).
+static float4 sampleCameraCatmullRom(texture2d<float> layer, float2 sourcePx) {
+  const float2 base = floor(sourcePx);
+  const float2 f = sourcePx - base;
+  const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  const float2 w3 = f * f * (-0.5 + 0.5 * f);
+  const float2 w12 = w1 + w2;
+  const float2 p0 = base - 1.0;
+  const float2 p12 = base + w2 / w12;
+  const float2 p3 = base + 2.0;
+  float4 result = sampleLayer(layer, float2(p0.x, p0.y)) * (w0.x * w0.y);
+  result += sampleLayer(layer, float2(p12.x, p0.y)) * (w12.x * w0.y);
+  result += sampleLayer(layer, float2(p3.x, p0.y)) * (w3.x * w0.y);
+  result += sampleLayer(layer, float2(p0.x, p12.y)) * (w0.x * w12.y);
+  result += sampleLayer(layer, float2(p12.x, p12.y)) * (w12.x * w12.y);
+  result += sampleLayer(layer, float2(p3.x, p12.y)) * (w3.x * w12.y);
+  result += sampleLayer(layer, float2(p0.x, p3.y)) * (w0.x * w3.y);
+  result += sampleLayer(layer, float2(p12.x, p3.y)) * (w12.x * w3.y);
+  result += sampleLayer(layer, float2(p3.x, p3.y)) * (w3.x * w3.y);
+  return clamp(result, 0.0, 1.0);
+}
+
+// Camera picture at `sourcePx`: bilinear (the former path), or Catmull-Rom
+// with an optional unsharp mask in source space (a 3x3 tent blur from four
+// bilinear taps half a texel off the sample point).
+static float4 sampleCamera(constant ComposeUniforms &u, texture2d<float> cameraTex, float2 sourcePx) {
+  if (u.camBicubic == 0.0) {
+    return sampleLayer(cameraTex, sourcePx);
+  }
+  float4 s = sampleCameraCatmullRom(cameraTex, sourcePx);
+  if (u.camSharpen > 0.0) {
+    const float4 blur = 0.25 * (sampleLayer(cameraTex, sourcePx + float2(-0.5, -0.5)) +
+                                sampleLayer(cameraTex, sourcePx + float2(0.5, -0.5)) +
+                                sampleLayer(cameraTex, sourcePx + float2(-0.5, 0.5)) +
+                                sampleLayer(cameraTex, sourcePx + float2(0.5, 0.5)));
+    s = clamp(s + u.camSharpen * (s - blur), 0.0, 1.0);
+  }
+  return s;
 }
 
 // Media (PiP) layer: inverse-homography lookup into the fitted image quad,
@@ -248,8 +296,12 @@ kernel void composeProgram(device uchar4 *output [[buffer(0)]],
     if (u.cameraMirror != 0u) {
       src.x = u.camMirrorConst - src.x;
     }
-    if (src.x >= 0.0 && src.x <= u.camTexWidth - 1.0 && src.y >= 0.0 && src.y <= u.camTexHeight - 1.0) {
-      const float4 s = sampleLayer(cameraTex, src);
+    // The picture spans texel centers 0..n-1 plus half a texel on each side
+    // (clamp-to-edge samples the border texel there). A tighter [0, n-1]
+    // check left the outermost program row/column of an enlarged picture as
+    // background (one dark line at the top and bottom of a 9:16 program).
+    if (src.x >= -0.5 && src.x < u.camTexWidth - 0.5 && src.y >= -0.5 && src.y < u.camTexHeight - 0.5) {
+      const float4 s = sampleCamera(u, cameraTex, src);
       float alpha = s.a;
       if (u.cameraKeyed != 0u) {
         // Keyer mask (stretched over the camera frame) + the same normalize
@@ -447,6 +499,8 @@ bool renderProgramFrameMetal(const MetalComposePlan &plan, std::vector<uint8_t> 
       uniforms.camMirrorConst = plan.camera.mirrorConst;
       uniforms.camTexWidth = static_cast<float>(plan.cameraFrame->width);
       uniforms.camTexHeight = static_cast<float>(plan.cameraFrame->height);
+      uniforms.camBicubic = plan.cameraBicubic ? 1.0f : 0.0f;
+      uniforms.camSharpen = plan.cameraBicubic ? plan.cameraSharpen : 0.0f;
     }
     if (plan.backMapping.present && uploadLayer(ctx.back, plan.backGraphics)) {
       uniforms.backPresent = 1u;

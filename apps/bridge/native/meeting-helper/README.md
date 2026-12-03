@@ -34,9 +34,30 @@ The program canvas is a start parameter (`--width` / `--height` / `--fps`,
 default 1920x1080). With a portrait canvas (`--width 1080 --height 1920`) the
 helper renders a real 1080x1920 program:
 
-- **Capture stays landscape.** Camera modes and screen-capture bounds are
-  requested with `captureRequestSize()` (`common/options.h`), i.e. 1920x1080
-  for a 1080x1920 canvas. The compositor cover-fits the un-keyed camera.
+- **Capture stays landscape.** Screen-capture bounds are requested with
+  `captureRequestSize()` (`common/options.h`), i.e. 1920x1080 for a 1080x1920
+  canvas. Cameras follow `planCameraCapture()` (`capture/camera_capture_plan.h`,
+  ADR-0010 addendum 2026-11-26) at every open (`camera.start`,
+  `camera.reopen`, `camera.open_set`, keying, rotation, Windows stall
+  reopen): landscape programs ask for the program size; a portrait program
+  asks for 1920x1080 from a camera turned by 90/270 (exactly 1080x1920 once
+  turned back) and for 3840x2160 from an upright camera that has 4K at the
+  program rate when `--camera-uhd-portrait-max-fps` allows that rate and
+  keying is off (the 1215x2160 strip is then reduced 0.889x); otherwise
+  1920x1080 with an `upscale_reason`. Turning keying on while the camera runs
+  in 4K reopens it at 1080p first (`camera_capture_lowered`); keying off
+  reopens nothing until `camera.start` with `recapture: true`.
+- **Camera rotation.** `camera.rotation.set { stable_key, rotation }`
+  (0/90/180/270 clockwise) stores the rotation per camera; the pipeline turns
+  each new camera frame right after the copy (`util/frame_rotate.h`, vImage on
+  macOS), before keyer, compositor and every sink. A portrait picture in a
+  landscape program is contained (columns left and right,
+  `cameraFitMode`), everything else is cover-fitted.
+- **Camera scaler.** The Metal compositor samples the camera with Catmull-Rom
+  while the picture is scaled and sharpens lightly (0.2) while it is enlarged
+  beyond 1.05x (`BROADIFY_MEETING_CAMERA_SCALER`, `..._SHARPEN` for tests).
+  `state.get.camera_format` reports `requested_width/height`, `rotation`,
+  `fit`, `scale_factor`, `upscaled` and `upscale_reason`.
 - **The keyed presenter is scaled uniformly by the canvas height**
   (`keyedPresenterHeightFitScale` in `compose/program_geometry.h`) instead of
   per axis: it is never squeezed and, anchored at the bottom, never cropped

@@ -38,6 +38,7 @@ const MeetingRecordingProbeLineSchema = z.object({
         codec: z.enum(MEETING_RECORDING_CODECS),
         name: z.string().max(256),
         vendor: z.string().max(64).optional(),
+        uhd: z.boolean().optional(),
       }),
     )
     .max(64),
@@ -50,6 +51,12 @@ export type MeetingRecordingProbeT = {
     codec: MeetingRecordingCodecT;
     name: string;
     vendor?: string;
+    /**
+     * The encoder takes 3840x2160 with hardware required (macOS: VideoToolbox
+     * builds it for that size). Absent - an older helper, or a platform that
+     * does not check - reads as false.
+     */
+    uhd?: boolean;
   }>;
 };
 

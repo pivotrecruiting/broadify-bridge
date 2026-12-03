@@ -19,7 +19,15 @@ std::string cameraToJson(const CameraInfo &camera) {
       << ",\"is_virtual_camera_candidate\":" << (camera.virtualCandidate ? "true" : "false")
       << ",\"is_continuity_camera_candidate\":" << (camera.continuityCandidate ? "true" : "false")
       << ",\"available\":" << (camera.available ? "true" : "false")
-      << ",\"active\":" << (camera.active ? "true" : "false") << "}";
+      << ",\"active\":" << (camera.active ? "true" : "false");
+  if (camera.uhdFps) {
+    out << ",\"uhd_fps\":[";
+    for (size_t i = 0; i < camera.uhdFps->size(); ++i) {
+      out << (i > 0 ? "," : "") << (*camera.uhdFps)[i];
+    }
+    out << "]";
+  }
+  out << "}";
   return out.str();
 }
 
@@ -47,7 +55,24 @@ std::string cameraCaptureFormatToJson(
       << ",\"height\":" << format->height
       << ",\"fps\":" << format->fps
       << ",\"requested_fps\":" << format->requestedFps
-      << ",\"match\":\"" << jsonEscape(format->match) << "\"}";
+      << ",\"match\":\"" << jsonEscape(format->match) << "\"";
+  if (format->draw) {
+    const CameraCaptureDraw &draw = *format->draw;
+    std::ostringstream scale;
+    scale.setf(std::ios::fixed);
+    scale.precision(3);
+    scale << draw.scaleFactor;
+    out << ",\"requested_width\":" << draw.requestedWidth
+        << ",\"requested_height\":" << draw.requestedHeight
+        << ",\"rotation\":" << draw.rotation
+        << ",\"fit\":\"" << jsonEscape(draw.fit) << "\""
+        << ",\"scale_factor\":" << scale.str()
+        << ",\"upscaled\":" << (draw.upscaled ? "true" : "false")
+        << ",\"upscale_reason\":"
+        << (draw.upscaleReason.empty() ? std::string("null")
+                                       : "\"" + jsonEscape(draw.upscaleReason) + "\"");
+  }
+  out << "}";
   return out.str();
 }
 

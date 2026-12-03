@@ -3114,6 +3114,39 @@ describe("electron-renderer-entry", () => {
     );
   });
 
+  it("meeting bus at 2160p (4K program) draws at scale 1 without supersampling", async () => {
+    // ADR-0010 addendum: 4K meeting planes are drawn at their own size, so
+    // the renderer's work stays about that of a supersampled 1080p plane.
+    const config = {
+      width: 3840,
+      height: 2160,
+      fps: 30,
+      pixelFormat: 1,
+      framebusName: "bfy-meet-gfx-back",
+      framebusSlotCount: 3,
+      framebusSize: 0,
+      backgroundMode: "transparent" as const,
+    };
+    const { writeFrame } = await bootRendererWithLayer(config);
+    const image = makeImage(3840, 2160, 0x33);
+
+    paintHandlers[0]({}, {}, image);
+    await new Promise((r) => setImmediate(r));
+
+    expect(mockBrowserWindow).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 3840, height: 2160 })
+    );
+    expect(mockBrowserWindow).not.toHaveBeenCalledWith(
+      expect.objectContaining({ width: 7680 })
+    );
+    expect(image.resize).not.toHaveBeenCalled();
+    expect(writeFrame.mock.calls.at(-1)?.[0]).toHaveLength(3840 * 2160 * 4);
+    expect(mockPinoInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ renderScale: 1 }),
+      "[GraphicsRenderer] First FrameBus frame written"
+    );
+  });
+
   it("studio 1080p keeps scale 1", async () => {
     const config = {
       width: 1920,

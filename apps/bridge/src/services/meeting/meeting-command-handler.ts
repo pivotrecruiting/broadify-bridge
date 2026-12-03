@@ -3,6 +3,7 @@ import {
   EmptyPayloadSchema,
 } from "../relay-command-schemas.js";
 import {
+  MeetingCameraRotationSetSchema,
   MeetingCameraSelectionSchema,
   MeetingBackgroundImageFetchSchema,
   MeetingBrowserSourceSetSchema,
@@ -65,19 +66,24 @@ import {
 } from "./meeting-graphics-manager.js";
 import { loadFrameBusModule } from "../graphics/framebus/framebus-client.js";
 import type {
+  MeetingCameraRotationSetResultT,
   MeetingProgramFormatT,
   MeetingRecordingCodecT,
   MeetingRecordingUploadConfigureResultT,
 } from "@broadify/protocol";
+import { getMeetingCameraRotationStore } from "./meeting-camera-rotation-store.js";
 import { meetingRecordingContainer } from "./meeting-recording-codecs.js";
 import {
+  MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE,
   MEETING_ENGINE_RESTART_REQUIRED_CODE,
   MEETING_PROGRAM_FORMAT_UNSUPPORTED_CODE,
   MEETING_PROGRAM_PORTRAIT_UNSUPPORTED_CODE,
   MEETING_KEYER_FPS_UNSUPPORTED_CODE,
+  MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE,
   MEETING_RECORDING_CODEC_UNSUPPORTED_CODE,
   checkRequestedRecordingCodec,
   findKeyerFpsExcess,
+  findKeyerResolutionExcess,
   getMeetingCapabilities,
   isPortraitGeometry,
   isSameProgramFormat,
@@ -207,13 +213,36 @@ function resolveMeetingGraphicsPrewarmFormat(
 
 /**
  * Stage the internal content layers are placed on. Landscape keeps the fixed
- * 1920x1080 stage; a portrait program uses the size of its graphics planes.
+ * 1920x1080 stage, also on 4K planes (the layout scales it up, see
+ * `resolveMeetingContentLayout`); a portrait program uses the size of its
+ * graphics planes.
  */
 function resolveMeetingContentStageSize(): MeetingContentStageSizeT {
   if (requestedGraphicsPlaneSize && isPortraitGeometry(requestedGraphicsPlaneSize)) {
     return requestedGraphicsPlaneSize;
   }
   return DEFAULT_MEETING_CONTENT_STAGE_SIZE;
+}
+
+/**
+ * Layout of an internal content layer on planes larger than its stage: the
+ * stage (the layer's 1920x1080 box) scaled by k = plane / stage onto the
+ * plane, k = 2 on 4K planes. The same transform the renderer already draws
+ * 1080p meeting planes with (2x supersampling), so text is as sharp as there.
+ * Undefined - the renderer's identity layout - while the stage fills the
+ * planes (1080p, portrait) or the planes are smaller: nothing changes there.
+ */
+function resolveMeetingContentLayout(
+  stage: MeetingContentStageSizeT,
+): { x: number; y: number; scale: number } | undefined {
+  if (!requestedGraphicsPlaneSize) {
+    return undefined;
+  }
+  const scale = Math.min(
+    requestedGraphicsPlaneSize.width / stage.width,
+    requestedGraphicsPlaneSize.height / stage.height,
+  );
+  return scale > 1 ? { x: 0, y: 0, scale } : undefined;
 }
 
 type ConfigureGraphicsOutputsResultT = {
@@ -463,19 +492,28 @@ async function gateRequestedRecordingCodec(
 
 /**
  * Refusal for a keyer patch that turns keying on while the running program
- * is faster than keying runs (`findKeyerFpsExcess`), null otherwise. Every
- * client reaches the keyer through `meeting_keyer_configure` - web app,
- * Stream Deck key, another tab - so this is the one gate; lowering the
+ * is larger (`findKeyerResolutionExcess`, checked first) or faster
+ * (`findKeyerFpsExcess`) than keying runs, null otherwise. Every client
+ * reaches the keyer through `meeting_keyer_configure` - web app, Stream Deck
+ * key, another tab - so this is the one gate; lowering the resolution or the
  * frame rate needs an engine restart and stays with the web app.
  */
 function gateKeyerEnable(patch: { enabled?: boolean }): MeetingCommandResultT | null {
   if (patch.enabled !== true) {
     return null;
   }
-  const excess = findKeyerFpsExcess(
-    meetingHelperManager.getProgramFormat(),
-    getMeetingCapabilities().program_formats,
-  );
+  const programFormat = meetingHelperManager.getProgramFormat();
+  const limits = getMeetingCapabilities().program_formats;
+  const resolutionExcess = findKeyerResolutionExcess(programFormat, limits);
+  if (resolutionExcess) {
+    return {
+      success: false,
+      error: `Keying runs at up to ${resolutionExcess.keyer_max_height} lines; the meeting program has ${resolutionExcess.program_height}.`,
+      errorCode: MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE,
+      data: resolutionExcess,
+    };
+  }
+  const excess = findKeyerFpsExcess(programFormat, limits);
   if (!excess) {
     return null;
   }
@@ -504,6 +542,27 @@ async function listCamerasWithPermissionGate(): Promise<unknown> {
     );
   }
   return client.listCameras();
+}
+
+/**
+ * The helper's camera list with the rotation the bridge stores for each
+ * camera (ADR-0010 addendum 2026-11-26): `rotation` 0/90/180/270 on every
+ * entry with a `stable_key`. Anything else passes through unchanged.
+ */
+function withStoredCameraRotations(cameras: unknown): unknown {
+  if (!Array.isArray(cameras)) {
+    return cameras;
+  }
+  const store = getMeetingCameraRotationStore();
+  return cameras.map((camera: unknown) => {
+    if (!camera || typeof camera !== "object") {
+      return camera;
+    }
+    const stableKey = (camera as Record<string, unknown>).stable_key;
+    return typeof stableKey === "string" && stableKey.length > 0
+      ? { ...(camera as Record<string, unknown>), rotation: store.get(stableKey) }
+      : camera;
+  });
 }
 
 function clearMeetingGraphicsFrameBus(
@@ -741,7 +800,54 @@ export async function handleMeetingCommand(
     }
 
     case "meeting_camera_list": {
-      return runMeetingRpc(() => listCamerasWithPermissionGate());
+      return runMeetingRpc(async () =>
+        withStoredCameraRotations(await listCamerasWithPermissionGate()),
+      );
+    }
+
+    case "meeting_camera_rotation_set": {
+      const { stable_key, rotation } = parseRelayPayload(
+        MeetingCameraRotationSetSchema,
+        payload ?? {},
+        "Invalid payload for meeting_camera_rotation_set",
+      );
+      if (getMeetingCapabilities().camera_rotation !== true) {
+        return {
+          success: false,
+          error: "Camera rotation is not supported by this bridge on this platform.",
+          errorCode: MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE,
+        };
+      }
+      // Stored first: the bridge replays it into every helper it starts, so
+      // it also holds without a running engine and after a crash restart.
+      await getMeetingCameraRotationStore().set(stable_key, rotation);
+      const client = meetingHelperManager.getClient();
+      if (!client || !meetingHelperManager.isRunning()) {
+        const pending: MeetingCameraRotationSetResultT = {
+          stable_key,
+          rotation,
+          applied: false,
+          reopened: false,
+        };
+        return { success: true, data: pending };
+      }
+      const result = await runMeetingRpc(() =>
+        client.cameraRotationSet({ stable_key, rotation }),
+      );
+      // Also on an error: the helper takes the rotation before it reopens
+      // the camera, so a failed reopen (`camera_reopen_failed`) leaves the
+      // rotation applied and the camera possibly off; every client reads it.
+      meetingHelperManager.requestStatusPublish("camera_rotation_set");
+      if (!result.success) {
+        return result;
+      }
+      const applied: MeetingCameraRotationSetResultT = {
+        stable_key,
+        rotation,
+        applied: true,
+        reopened: (result.data as Record<string, unknown> | undefined)?.reopened === true,
+      };
+      return { success: true, data: applied };
     }
 
     case "meeting_camera_select": {
@@ -1095,6 +1201,8 @@ export async function handleMeetingCommand(
         return { success: false, error: "Bridge server port is unavailable." };
       }
       const videoUrl = `http://127.0.0.1:${serverPort}/meeting/media/assets/${asset.assetId}/video`;
+      const videoStage = resolveMeetingContentStageSize();
+      const videoLayout = resolveMeetingContentLayout(videoStage);
       const html = buildVideoLayerHtml(
         videoUrl,
         {
@@ -1108,13 +1216,14 @@ export async function handleMeetingCommand(
           rotationY: data.rotation_y,
         },
         { muted: data.muted, loop: data.loop },
-        resolveMeetingContentStageSize(),
+        videoStage,
       );
       await meetingBackGraphicsManager.sendInternalLayer({
         layerId: MEETING_CONTENT_VIDEO_LAYER_ID,
         category: "slides",
         html,
         zIndex: 10,
+        ...(videoLayout ? { layout: videoLayout } : {}),
       });
       meetingContentSourceState.setVideo({
         ...data,
@@ -1148,6 +1257,8 @@ export async function handleMeetingCommand(
         };
       }
       // Browser-source URLs must never be interpolated into logs or errors.
+      const browserStage = resolveMeetingContentStageSize();
+      const browserLayout = resolveMeetingContentLayout(browserStage);
       const html = buildBrowserSourceLayerHtml(
         validatedUrl,
         {
@@ -1160,13 +1271,14 @@ export async function handleMeetingCommand(
           rotationX: data.rotation_x,
           rotationY: data.rotation_y,
         },
-        resolveMeetingContentStageSize(),
+        browserStage,
       );
       await meetingBackGraphicsManager.sendInternalLayer({
         layerId: MEETING_BROWSER_SOURCE_LAYER_ID,
         category: "slides",
         html,
         zIndex: 11,
+        ...(browserLayout ? { layout: browserLayout } : {}),
       });
       meetingContentSourceState.setBrowser(validatedUrl, data);
       meetingHelperManager.requestStatusPublish("browser_source_set");

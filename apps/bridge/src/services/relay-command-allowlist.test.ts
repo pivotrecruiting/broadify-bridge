@@ -21,6 +21,7 @@ describe("relay-command-allowlist", () => {
       expect(RELAY_COMMAND_ALLOWLIST).toContain("canon_xc_recall_preset");
       expect(RELAY_COMMAND_ALLOWLIST).toContain("mode_activate");
       expect(RELAY_COMMAND_ALLOWLIST).toContain("meeting_recording_upload_configure");
+      expect(RELAY_COMMAND_ALLOWLIST).toContain("meeting_camera_rotation_set");
     });
 
     it("is readonly tuple", () => {
