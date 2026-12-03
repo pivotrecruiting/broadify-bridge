@@ -102,7 +102,8 @@ export type GraphicsProgramFormatMismatchDataT = {
 Regeln:
 
 - Geprüft in `command-router.ts`, Fall `graphics_send`, **vor** `sendLayer`, nur für Meeting-Ebenen
-  (`isMeetingGraphicsLayerPayload`). Neue reine Funktion `findMeetingGraphicsFormatMismatch(payload, program)` in
+  (`isMeetingLayerId` in `services/graphics/meeting-layer-id.ts`; beim Entwurf noch `isMeetingGraphicsLayerPayload`).
+  Neue reine Funktion `findMeetingGraphicsFormatMismatch(payload, program)` in
   `services/meeting/meeting-graphics-format-guard.ts`, Konstante `GRAPHICS_PROGRAM_FORMAT_MISMATCH_CODE`.
 - Maßstab ist `meetingHelperManager.getProgramFormat()`: derselbe Wert, den `meeting_get_state` als `program_format`
   meldet und den die Web-App zum Rechnen nimmt. Nicht `outputConfig.format` der Ebene: Während eines Neustarts werden

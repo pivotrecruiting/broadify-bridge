@@ -6,6 +6,9 @@ Review-Befunde vom 2026-11-24 und was daraus wurde: Abschnitt 12.
 Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
 Basis: der Stapel Fähigkeiten → Codecs → 50/60 fps → Aufnahme-Upload (ADR-0010, ADR-0011). Gegenstück in der Web-App:
 `docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
+Nachtrag 2026-12: Conference ist aus der Bridge entfernt (`feature/remove-conference-service`). Was dieser Entwurf über
+Conference sagt (Ziele, Abschnitt 2, Abschnitt 12), ist Geschichte; die Bridge-Prüfung `conference_display_start`
+gibt es nicht mehr.
 Folgeentwurf (2026-11-26): `meeting-portrait-camera-design.md` – 4K-Kamerabild für ein 9:16-Programm, Kameradrehung,
 Skalierer, Grafik-Formatwächter; er ersetzt die bekannte Grenze „alter Tab an einem 4K-Programm" (Abschnitt 2.7) zum
 Teil (Ebenengröße).
@@ -445,7 +448,7 @@ Zwei Reviews (Web-App und Bridge) ohne Blocker. Umgesetzt, jeweils mit Test:
   Grenze für Verwürfe, jede Stelle in der Datei.
 - **Encoder-Stufe** im Writer-Test geprüft (H.264 High 5.1, HEVC Main 5.2 bei 4K30).
 - **`preview_downscale_ms`** blieb nach dem Ende der Vorschau stehen: jetzt -1.
-- **Conference-Anzeige bei 4K** wird von der Bridge abgelehnt.
+- **Conference-Anzeige bei 4K** wurde von der Bridge abgelehnt (entfallen mit dem Entfernen von Conference, 2026-12).
 
 Nicht umgesetzt, mit Grund:
 
