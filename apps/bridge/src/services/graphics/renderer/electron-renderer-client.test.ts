@@ -126,16 +126,20 @@ function attachMockSocketErrorHandler(socket: net.Socket): void {
   });
 }
 
-async function initializeClientWithHandshake(): Promise<ElectronRendererClient> {
-  return initializeClientWithCustomHello((token) =>
-    encodeIpcPacket({ type: "hello", token })
+async function initializeClientWithHandshake(
+  createClient?: () => ElectronRendererClient
+): Promise<ElectronRendererClient> {
+  return initializeClientWithCustomHello(
+    (token) => encodeIpcPacket({ type: "hello", token }),
+    createClient
   );
 }
 
 async function initializeClientWithCustomHello(
-  buildHelloPacket: (token: string) => Buffer
+  buildHelloPacket: (token: string) => Buffer,
+  createClient: () => ElectronRendererClient = () => new ElectronRendererClient()
 ): Promise<ElectronRendererClient> {
-  const client = new ElectronRendererClient();
+  const client = createClient();
   mockSpawn.mockImplementation((_cmd: string, _args: string[], opts: { env?: Record<string, string> }) => {
     const child = createMockChild();
     const env = opts?.env || {};
@@ -283,6 +287,133 @@ describe("ElectronRendererClient", () => {
         (mockChild as { signalCode: NodeJS.Signals | null }).signalCode = null;
       }
       await c.shutdown();
+    });
+
+    describe("spawn env", () => {
+      const FRAMEBUS_ENV_KEYS = [
+        "BRIDGE_FRAMEBUS_NAME",
+        "BRIDGE_FRAMEBUS_SLOT_COUNT",
+        "BRIDGE_FRAMEBUS_PIXEL_FORMAT",
+      ] as const;
+      const MEETING_SPAWN_ENV = {
+        BRIDGE_FRAMEBUS_NAME: "bfy-meet-gfx-back",
+        BRIDGE_FRAMEBUS_SLOT_COUNT: "3",
+        BRIDGE_FRAMEBUS_PIXEL_FORMAT: "1",
+      };
+      const STUDIO_PROCESS_ENV = {
+        BRIDGE_FRAMEBUS_NAME: "broadify-framebus-studio",
+        BRIDGE_FRAMEBUS_SLOT_COUNT: "4",
+        BRIDGE_FRAMEBUS_PIXEL_FORMAT: "1",
+      };
+      let savedEnv: Record<string, string | undefined>;
+
+      const readProcessFrameBusEnv = (): Record<string, string | undefined> =>
+        Object.fromEntries(FRAMEBUS_ENV_KEYS.map((key) => [key, process.env[key]]));
+      const spawnedEnv = (call: number): Record<string, string> =>
+        (mockSpawn.mock.calls[call]?.[2] as { env: Record<string, string> }).env;
+      const shutdownAfterCleanExit = async (c: ElectronRendererClient) => {
+        clientSocket?.destroy();
+        clientSocket = null;
+        const mockChild = mockSpawn.mock.results[mockSpawn.mock.results.length - 1]?.value;
+        if (mockChild) {
+          (mockChild as { exitCode: number | null }).exitCode = 0;
+          (mockChild as { signalCode: NodeJS.Signals | null }).signalCode = null;
+        }
+        await c.shutdown();
+      };
+
+      beforeEach(() => {
+        savedEnv = readProcessFrameBusEnv();
+        Object.assign(process.env, STUDIO_PROCESS_ENV);
+      });
+
+      afterEach(() => {
+        for (const key of FRAMEBUS_ENV_KEYS) {
+          if (savedEnv[key] === undefined) {
+            delete process.env[key];
+          } else {
+            process.env[key] = savedEnv[key];
+          }
+        }
+      });
+
+      it("passes its spawn env to the child on top of the inherited env and leaves process.env untouched", async () => {
+        const c = await initializeClientWithHandshake(
+          () => new ElectronRendererClient({ spawnEnv: MEETING_SPAWN_ENV })
+        );
+
+        expect(spawnedEnv(0)).toMatchObject(MEETING_SPAWN_ENV);
+        expect(readProcessFrameBusEnv()).toEqual(STUDIO_PROCESS_ENV);
+        // The rest of the env is still inherited, and the entries the client
+        // owns itself (IPC handshake) are not up for override.
+        expect(spawnedEnv(0).PATH).toBe(process.env.PATH);
+        expect(spawnedEnv(0).BRIDGE_GRAPHICS_IPC_TOKEN).toBe(MOCK_TOKEN);
+        expect(spawnedEnv(0).BRIDGE_PARENT_PID).toBe(String(process.pid));
+        await shutdownAfterCleanExit(c);
+      });
+
+      it("keeps the client's own IPC entries when the spawn env names them", async () => {
+        const c = await initializeClientWithHandshake(
+          () =>
+            new ElectronRendererClient({
+              spawnEnv: {
+                ...MEETING_SPAWN_ENV,
+                BRIDGE_GRAPHICS_IPC_TOKEN: "not-the-token",
+                BRIDGE_PARENT_PID: "1",
+              },
+            })
+        );
+
+        expect(spawnedEnv(0).BRIDGE_GRAPHICS_IPC_TOKEN).toBe(MOCK_TOKEN);
+        expect(spawnedEnv(0).BRIDGE_PARENT_PID).toBe(String(process.pid));
+        await shutdownAfterCleanExit(c);
+      });
+
+      it("spawns with the inherited env exactly as before when built without a spawn env", async () => {
+        const c = await initializeClientWithHandshake();
+
+        const env = spawnedEnv(0);
+        const clientOwnedKeys = [
+          "BRIDGE_PARENT_PID",
+          "BRIDGE_GRAPHICS_USER_DATA_DIR",
+          "BRIDGE_GRAPHICS_IPC_PORT",
+          "BRIDGE_GRAPHICS_IPC_TOKEN",
+        ];
+        const inherited = Object.fromEntries(
+          Object.entries(env).filter(([key]) => !clientOwnedKeys.includes(key))
+        );
+        const expected = { ...process.env };
+        delete expected.ELECTRON_RUN_AS_NODE;
+        for (const key of clientOwnedKeys) {
+          delete expected[key];
+        }
+        expect(inherited).toEqual(expected);
+        expect(env).toMatchObject(STUDIO_PROCESS_ENV);
+        await shutdownAfterCleanExit(c);
+      });
+
+      it("applies the spawn env again when it respawns the renderer after a crash", async () => {
+        const c = await initializeClientWithHandshake(
+          () => new ElectronRendererClient({ spawnEnv: MEETING_SPAWN_ENV })
+        );
+        // The Studio manager moved its bus in the meantime: the respawn must
+        // still pin the child to this client's bus, not to the ambient one.
+        process.env.BRIDGE_FRAMEBUS_NAME = "broadify-framebus-other";
+
+        mockSpawn.mock.results[0]?.value.emit("exit", 1, "SIGABRT");
+        const deadline = Date.now() + 1000;
+        while (mockSpawn.mock.calls.length < 2 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        expect(mockSpawn).toHaveBeenCalledTimes(2);
+        expect(spawnedEnv(1)).toMatchObject(MEETING_SPAWN_ENV);
+        expect(process.env.BRIDGE_FRAMEBUS_NAME).toBe("broadify-framebus-other");
+        while (c.getLifecycleState() !== "ready" && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await shutdownAfterCleanExit(c);
+      });
     });
   });
 

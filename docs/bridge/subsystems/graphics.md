@@ -50,6 +50,37 @@ sequenceDiagram
   OA->>H: output via helper
 ```
 
+## Drei Manager, kein gemeinsamer Prozesszustand
+Die Klasse `GraphicsManager` läuft dreimal im Bridge-Prozess: der
+Studio-Singleton (`graphicsManager`) und die beiden Meeting-Planes
+(`meetingBackGraphicsManager`, `meetingFrontGraphicsManager` in
+`meeting/meeting-graphics-manager.ts`). Studio und Meeting laufen gleichzeitig;
+kein Manager darf Zustand eines anderen verändern.
+
+- **Browser-Input-Runtime:** Jeder Manager hat seine eigene
+  `BrowserInputRuntime`-Instanz. Nur der Studio-Singleton bekommt die geteilte
+  Instanz `browserInputRuntime`, die die Route `/graphics/browser-input*` für
+  vMix ausliefert. Die Runtime einer Meeting-Plane steht nie auf
+  `browser_input`, bleibt also leer und wird von niemandem gelesen. Vorher
+  teilten sich alle drei Manager die eine Instanz: jedes `configureOutputs`
+  und jedes `shutdown` einer Meeting-Plane (auch der Pre-Warm bei
+  `meeting_engine_start`) leerte die Studio-Ebenen der vMix-Seite und setzte
+  `browserInput` im Studio-Status auf `null`.
+- **FrameBus-Env:** Die `BRIDGE_FRAMEBUS_*`-Variablen gehören dem
+  Studio-Singleton. Die Meeting-Planes geben ihren festen Bus beim Spawn an
+  ihren eigenen Renderer weiter, ohne `process.env` zu schreiben. Details:
+  `docs/bridge/architecture/graphics-realtime-framebus.md`.
+- **Relay-Lane:** `graphics_send`, `graphics_update_values`,
+  `graphics_update_layout` und `graphics_remove` für eine Meeting-Ebene laufen
+  in der Lane `meeting.graphics` (die Lane der Meeting-Planes), alle anderen `graphics_*`-Commands in der
+  Lane `graphics`. Details: `docs/bridge/features/graphics-commands.md`.
+
+Ob eine Ebene eine Meeting-Ebene ist, entscheidet genau eine Stelle:
+`isMeetingLayerId` (`graphics/meeting-layer-id.ts`, `layerId` beginnt mit
+`meeting-`). Command-Router (Wahl des Managers), Layer-Service (keine
+Ein-Ebene-pro-Kategorie-Regel für Meeting-Ebenen) und Relay-Policy (Lane)
+nutzen dieselbe Funktion.
+
 ## Preset-Ownership vs. reporting-only (`presetId` vs. `reportPresetId`)
 - `presetId` ist **exklusiv/ownership**: löst `prepareBeforeRender` → `removeLayersNotInPreset` aus (fegt konkurrierende Nicht-`backgrounds`-Ebenen) und setzt das aktive Preset inkl. Timer. Für Studio-Presets (ein Preset ersetzt das andere).
 - `reportPresetId` ist **reporting-only**: erscheint in `graphics_status.activePresets` (Badge-Sync über Steuer-Clients), berührt aber **nie** den Ownership-Pfad. Für **additive** Meeting-Presets, die mit der Content-Ebene und über Kategorien hinweg koexistieren. Meeting sendet `reportPresetId`, nie `presetId`.
@@ -236,6 +267,9 @@ Device-Change-Events.
 - `apps/bridge/src/services/graphics/graphics-manager.ts`
 - `apps/bridge/src/services/graphics/graphics-output-transition-service.ts`
 - `apps/bridge/src/services/graphics/graphics-schemas.ts`
+- `apps/bridge/src/services/graphics/meeting-layer-id.ts`
+- `apps/bridge/src/services/graphics/browser-input-runtime.ts`
+- `apps/bridge/src/services/meeting/meeting-graphics-manager.ts`
 - `apps/bridge/src/services/graphics/template-sanitizer.ts`
 - `apps/bridge/src/services/graphics/asset-registry.ts`
 - `apps/bridge/src/services/graphics/renderer/*`

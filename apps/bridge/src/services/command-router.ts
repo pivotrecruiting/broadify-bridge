@@ -24,9 +24,9 @@ import {
   handleMeetingCommand,
   isMeetingCommand,
 } from "./meeting/meeting-command-handler.js";
+import { isMeetingLayerId } from "./graphics/meeting-layer-id.js";
 import {
   forgetMeetingGraphicsPlane,
-  isMeetingGraphicsLayerPayload,
   meetingBackGraphicsManager,
   meetingFrontGraphicsManager,
   rememberMeetingGraphicsPlane,
@@ -442,7 +442,7 @@ export class CommandRouter {
           }
 
           // Graphics payloads are validated inside GraphicsManager via Zod schemas.
-          const isMeetingLayer = isMeetingGraphicsLayerPayload(payload);
+          const isMeetingLayer = isMeetingLayerId(payload.layerId);
           const targetGraphicsManager = isMeetingLayer
             ? resolveMeetingGraphicsManager(payload)
             : graphicsManager;
@@ -473,7 +473,7 @@ export class CommandRouter {
           }
 
           // Graphics payloads are validated inside GraphicsManager via Zod schemas.
-          const targetGraphicsManager = isMeetingGraphicsLayerPayload(payload)
+          const targetGraphicsManager = isMeetingLayerId(payload.layerId)
             ? resolveMeetingGraphicsManager(payload)
             : graphicsManager;
           await targetGraphicsManager.updateValues(payload);
@@ -492,7 +492,7 @@ export class CommandRouter {
           }
 
           // Graphics payloads are validated inside GraphicsManager via Zod schemas.
-          const targetGraphicsManager = isMeetingGraphicsLayerPayload(payload)
+          const targetGraphicsManager = isMeetingLayerId(payload.layerId)
             ? resolveMeetingGraphicsManager(payload)
             : graphicsManager;
           await targetGraphicsManager.updateLayout(payload);
@@ -511,7 +511,7 @@ export class CommandRouter {
           }
 
           // Graphics payloads are validated inside GraphicsManager via Zod schemas.
-          const isMeetingLayer = isMeetingGraphicsLayerPayload(payload);
+          const isMeetingLayer = isMeetingLayerId(payload.layerId);
           const targetGraphicsManager = isMeetingLayer
             ? resolveMeetingGraphicsManager(payload)
             : graphicsManager;

@@ -159,9 +159,13 @@ function requireClient(): MeetingHelperClient {
  * the first call — which is why meeting_engine_start pre-warms this.
  *
  * Calls are strictly serialized through a queue: the pre-warm and the web
- * app command can otherwise run concurrently, and both mutate the global
- * BRIDGE_FRAMEBUS_* env vars that the renderers read on spawn — a race would
- * point a renderer at the wrong FrameBus.
+ * app command can otherwise run concurrently and cold-start or reconfigure
+ * the same two renderers at once, and the idempotence key below is only
+ * valid when one run finishes before the next one reads it.
+ *
+ * Nothing here touches process.env: each plane manager hands its fixed bus
+ * to its own renderer child at spawn (frameBusOverrides), so the
+ * BRIDGE_FRAMEBUS_* env stays the Studio manager's for the whole run.
  */
 let lastConfiguredGraphicsOutputsKey: string | null = null;
 let pendingGraphicsOutputsKey: string | null = null;
@@ -213,40 +217,6 @@ type ConfigureGraphicsOutputsResultT = {
   alreadySatisfiedOrPending: boolean;
 };
 
-type MeetingGraphicsFrameBusEnvSnapshotT = {
-  name: string | undefined;
-  slotCount: string | undefined;
-  pixelFormat: string | undefined;
-};
-
-function snapshotMeetingGraphicsFrameBusEnv(): MeetingGraphicsFrameBusEnvSnapshotT {
-  return {
-    name: process.env.BRIDGE_FRAMEBUS_NAME,
-    slotCount: process.env.BRIDGE_FRAMEBUS_SLOT_COUNT,
-    pixelFormat: process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT,
-  };
-}
-
-function restoreMeetingGraphicsFrameBusEnv(
-  snapshot: MeetingGraphicsFrameBusEnvSnapshotT,
-): void {
-  if (snapshot.name === undefined) {
-    delete process.env.BRIDGE_FRAMEBUS_NAME;
-  } else {
-    process.env.BRIDGE_FRAMEBUS_NAME = snapshot.name;
-  }
-  if (snapshot.slotCount === undefined) {
-    delete process.env.BRIDGE_FRAMEBUS_SLOT_COUNT;
-  } else {
-    process.env.BRIDGE_FRAMEBUS_SLOT_COUNT = snapshot.slotCount;
-  }
-  if (snapshot.pixelFormat === undefined) {
-    delete process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT;
-  } else {
-    process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT = snapshot.pixelFormat;
-  }
-}
-
 function configureMeetingGraphicsOutputs(
   width: number,
   height: number,
@@ -261,43 +231,21 @@ function configureMeetingGraphicsOutputs(
     if (lastConfiguredGraphicsOutputsKey === configKey) {
       return;
     }
-    const frameBusEnvSnapshot = snapshotMeetingGraphicsFrameBusEnv();
-    try {
-      // Meeting managers own fixed names through constructor overrides and do
-      // not publish them to process env. These temporary env values are only
-      // for meeting renderer process spawn and must be restored afterwards.
-      process.env.BRIDGE_FRAMEBUS_NAME = MEETING_GRAPHICS_BACK_FRAMEBUS_NAME;
-      process.env.BRIDGE_FRAMEBUS_SLOT_COUNT = String(
-        MEETING_GRAPHICS_SLOT_COUNT,
-      );
-      process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT = String(
-        MEETING_GRAPHICS_PIXEL_FORMAT,
-      );
-      await meetingBackGraphicsManager.configureOutputs({
-        outputKey: "framebus",
-        targets: {},
-        format: { width, height, fps },
-        range: "full",
-        colorspace: "rec709",
-      });
-      process.env.BRIDGE_FRAMEBUS_NAME = MEETING_GRAPHICS_FRONT_FRAMEBUS_NAME;
-      process.env.BRIDGE_FRAMEBUS_SLOT_COUNT = String(
-        MEETING_GRAPHICS_SLOT_COUNT,
-      );
-      process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT = String(
-        MEETING_GRAPHICS_PIXEL_FORMAT,
-      );
-      await meetingFrontGraphicsManager.configureOutputs({
-        outputKey: "framebus",
-        targets: {},
-        format: { width, height, fps },
-        range: "full",
-        colorspace: "rec709",
-      });
-      lastConfiguredGraphicsOutputsKey = configKey;
-    } finally {
-      restoreMeetingGraphicsFrameBusEnv(frameBusEnvSnapshot);
-    }
+    await meetingBackGraphicsManager.configureOutputs({
+      outputKey: "framebus",
+      targets: {},
+      format: { width, height, fps },
+      range: "full",
+      colorspace: "rec709",
+    });
+    await meetingFrontGraphicsManager.configureOutputs({
+      outputKey: "framebus",
+      targets: {},
+      format: { width, height, fps },
+      range: "full",
+      colorspace: "rec709",
+    });
+    lastConfiguredGraphicsOutputsKey = configKey;
   });
   // Keep the queue alive even if this run fails; the failure still surfaces
   // to the caller through `completion`.

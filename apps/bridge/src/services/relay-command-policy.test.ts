@@ -2,6 +2,7 @@ import { RELAY_COMMAND_ALLOWLIST } from "./relay-command-allowlist.js";
 import {
   getRelayCommandPolicies,
   getRelayCommandPolicy,
+  resolveRelayCommandLane,
 } from "./relay-command-policy.js";
 
 describe("relay-command-policy", () => {
@@ -158,5 +159,105 @@ describe("relay-command-policy", () => {
         responseMode: "sync",
       }),
     );
+  });
+
+  describe("resolveRelayCommandLane", () => {
+    const MEETING_LAYER_PAYLOAD = { layerId: "meeting-preset-1-lower-third" };
+    const STUDIO_LAYER_PAYLOAD = { layerId: "lower-third-1" };
+    const LAYER_COMMANDS = [
+      "graphics_send",
+      "graphics_update_values",
+      "graphics_update_layout",
+      "graphics_remove",
+    ] as const;
+
+    it.each(LAYER_COMMANDS)(
+      "runs %s for a meeting layer in the lane of the meeting planes",
+      (command) => {
+        expect(
+          resolveRelayCommandLane(
+            getRelayCommandPolicy(command),
+            MEETING_LAYER_PAYLOAD,
+          ),
+        ).toBe("meeting.graphics");
+      },
+    );
+
+    it("shares that lane with the configure of the meeting planes, as a Studio layer shares the lane of the Studio output configure", () => {
+      expect(
+        getRelayCommandPolicy("meeting_graphics_configure_outputs").concurrencyKey,
+      ).toBe(
+        resolveRelayCommandLane(
+          getRelayCommandPolicy("graphics_send"),
+          MEETING_LAYER_PAYLOAD,
+        ),
+      );
+      expect(getRelayCommandPolicy("graphics_configure_outputs").concurrencyKey).toBe(
+        resolveRelayCommandLane(
+          getRelayCommandPolicy("graphics_send"),
+          STUDIO_LAYER_PAYLOAD,
+        ),
+      );
+    });
+
+    it.each(LAYER_COMMANDS)(
+      "keeps %s for a Studio layer in the graphics lane",
+      (command) => {
+        const policy = getRelayCommandPolicy(command);
+        expect(policy.concurrencyKey).toBe("graphics");
+        expect(resolveRelayCommandLane(policy, STUDIO_LAYER_PAYLOAD)).toBe(
+          "graphics",
+        );
+        expect(resolveRelayCommandLane(policy, {})).toBe("graphics");
+        expect(resolveRelayCommandLane(policy, undefined)).toBe("graphics");
+        expect(resolveRelayCommandLane(policy, { layerId: 7 })).toBe("graphics");
+      },
+    );
+
+    it("keeps every other command in its policy lane, whatever the payload says", () => {
+      for (const policy of getRelayCommandPolicies()) {
+        if ((LAYER_COMMANDS as readonly string[]).includes(policy.command)) {
+          continue;
+        }
+        expect(resolveRelayCommandLane(policy, MEETING_LAYER_PAYLOAD)).toBe(
+          policy.concurrencyKey,
+        );
+        expect(resolveRelayCommandLane(policy, undefined)).toBe(
+          policy.concurrencyKey,
+        );
+      }
+      // The Studio-only graphics commands named explicitly: they act on the
+      // Studio manager even when a payload carries a meeting-looking layer id.
+      for (const command of [
+        "graphics_configure_outputs",
+        "graphics_test_pattern",
+        "graphics_remove_preset",
+      ] as const) {
+        expect(
+          resolveRelayCommandLane(
+            getRelayCommandPolicy(command),
+            MEETING_LAYER_PAYLOAD,
+          ),
+        ).toBe("graphics");
+      }
+    });
+
+    it("leaves timeouts, SLA and replay policy of the layer commands untouched", () => {
+      for (const command of LAYER_COMMANDS) {
+        expect(getRelayCommandPolicy(command)).toEqual({
+          command,
+          executionMode: "side_effect",
+          timeoutClass: "graphics",
+          relayTimeoutMs: 20_000,
+          bridgeLocalSlaMs: 16_000,
+          replayable: true,
+          concurrencyKey: "graphics",
+          invalidates: ["graphics"],
+          replayPolicy: "same_request_id_only",
+          responseMode: "sync",
+          resourceConflictPolicy: "queue",
+        });
+      }
+    });
   });
 });

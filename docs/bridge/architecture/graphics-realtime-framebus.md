@@ -31,10 +31,26 @@ einen Meeting-Bus zeigt.
 Nur der Studio-Singleton besitzt die prozessweiten `BRIDGE_FRAMEBUS_*`-Variablen
 und schreibt sie für Studio-Output-Helper. Meeting-Planes nutzen feste
 FrameBus-Overrides (`bfy-meet-gfx-back` und `bfy-meet-gfx-front`) und schreiben
-diese Namen nicht in die Prozess-Env. Der Meeting-Command-Pfad darf Env-Werte
-temporär für den Renderer-Spawn setzen, stellt sie danach aber exakt wieder her.
-Diese Trennung verhindert den 0.27.2-Vorfall, bei dem ein Studio-Reconfigure
-während eines Meetings den Meeting-Front-Bus aus der Env übernommen und die
+diese Namen nie in die Prozess-Env, auch nicht vorübergehend.
+
+Die Bus-Identität einer Meeting-Plane reist mit dem Spawn ihres Renderers:
+`buildFrameBusSpawnEnv` (`framebus-config.ts`) macht aus den Overrides die
+Einträge `BRIDGE_FRAMEBUS_NAME`, `BRIDGE_FRAMEBUS_SLOT_COUNT` und
+`BRIDGE_FRAMEBUS_PIXEL_FORMAT`, der `GraphicsManager` gibt sie seinem
+`ElectronRendererClient` mit (`spawnEnv`), und der legt sie bei jedem Spawn
+(Kaltstart und Recovery-Respawn) über die geerbte Env des Kindprozesses. Ein
+Manager ohne Overrides (Studio) übergibt nichts; sein Renderer erbt die
+Prozess-Env unverändert.
+
+Vorher schrieb `meeting_graphics_configure_outputs` (und der Pre-Warm bei
+`meeting_engine_start`) die Meeting-Werte für die Dauer der Renderer-Kaltstarts
+in `process.env` und stellte danach einen Snapshot wieder her. In diesem
+Fenster von mehreren Sekunden konnte ein erster Studio-Output-Apply
+(`mode_activate` neben `meeting_engine_start`, verschiedene Relay-Lanes) einen
+Meeting-Busnamen als eigenen übernehmen oder einen Output-Helper damit starten.
+Der Pfad schreibt die Env jetzt nicht mehr. Zusammen mit der Präzedenz oben
+verhindert das auch den 0.27.2-Vorfall, bei dem ein Studio-Reconfigure während
+eines Meetings den Meeting-Front-Bus aus der Env übernommen und die
 Meeting-Region neu angelegt hat.
 
 ## Minimaler Header (Vorschlag)

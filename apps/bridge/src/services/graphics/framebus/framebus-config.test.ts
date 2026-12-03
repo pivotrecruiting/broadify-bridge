@@ -1,5 +1,6 @@
 import {
   buildFrameBusConfig,
+  buildFrameBusSpawnEnv,
   applyFrameBusEnv,
   clearFrameBusEnv,
   type FrameBusConfigT,
@@ -246,6 +247,45 @@ describe("framebus-config", () => {
       clearFrameBusEnv();
       expect(process.env.BRIDGE_FRAMEBUS_NAME).toBeUndefined();
       expect(process.env.BRIDGE_FRAME_WIDTH).toBeUndefined();
+    });
+  });
+
+  describe("buildFrameBusSpawnEnv", () => {
+    it("turns per-manager overrides into the renderer spawn env", () => {
+      expect(
+        buildFrameBusSpawnEnv({ name: "bfy-meet-gfx-back", slotCount: 3 }),
+      ).toEqual({
+        BRIDGE_FRAMEBUS_NAME: "bfy-meet-gfx-back",
+        BRIDGE_FRAMEBUS_SLOT_COUNT: "3",
+        BRIDGE_FRAMEBUS_PIXEL_FORMAT: "1",
+      });
+    });
+
+    it("agrees with the config buildFrameBusConfig resolves from the same overrides", () => {
+      const overrides = { name: "  bfy-meet-gfx-front  ", slotCount: 4.7 };
+      const config = buildFrameBusConfig(createOutputConfig(), null, overrides);
+
+      expect(buildFrameBusSpawnEnv(overrides)).toEqual({
+        BRIDGE_FRAMEBUS_NAME: config.name,
+        BRIDGE_FRAMEBUS_SLOT_COUNT: String(config.slotCount),
+        BRIDGE_FRAMEBUS_PIXEL_FORMAT: String(config.pixelFormat),
+      });
+    });
+
+    it("leaves out what the overrides do not pin", () => {
+      expect(buildFrameBusSpawnEnv({ slotCount: 1 })).toEqual({
+        BRIDGE_FRAMEBUS_PIXEL_FORMAT: "1",
+      });
+    });
+
+    it("does not touch the process env", () => {
+      process.env.BRIDGE_FRAMEBUS_NAME = "studio-bus";
+
+      buildFrameBusSpawnEnv({ name: "bfy-meet-gfx-back", slotCount: 3 });
+
+      expect(process.env.BRIDGE_FRAMEBUS_NAME).toBe("studio-bus");
+      expect(process.env.BRIDGE_FRAMEBUS_SLOT_COUNT).toBeUndefined();
+      expect(process.env.BRIDGE_FRAMEBUS_PIXEL_FORMAT).toBeUndefined();
     });
   });
 });

@@ -32,6 +32,7 @@ import type {
 import { deriveTemplateBindings } from "./template-bindings.js";
 import { createTestPatternPayload } from "./test-pattern.js";
 import {
+  buildFrameBusSpawnEnv,
   type FrameBusConfigT,
   type FrameBusOverridesT,
 } from "./framebus/framebus-config.js";
@@ -73,7 +74,10 @@ import {
   logFrameBusConfigChange,
   resolveFrameBusConfig,
 } from "./graphics-framebus-session-service.js";
-import { browserInputRuntime } from "./browser-input-runtime.js";
+import {
+  BrowserInputRuntime,
+  browserInputRuntime,
+} from "./browser-input-runtime.js";
 import {
   graphicsUsageRecorder,
   type GraphicsUsageRecorderLikeT,
@@ -125,8 +129,9 @@ type GraphicsManagerDepsT = {
    * Explicit FrameBus name/slotCount for this manager instance. Wins over the
    * process-global BRIDGE_FRAMEBUS_* env vars in every resolve (configure,
    * persisted-config restore, rollback), so the dual meeting renderers can
-   * never pick up the ambient name of the other bus. The Studio singleton
-   * passes nothing here and keeps the env path bit-identical.
+   * never pick up the ambient name of the other bus, and is handed to this
+   * manager's renderer child as spawn env. The Studio singleton passes
+   * nothing here and keeps the env path bit-identical.
    */
   frameBusOverrides?: FrameBusOverridesT;
   /** False for the meeting planes: never write or restore the shared output store. */
@@ -141,8 +146,14 @@ type GraphicsManagerDepsT = {
   validateOutputFormat?: ValidateOutputFormatT;
   publishGraphicsError?: (code: GraphicsErrorCodeT, message: string) => void;
   outputSupervisor?: GraphicsOutputSupervisorLikeT;
+  /**
+   * Projection of this manager's layers for the vMix browser-input page.
+   * Default: a private instance. Only the Studio singleton passes the shared
+   * runtime the HTTP/WS route serves; with one runtime for all managers, the
+   * meeting planes' configure and shutdown cleared the Studio layers.
+   */
   browserInputRuntime?: Pick<
-    typeof browserInputRuntime,
+    BrowserInputRuntime,
     | "configure"
     | "clearLayers"
     | "upsertLayer"
@@ -219,7 +230,7 @@ export class GraphicsManager {
     this.sourceId = deps.sourceId ?? "studio";
     this.usageRecorder = deps.usageRecorder ?? graphicsUsageRecorder;
     this.browserInputRuntime =
-      this.deps.browserInputRuntime ?? browserInputRuntime;
+      this.deps.browserInputRuntime ?? new BrowserInputRuntime();
     this.renderer = this.deps.createRenderer?.() ?? this.selectRenderer();
     this.outputAdapter = new StubOutputAdapter();
     const selectOutputAdapter =
@@ -1207,7 +1218,15 @@ export class GraphicsManager {
       return new StubRenderer();
     }
 
-    return new ElectronRendererClient();
+    // A manager with a fixed bus hands its identity to its own renderer child
+    // at spawn. Without overrides the child inherits the process env, which
+    // this manager owns (ownsProcessFrameBusEnv).
+    const { frameBusOverrides } = this.deps;
+    return frameBusOverrides
+      ? new ElectronRendererClient({
+          spawnEnv: buildFrameBusSpawnEnv(frameBusOverrides),
+        })
+      : new ElectronRendererClient();
   }
 
   private buildRendererConfig(
@@ -1281,4 +1300,4 @@ export class GraphicsManager {
   }
 }
 
-export const graphicsManager = new GraphicsManager();
+export const graphicsManager = new GraphicsManager({ browserInputRuntime });

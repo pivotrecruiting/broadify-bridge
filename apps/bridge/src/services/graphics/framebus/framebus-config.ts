@@ -64,6 +64,32 @@ const normalizeOverrideSlotCount = (value: number | undefined): number | null =>
   return Math.floor(value);
 };
 
+/**
+ * Spawn env that pins a renderer child to the bus of its manager's overrides.
+ *
+ * A renderer reads its bus identity from the env it was spawned with. For a
+ * manager with overrides that identity must travel with the spawn: writing it
+ * to process.env for the duration of a cold start (seconds) let a concurrent
+ * Studio output apply adopt the name or hand it to an output helper.
+ *
+ * @param overrides Per-manager overrides; unset or invalid entries are left
+ *   to the inherited env, as in buildFrameBusConfig.
+ * @returns Env entries to apply on top of the inherited env at spawn.
+ */
+export const buildFrameBusSpawnEnv = (
+  overrides: FrameBusOverridesT
+): Record<string, string> => {
+  const name = overrides.name?.trim();
+  const slotCount = normalizeOverrideSlotCount(overrides.slotCount);
+  return {
+    ...(name ? { BRIDGE_FRAMEBUS_NAME: name } : {}),
+    ...(slotCount !== null
+      ? { BRIDGE_FRAMEBUS_SLOT_COUNT: String(slotCount) }
+      : {}),
+    BRIDGE_FRAMEBUS_PIXEL_FORMAT: String(DEFAULT_PIXEL_FORMAT),
+  };
+};
+
 export const buildFrameBusConfig = (
   outputConfig: GraphicsOutputConfigT,
   previous: FrameBusConfigT | null,

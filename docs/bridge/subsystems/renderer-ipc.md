@@ -83,6 +83,7 @@ sequenceDiagram
 ## Startparameter (Renderer‑Process)
 - CLI: `--graphics-renderer --renderer-entry <path>`\n
 - Env: `BRIDGE_GRAPHICS_IPC_PORT`, `BRIDGE_GRAPHICS_IPC_TOKEN`, `BRIDGE_GRAPHICS_USER_DATA_DIR`
+- Der Renderer erbt die Prozess-Env der Bridge. Ein `ElectronRendererClient` mit `spawnEnv` legt dessen Einträge bei jedem Spawn (Kaltstart und Recovery-Respawn) darüber; die drei Einträge oben und `BRIDGE_PARENT_PID` setzt der Client danach selbst, sie sind nicht überschreibbar. Die Meeting-Planes geben so `BRIDGE_FRAMEBUS_NAME`, `BRIDGE_FRAMEBUS_SLOT_COUNT` und `BRIDGE_FRAMEBUS_PIXEL_FORMAT` ihres festen Busses mit, ohne `process.env` zu schreiben (siehe `docs/bridge/architecture/graphics-realtime-framebus.md`).
 - Beide CLI-Flags sind Pflicht. `--graphics-renderer` allein beendet den Prozess mit Exit 1 (`Missing --renderer-entry argument`); ein positionaler Pfad ohne Flag wird nie als Entry interpretiert.
 
 ## Renderer-Entry-Allowlist (Desktop Main, Aux Mode)

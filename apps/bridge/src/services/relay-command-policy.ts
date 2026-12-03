@@ -1,3 +1,4 @@
+import { isMeetingLayerId } from "./graphics/meeting-layer-id.js";
 import { RELAY_COMMAND_ALLOWLIST, type RelayCommand } from "./relay-command-allowlist.js";
 
 export type RelayCommandTimeoutClassT =
@@ -32,6 +33,13 @@ export type RelayCommandPolicyT = {
   responseMode: RelayCommandResponseModeT;
   resourceConflictPolicy: RelayCommandResourceConflictPolicyT;
 };
+
+/**
+ * Lane of everything that works on the two meeting graphics planes: their
+ * output configure, the internal content layers, and the shared layer commands
+ * when they address a meeting layer (resolveRelayCommandLane).
+ */
+const MEETING_GRAPHICS_LANE = "meeting.graphics";
 
 const FAST_RELAY_TIMEOUT_MS = 12_000;
 const FAST_BRIDGE_LOCAL_SLA_MS = 8_000;
@@ -146,15 +154,15 @@ const RELAY_COMMAND_POLICY: Record<RelayCommand, RelayCommandPolicyT> = {
   meeting_keyer_reset: sideEffect("meeting_keyer_reset", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "meeting.keyer", ["meeting.keyer"], "after_state_check"),
   meeting_program_get: readOnly("meeting_program_get", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.program"]),
   meeting_program_update: sideEffect("meeting_program_update", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "meeting.program", ["meeting.program"]),
-  meeting_output_configure: sideEffect("meeting_output_configure", "graphics", 20_000, 16_000, "meeting.graphics", ["meeting.graphics", "outputs"]),
-  meeting_graphics_configure_outputs: sideEffect("meeting_graphics_configure_outputs", "graphics", 20_000, 16_000, "meeting.graphics", ["meeting.graphics", "outputs"]),
+  meeting_output_configure: sideEffect("meeting_output_configure", "graphics", 20_000, 16_000, MEETING_GRAPHICS_LANE, ["meeting.graphics", "outputs"]),
+  meeting_graphics_configure_outputs: sideEffect("meeting_graphics_configure_outputs", "graphics", 20_000, 16_000, MEETING_GRAPHICS_LANE, ["meeting.graphics", "outputs"]),
   meeting_background_image_fetch: sideEffect("meeting_background_image_fetch", "helper_start", 35_000, 30_000, "meeting.media_fetch", ["meeting.keyer"]),
   meeting_media_fetch: sideEffect("meeting_media_fetch", "helper_start", 120_000, 115_000, "meeting.media_fetch", ["meeting.media"]),
   meeting_media_list: readOnly("meeting_media_list", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.media"]),
   meeting_media_get: readOnly("meeting_media_get", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.media"]),
   meeting_media_rendering_status: readOnly("meeting_media_rendering_status", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.media"]),
-  meeting_content_video_set: sideEffect("meeting_content_video_set", "graphics", 20_000, 16_000, "meeting.graphics", ["meeting.graphics"]),
-  meeting_browser_source_set: sideEffect("meeting_browser_source_set", "graphics", 20_000, 16_000, "meeting.graphics", ["meeting.graphics"]),
+  meeting_content_video_set: sideEffect("meeting_content_video_set", "graphics", 20_000, 16_000, MEETING_GRAPHICS_LANE, ["meeting.graphics"]),
+  meeting_browser_source_set: sideEffect("meeting_browser_source_set", "graphics", 20_000, 16_000, MEETING_GRAPHICS_LANE, ["meeting.graphics"]),
   conference_display_start: sideEffect("conference_display_start", "helper_start", 20_000, 16_000, "conference.display", ["conference.display"]),
   conference_display_stop: sideEffect("conference_display_stop", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "conference.display", ["conference.display"]),
   conference_display_status: readOnly("conference_display_status", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["conference.display"]),
@@ -218,6 +226,35 @@ const RELAY_COMMAND_POLICY: Record<RelayCommand, RelayCommandPolicyT> = {
 export const getRelayCommandPolicy = (
   command: RelayCommand,
 ): RelayCommandPolicyT => RELAY_COMMAND_POLICY[command];
+
+const LAYER_COMMANDS: ReadonlySet<RelayCommand> = new Set<RelayCommand>([
+  "graphics_send",
+  "graphics_update_values",
+  "graphics_update_layout",
+  "graphics_remove",
+]);
+
+/**
+ * Resolves the serial lane a side-effect command runs in.
+ *
+ * The layer commands are shared by Studio and Meeting, but the command router
+ * sends a meeting layer to the meeting plane managers, which have their own
+ * renderers. In the Studio lane such a command queued behind a Studio output
+ * apply (16 s SLA) that never touches it; it belongs in the lane of the planes
+ * it works on, next to their configure, as a Studio layer shares the lane of
+ * the Studio output configure. Every other command, and the layer commands for
+ * a Studio layer, keep the lane of their policy.
+ *
+ * Only the lane depends on the payload; timeouts, SLA, replay policy and queue
+ * depth stay those of the policy.
+ */
+export const resolveRelayCommandLane = (
+  policy: RelayCommandPolicyT,
+  payload: Record<string, unknown> | undefined,
+): string =>
+  LAYER_COMMANDS.has(policy.command) && isMeetingLayerId(payload?.layerId)
+    ? MEETING_GRAPHICS_LANE
+    : policy.concurrencyKey;
 
 /**
  * Exposes a complete policy snapshot for tests and documentation tooling.

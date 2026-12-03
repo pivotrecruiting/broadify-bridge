@@ -136,11 +136,6 @@ jest.mock("./graphics/framebus/framebus-client.js", () => ({
 }));
 
 jest.mock("./meeting/meeting-graphics-manager.js", () => ({
-  isMeetingGraphicsLayerPayload: (
-    payload: Record<string, unknown> | undefined,
-  ) =>
-    typeof payload?.layerId === "string" &&
-    payload.layerId.startsWith("meeting-"),
   meetingBackGraphicsManager: {
     configureOutputs: jest.fn().mockResolvedValue(undefined),
     sendLayer: jest.fn().mockResolvedValue(undefined),

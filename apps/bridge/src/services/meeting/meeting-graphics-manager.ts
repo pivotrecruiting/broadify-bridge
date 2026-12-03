@@ -4,14 +4,13 @@ import type {
   MeetingGraphicsPlaneT,
 } from "../graphics/graphics-schemas.js";
 
-const MEETING_GRAPHICS_LAYER_PREFIX = "meeting-";
 const MEETING_CONTENT_LAYER_ID = "meeting-content-template";
 
 export const MEETING_GRAPHICS_BACK_FRAMEBUS_NAME = "bfy-meet-gfx-back";
 export const MEETING_GRAPHICS_FRONT_FRAMEBUS_NAME = "bfy-meet-gfx-front";
 // Single source of truth for the meeting graphics bus slot count: the writer
-// (renderer via the manager overrides below), the env belt-and-braces path in
-// meeting-command-handler.ts and the clear-on-start writer must all agree on
+// (renderer via the manager overrides below, which also become its spawn env)
+// and the clear-on-start writer in meeting-command-handler.ts must agree on
 // the region geometry or readers reject the region as incompatible.
 export const MEETING_GRAPHICS_FRAMEBUS_SLOT_COUNT = 3;
 
@@ -80,13 +79,13 @@ export function resolveMeetingGraphicsPlane(
  * meeting compositor through semantic back/front graphics FrameBus planes.
  *
  * Each manager is constructed with its FIXED FrameBus name (and the meeting
- * slot count): resolving the name from the process-global BRIDGE_FRAMEBUS_NAME
- * env var raced the meeting-command-handler's env mutation window — a manager
- * that initialized outside that window (graphics_send -> initialize ->
- * persisted-config restore) resolved the ambient name of the OTHER bus, its
- * renderer kept writing there, and every reconfigure of this manager timed
- * out on the client's ready-ack name gate. The explicit override wins over
- * env in buildFrameBusConfig; the env path stays untouched for Studio.
+ * slot count). Resolving the name from the process-global BRIDGE_FRAMEBUS_NAME
+ * env var let a manager pick up the ambient name of ANOTHER bus (graphics_send
+ * -> initialize -> persisted-config restore): its renderer kept writing there
+ * and every reconfigure timed out on the client's ready-ack name gate. The
+ * explicit override wins over env in buildFrameBusConfig and is handed to the
+ * manager's renderer child as spawn env, so a meeting never writes the
+ * process env; that env stays the Studio manager's.
  */
 export const meetingBackGraphicsManager = new GraphicsManager({
   sourceId: "meeting-back",
@@ -108,18 +107,6 @@ export const meetingFrontGraphicsManager = new GraphicsManager({
   },
   persistOutputConfig: false,
 });
-
-/**
- * Check whether a graphics command targets the meeting compositor.
- */
-export function isMeetingGraphicsLayerPayload(
-  payload: Record<string, unknown> | undefined,
-): boolean {
-  return (
-    typeof payload?.layerId === "string" &&
-    payload.layerId.startsWith(MEETING_GRAPHICS_LAYER_PREFIX)
-  );
-}
 
 /**
  * Resolve the graphics manager that owns the given meeting layer payload.
