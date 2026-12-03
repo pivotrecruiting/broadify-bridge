@@ -173,6 +173,14 @@ jest.mock("./meeting/meeting-graphics-manager.js", () => ({
     }
     return meetingFrontGraphicsManager;
   }),
+  resolveMeetingGraphicsPlane: jest.fn((payload: Record<string, unknown>) =>
+    payload.meetingPlane === "back" ||
+    payload.category === "backgrounds" ||
+    payload.category === "slides" ||
+    payload.layerId === "meeting-content-template"
+      ? "back"
+      : "front",
+  ),
   rememberMeetingGraphicsPlane: jest.fn(),
   forgetMeetingGraphicsPlane: jest.fn(),
 }));
@@ -286,6 +294,7 @@ describe("command-router", () => {
             },
             // No platform address in this test's bridge context.
             recording_upload: false,
+            graphics_format_guard: true,
           },
         }),
       });
@@ -1074,6 +1083,144 @@ describe("command-router", () => {
       expect(meetingFrontGraphicsManager.sendLayer).toHaveBeenCalledWith(payload);
       expect(meetingBackGraphicsManager.sendLayer).not.toHaveBeenCalled();
       expect(graphicsManager.sendLayer).not.toHaveBeenCalled();
+    });
+
+    describe("graphics_send format guard (rejectFormatMismatch)", () => {
+      const { meetingHelperManager } = require("./meeting/meeting-helper-manager.js");
+      const LANDSCAPE_50 = { width: 1920, height: 1080, fps: 50 };
+      const portraitLowerThird = (extra: Record<string, unknown> = {}) => ({
+        layerId: "meeting-lower-third-template",
+        category: "lower-thirds",
+        bundle: {
+          html: "<div/>",
+          manifest: { render: { width: 1080, height: 1920, fps: 50 } },
+        },
+        ...extra,
+      });
+      let getProgramFormat: jest.SpyInstance;
+
+      beforeEach(() => {
+        getProgramFormat = jest
+          .spyOn(meetingHelperManager, "getProgramFormat")
+          .mockReturnValue(LANDSCAPE_50);
+      });
+
+      afterEach(() => {
+        getProgramFormat.mockRestore();
+      });
+
+      it("refuses a meeting layer laid out for another program format", async () => {
+        const {
+          meetingBackGraphicsManager,
+          meetingFrontGraphicsManager,
+          rememberMeetingGraphicsPlane,
+        } = require("./meeting/meeting-graphics-manager.js");
+        const warn = jest.fn();
+        const { getBridgeContext } = require("./bridge-context.js");
+        getBridgeContext.mockReturnValue({
+          ...defaultBridgeContext,
+          logger: { ...defaultBridgeContext.logger, warn },
+        });
+
+        const result = await commandRouter.handleCommand(
+          "graphics_send",
+          portraitLowerThird({ rejectFormatMismatch: true }),
+        );
+
+        expect(result).toEqual({
+          success: false,
+          error:
+            "The graphic was laid out for 1080x1920, the meeting program runs at 1920x1080.",
+          errorCode: "graphics_program_format_mismatch",
+          data: {
+            expected: { width: 1920, height: 1080, fps: 50 },
+            got: { width: 1080, height: 1920, fps: 50 },
+            plane: "front",
+          },
+        });
+        expect(meetingFrontGraphicsManager.sendLayer).not.toHaveBeenCalled();
+        expect(meetingBackGraphicsManager.sendLayer).not.toHaveBeenCalled();
+        expect(rememberMeetingGraphicsPlane).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining("Meeting layer refused"),
+        );
+        expect(warn.mock.calls[0][0]).not.toContain("<div/>");
+      });
+
+      it("draws the same layer without the flag (older web app)", async () => {
+        const { meetingFrontGraphicsManager } = require("./meeting/meeting-graphics-manager.js");
+
+        const result = await commandRouter.handleCommand(
+          "graphics_send",
+          portraitLowerThird(),
+        );
+
+        expect(result.success).toBe(true);
+        expect(meetingFrontGraphicsManager.sendLayer).toHaveBeenCalled();
+      });
+
+      it("draws a layer that differs from the program only in frame rate", async () => {
+        const { meetingFrontGraphicsManager } = require("./meeting/meeting-graphics-manager.js");
+
+        const result = await commandRouter.handleCommand("graphics_send", {
+          ...portraitLowerThird({ rejectFormatMismatch: true }),
+          bundle: {
+            html: "<div/>",
+            manifest: { render: { width: 1920, height: 1080, fps: 60 } },
+          },
+        });
+
+        expect(result.success).toBe(true);
+        expect(meetingFrontGraphicsManager.sendLayer).toHaveBeenCalled();
+      });
+
+      it("refuses a stale layer while the engine of a format switch is starting", async () => {
+        const { meetingFrontGraphicsManager } = require("./meeting/meeting-graphics-manager.js");
+        getProgramFormat.mockReturnValue(null);
+        const getPendingStart = jest
+          .spyOn(meetingHelperManager, "getPendingStart")
+          .mockReturnValue({ format: LANDSCAPE_50, settled: new Promise(() => {}) });
+        try {
+          const result = await commandRouter.handleCommand(
+            "graphics_send",
+            portraitLowerThird({ rejectFormatMismatch: true }),
+          );
+
+          expect(result).toMatchObject({
+            success: false,
+            errorCode: "graphics_program_format_mismatch",
+            data: { expected: LANDSCAPE_50, plane: "front" },
+          });
+          expect(meetingFrontGraphicsManager.sendLayer).not.toHaveBeenCalled();
+        } finally {
+          getPendingStart.mockRestore();
+        }
+      });
+
+      it("draws the layer while the engine is not running", async () => {
+        const { meetingFrontGraphicsManager } = require("./meeting/meeting-graphics-manager.js");
+        getProgramFormat.mockReturnValue(null);
+
+        const result = await commandRouter.handleCommand(
+          "graphics_send",
+          portraitLowerThird({ rejectFormatMismatch: true }),
+        );
+
+        expect(result.success).toBe(true);
+        expect(meetingFrontGraphicsManager.sendLayer).toHaveBeenCalled();
+      });
+
+      it("never refuses a studio layer", async () => {
+        const { graphicsManager } = require("./graphics/graphics-manager.js");
+
+        const result = await commandRouter.handleCommand("graphics_send", {
+          ...portraitLowerThird({ rejectFormatMismatch: true }),
+          layerId: "studio-lower-third",
+        });
+
+        expect(result.success).toBe(true);
+        expect(graphicsManager.sendLayer).toHaveBeenCalled();
+      });
     });
 
     it("graphics_update_values returns error when payload missing", async () => {

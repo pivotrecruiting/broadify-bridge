@@ -194,6 +194,11 @@ function resolveRecordingCapability(
  * `meeting_recording_upload_configure`. It is not `recording.upload_copy`,
  * which stays false: that flag is reserved for the upload copy of a ProRes
  * master.
+ *
+ * `graphics_format_guard` says that `graphics_send` refuses a meeting layer
+ * laid out for another program format when the client sends
+ * `rejectFormatMismatch: true` (ADR-0010, addendum 2026-11-26). A check in
+ * the command router, so true on every platform.
  */
 export function getMeetingCapabilities(
   deps: MeetingCapabilityDepsT = {},
@@ -216,6 +221,7 @@ export function getMeetingCapabilities(
     recording_probe: recording ? "done" : recordingProbeState,
     ...(recording ? { recording } : {}),
     recording_upload: recordingUpload,
+    graphics_format_guard: true,
   };
 }
 

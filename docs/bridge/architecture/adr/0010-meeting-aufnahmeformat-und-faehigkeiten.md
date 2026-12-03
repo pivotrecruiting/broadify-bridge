@@ -2,7 +2,8 @@
 
 - Status: akzeptiert (Fähigkeitsmodell, Probe, Neustart-Regel, die Codecs des macOS-Recorders und 50/60 fps unter
   macOS umgesetzt; HEVC unter Windows, 4K und 50/60 fps unter Windows folgen in eigenen Schritten; der Windows-Teil
-  von Probe und Recorder ist nicht auf Windows-Hardware geprüft, 50/60 fps sind am Gerät noch nicht gemessen)
+  von Probe und Recorder ist nicht auf Windows-Hardware geprüft, 50/60 fps sind am Gerät noch nicht gemessen;
+  Grafik-Formatwächter umgesetzt, siehe Nachtrag vom 2026-11-26)
 - Datum: 2026-11-22
 - Nachtrag: Conference removed 2026-12 – den unten erwähnten Conference-Modus gibt es nicht mehr.
 
@@ -283,3 +284,27 @@ schwarz), die virtuelle Kamera in Teams und Zoom.
   und `meeting_recorder_mediafoundation.cpp` sind auf macOS nicht übersetzbar), ein 25-fps-Programm mit echter Kamera,
   virtueller Kamera und Aufnahme auf beiden Plattformen, und eine Aufnahme je Codec aus der laufenden Engine mit
   Mikrofon (die Codecs sind mit dem eigenständigen Writer-Test geprüft, nicht im Helper-Betrieb).
+
+## Nachtrag: Grafik-Formatwächter (2026-11-26)
+Status: **umgesetzt** (Bridge-Code ohne Gerätetest). Dieser Branch trägt nur den Formatwächter und die
+Ebenen-Regel aus dem Entwurf `meeting-portrait-camera-design.md` (Abschnitt 2, auf `feature/meeting-recording-4k`), damit
+sie ohne das 4K-Kamerabild ausgeliefert werden können.
+
+Anlass: Dev-Test vom 2026-11-25. Ein zweites Gerät (Tablet als Fernbedienung) sendete nach dem Wechsel 9:16 → 16:9
+Presets, die für das alte Programmformat berechnet waren; die Bridge warnte nur und zeichnete sie.
+
+- **Die Bridge weist Meeting-Grafik im falschen Format ab, wenn der Client es verlangt.**
+  `capabilities.meeting.graphics_format_guard` und in `graphics_send` das Feld `rejectFormatMismatch`. Mit dem Feld
+  wird eine Meeting-Ebene, deren `bundle.manifest.render` in Breite oder Höhe vom `program_format` der laufenden Engine
+  abweicht (während eines Starts: vom Format dieses Starts), mit `graphics_program_format_mismatch` und
+  `data { expected, got, plane }` abgelehnt, bevor sie gezeichnet wird; die Web-App liest den Zustand neu und sendet
+  genau einmal neu. Ohne das Feld (ältere Web-App) bleibt es bei Warnung und Angleichung von `render`. Begründung: Die
+  Bridge kann ein falsch eingepasstes Layout nicht zurückrechnen (sie kennt die Bühne des Presets nicht); verwerfen ist
+  besser als falsch zeigen, aber nur ein Client, der neu senden kann, darf eine Ablehnung bekommen.
+- **`meeting_graphics_configure_outputs` folgt der laufenden Engine** in Breite, Höhe und Bildrate, nicht nur bei
+  anderer Ausrichtung; ein veralteter Client stellt die Ebenen nicht mehr um. Der Vorwärm-Lauf beim Engine-Start nutzt
+  dasselbe Format.
+
+Verworfen: **Das Layout in der Bridge korrigieren** – nicht umkehrbar. **Immer ablehnen, auch ohne Flag** – eine ältere
+Web-App bekäme Fehler, die sie nicht beheben kann. **Format-Prüfung nur in der Web-App** – das Stream Deck lässt einen
+beliebigen Tab ausführen, und ein Socket kann still sterben.

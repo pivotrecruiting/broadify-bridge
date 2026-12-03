@@ -927,13 +927,13 @@ describe("meeting-command-handler", () => {
       it.each([
         ["the default frame rate", {}, LANDSCAPE],
         ["the requested frame rate", { fps: 25 }, LANDSCAPE_25],
-      ])("pre-warms the graphics planes at 1920x1080 and %s for a landscape engine", async (_name, rate, planes) => {
+      ])("pre-warms the graphics planes at the program size and %s for a landscape engine", async (_name, rate, planes) => {
         mockIsRunning.mockReturnValueOnce(false);
         mockStart.mockResolvedValue({ state: "running" });
 
         await handleMeetingCommand("meeting_engine_start", {
-          width: 1280,
-          height: 720,
+          width: 1920,
+          height: 1080,
           ...rate,
         });
         await settlePrewarm();
@@ -1505,13 +1505,13 @@ describe("meeting-command-handler", () => {
       );
 
       expect(mockMeetingBackGraphicsConfigureOutputs).toHaveBeenCalledWith(
-        expect.objectContaining({ format: { width: 1080, height: 1920, fps: 25 } }),
+        expect.objectContaining({ format: { width: 1080, height: 1920, fps: 30 } }),
       );
       expect(mockMeetingFrontGraphicsConfigureOutputs).toHaveBeenCalledWith(
-        expect.objectContaining({ format: { width: 1080, height: 1920, fps: 25 } }),
+        expect.objectContaining({ format: { width: 1080, height: 1920, fps: 30 } }),
       );
       // The response reports what was configured, not what was asked for.
-      expect(result.data).toMatchObject({ width: 1080, height: 1920, fps: 25 });
+      expect(result.data).toMatchObject({ width: 1080, height: 1920, fps: 30 });
     });
 
     it("follows a landscape engine when the request is portrait", async () => {
@@ -1522,25 +1522,46 @@ describe("meeting-command-handler", () => {
         { width: 1080, height: 1920, fps: 24 },
       );
 
-      expect(result.data).toMatchObject({ width: 1280, height: 720, fps: 24 });
+      expect(result.data).toMatchObject({ width: 1280, height: 720, fps: 30 });
     });
 
-    it("keeps the requested size when the orientation matches the engine", async () => {
-      // A 1280x720 engine with 1920x1080 planes is today's default pairing.
-      mockGetProgramFormat.mockReturnValue({ width: 1280, height: 720, fps: 30 });
+    it("follows a 4K engine when a stale client asks for 1080p planes (ADR-0010 addendum 2026-11-26)", async () => {
+      mockGetProgramFormat.mockReturnValue({ width: 3840, height: 2160, fps: 30 });
 
-      const landscape = await handleMeetingCommand(
+      const result = await handleMeetingCommand(
         "meeting_graphics_configure_outputs",
-        { width: 1920, height: 1080, fps: 23 },
+        { width: 1920, height: 1080, fps: 30 },
       );
-      expect(landscape.data).toMatchObject({ width: 1920, height: 1080, fps: 23 });
 
-      mockGetProgramFormat.mockReturnValue({ width: 1080, height: 1920, fps: 30 });
-      const portrait = await handleMeetingCommand(
+      expect(mockMeetingBackGraphicsConfigureOutputs).toHaveBeenCalledWith(
+        expect.objectContaining({ format: { width: 3840, height: 2160, fps: 30 } }),
+      );
+      expect(mockMeetingFrontGraphicsConfigureOutputs).toHaveBeenCalledWith(
+        expect.objectContaining({ format: { width: 3840, height: 2160, fps: 30 } }),
+      );
+      expect(result.data).toMatchObject({ width: 3840, height: 2160, fps: 30 });
+    });
+
+    it("follows the engine frame rate when the size already matches", async () => {
+      mockGetProgramFormat.mockReturnValue({ width: 1920, height: 1080, fps: 50 });
+
+      const result = await handleMeetingCommand(
+        "meeting_graphics_configure_outputs",
+        { width: 1920, height: 1080, fps: 30 },
+      );
+
+      expect(result.data).toMatchObject({ width: 1920, height: 1080, fps: 50 });
+    });
+
+    it("keeps the requested format while the engine is not running", async () => {
+      mockGetProgramFormat.mockReturnValue(null);
+
+      const result = await handleMeetingCommand(
         "meeting_graphics_configure_outputs",
         { width: 720, height: 1280, fps: 23 },
       );
-      expect(portrait.data).toMatchObject({ width: 720, height: 1280, fps: 23 });
+
+      expect(result.data).toMatchObject({ width: 720, height: 1280, fps: 23 });
     });
   });
 

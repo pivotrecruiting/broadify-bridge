@@ -108,6 +108,11 @@ export const GraphicsSendSchema = z
     reportPresetId: z.string().min(1).optional(),
     durationMs: z.number().int().nonnegative().max(MAX_DURATION_MS).optional(),
     meetingPlane: MeetingGraphicsPlaneSchema.optional(),
+    // Meeting layers only (capability `graphics_format_guard`): refuse the
+    // layer with `graphics_program_format_mismatch` instead of drawing it when
+    // `bundle.manifest.render` does not match the running meeting program.
+    // Checked by the command router before the layer reaches a manager.
+    rejectFormatMismatch: z.boolean().optional(),
   })
   // Forward-tolerant at the top level: strip unknown keys instead of rejecting,
   // so a newer webapp graphics field never 400s an older bridge (the nested

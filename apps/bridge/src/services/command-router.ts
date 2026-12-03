@@ -31,7 +31,13 @@ import {
   meetingFrontGraphicsManager,
   rememberMeetingGraphicsPlane,
   resolveMeetingGraphicsManager,
+  resolveMeetingGraphicsPlane,
 } from "./meeting/meeting-graphics-manager.js";
+import {
+  GRAPHICS_PROGRAM_FORMAT_MISMATCH_CODE,
+  describeMeetingGraphicsFormatMismatch,
+  findMeetingGraphicsFormatMismatch,
+} from "./meeting/meeting-graphics-format-guard.js";
 import { getRelayBridgeEnrollmentPublicKey } from "./relay-bridge-identity.js";
 import { getRuntimeAppVersion } from "./runtime-app-version.js";
 import { buildBridgeOutputsView } from "./outputs-view.js";
@@ -443,6 +449,41 @@ export class CommandRouter {
 
           // Graphics payloads are validated inside GraphicsManager via Zod schemas.
           const isMeetingLayer = isMeetingLayerId(payload.layerId);
+          if (isMeetingLayer) {
+            // Format guard (ADR-0010, addendum 2026-11-26): a client with a
+            // stale program format (second tab or device) lays the layer out
+            // for the previous canvas. Asked for, it is refused before any
+            // manager, plane mapping or usage count sees it. While a start is
+            // in flight (the restart of a format switch, a crash recovery)
+            // the layer is held to the format being started: drawn now, it
+            // would stand on the new program laid out for the old one.
+            const mismatch = findMeetingGraphicsFormatMismatch(
+              payload,
+              meetingHelperManager.getProgramFormat() ??
+                meetingHelperManager.getPendingStart()?.format ??
+                null,
+              resolveMeetingGraphicsPlane(payload),
+            );
+            if (mismatch) {
+              getBridgeContext().logger.warn(
+                `[Graphics] Meeting layer refused: laid out for another program format ${JSON.stringify(
+                  {
+                    expected: mismatch.expected,
+                    got: mismatch.got,
+                    plane: mismatch.plane,
+                    layerId: payload.layerId,
+                    category: payload.category ?? null,
+                  },
+                )}`,
+              );
+              return {
+                success: false,
+                error: describeMeetingGraphicsFormatMismatch(mismatch),
+                errorCode: GRAPHICS_PROGRAM_FORMAT_MISMATCH_CODE,
+                data: mismatch,
+              };
+            }
+          }
           const targetGraphicsManager = isMeetingLayer
             ? resolveMeetingGraphicsManager(payload)
             : graphicsManager;
