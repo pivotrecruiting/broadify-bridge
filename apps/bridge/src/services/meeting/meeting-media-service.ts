@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { createCanvas, DOMMatrix, ImageData, Path2D } from "@napi-rs/canvas";
 
 import { getBridgeContext } from "../bridge-context.js";
+import { MeetingMediaAssetNotFoundError } from "./meeting-media-errors.js";
 import { matchesPresentationFileSignature } from "./presentation-file-validation.js";
 
 export type MeetingMediaRenderStatusT =
@@ -246,6 +247,12 @@ class NapiCanvasFactory {
  */
 class MeetingMediaService {
   private readonly renderJobs = new Set<string>();
+  /**
+   * Ids deleted during this run. A render that is queued or running when its
+   * asset is deleted must not write the asset back (metadata or page images).
+   * Ids are unique per upload, so the set never blocks a new asset.
+   */
+  private readonly deletedAssetIds = new Set<string>();
   private renderQueue: Promise<void> = Promise.resolve();
 
   async saveUpload(
@@ -311,8 +318,19 @@ class MeetingMediaService {
     return JSON.parse(raw) as MeetingMediaAssetT;
   }
 
+  /**
+   * Removes a stored asset with all its files. Throws
+   * `MeetingMediaAssetNotFoundError` when no asset is stored under the id,
+   * and the validation error of `assetDir` for a malformed id.
+   */
   async deleteAsset(assetId: string): Promise<{ ok: true; assetId: string }> {
-    await rm(this.assetDir(assetId), { recursive: true, force: true });
+    const assetDir = this.assetDir(assetId);
+    if (!existsSync(metadataPath(assetDir))) {
+      throw new MeetingMediaAssetNotFoundError(assetId);
+    }
+    this.deletedAssetIds.add(assetId);
+    await rm(assetDir, { recursive: true, force: true });
+    getLogger().info(`[MeetingMedia] Deleted asset ${assetId}`);
     return { ok: true, assetId };
   }
 
@@ -331,7 +349,7 @@ class MeetingMediaService {
   }
 
   async renderAsset(assetId: string): Promise<void> {
-    if (this.renderJobs.has(assetId)) {
+    if (this.renderJobs.has(assetId) || this.deletedAssetIds.has(assetId)) {
       return;
     }
     this.renderJobs.add(assetId);
@@ -393,6 +411,10 @@ class MeetingMediaService {
       }
     } finally {
       this.renderJobs.delete(assetId);
+      if (this.deletedAssetIds.has(assetId)) {
+        // Deleted while rendering: drop what the render wrote meanwhile.
+        await rm(this.assetDir(assetId), { recursive: true, force: true });
+      }
     }
   }
 
@@ -529,6 +551,9 @@ class MeetingMediaService {
   }
 
   private async writeAsset(asset: MeetingMediaAssetT): Promise<void> {
+    if (this.deletedAssetIds.has(asset.assetId)) {
+      return;
+    }
     const assetDir = dirname(asset.originalPath);
     await mkdir(assetDir, { recursive: true });
     await writeFile(metadataPath(assetDir), JSON.stringify(asset, null, 2), "utf8");

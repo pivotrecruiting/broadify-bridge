@@ -62,6 +62,7 @@ export const RELAY_COMMAND_ALLOWLIST = [
   "meeting_media_fetch",
   "meeting_media_list",
   "meeting_media_get",
+  "meeting_media_delete",
   "meeting_media_rendering_status",
   "meeting_content_video_set",
   "meeting_browser_source_set",

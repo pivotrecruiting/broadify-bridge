@@ -257,6 +257,39 @@ Antwortdaten enthalten `output1`, `output2` und additive Diagnostics:
 Mögliche DeckLink-Zustände: `ok`, `unsupported_platform`, `helper_missing`,
 `api_unavailable`, `no_devices`.
 
+#### meeting_media_delete
+Löscht einen Inhalt (Präsentation oder Video) aus der lokalen Medienbibliothek
+der Bridge (`<userDataDir>/meeting-media/<asset_id>/`), also das, was
+`meeting_media_fetch` abgelegt hat und `meeting_media_list` zeigt. Payload
+strikt `{ asset_id }` wie bei `meeting_media_get`. Policy: Side Effect, Klasse
+Fast, Lane `meeting.graphics` (die Lane von `meeting_content_video_set`, damit
+die On-Air-Prüfung nicht mit dem Einspielen desselben Videos konkurriert),
+invalidiert `meeting.media`.
+
+```json
+{ "type": "command", "requestId": "<uuid>", "command": "meeting_media_delete", "payload": { "asset_id": "1765100000000-ab12cd34ef" } }
+```
+
+Antwort (success): `data: { "asset_id": "…", "deleted": true }`.
+
+Abgelehnt (`success: false`) mit `errorCode`:
+- `meeting_media_asset_not_found` – unter der ID liegt kein Inhalt (auch beim
+  zweiten Löschen derselben ID).
+- `meeting_media_asset_on_air` – der Inhalt ist im Programm: das Video der
+  Content-Ebene (`content_source.video.asset_id`) oder die Präsentation der
+  Media-Ebene des Helpers (`program.media_layer` mit `enabled`, nicht
+  `source: "screen"`, gleiche `asset_id`). Die Bridge nimmt nichts selbst aus
+  dem Programm; das Programm ändert sich nur über die Content-Commands. Der
+  Client nimmt den Inhalt zuerst heraus und löscht dann. Den Helper fragt die
+  Bridge nur, wenn die Engine läuft, und nur best effort: antwortet er nicht,
+  gilt die Präsentation als nicht im Programm.
+
+Ungültige Payload oder eine ID in falscher Form → `success: false` mit
+`Invalid payload for meeting_media_delete: …` bzw.
+`Invalid meeting media asset ID.` (ohne `errorCode`). Ältere Bridges kennen den
+Command nicht und antworten `error: "Unknown command"`. Ein Rendering, das
+beim Löschen noch läuft, schreibt den Inhalt nicht zurück.
+
 #### Entfernte Commands
 Mit dem Conference-Service wurden 2026-12 seine acht Commands entfernt:
 `conference_display_start`, `conference_display_stop`,
