@@ -113,11 +113,15 @@ describe("RecordingUploader", () => {
     },
   };
 
-  const createUploader = (overrides: { maxTaskAttempts?: number } = {}) => {
+  const createUploader = ({ saveDelayMs = 0, ...overrides }: { maxTaskAttempts?: number; saveDelayMs?: number } = {}) => {
     const uploader = new RecordingUploader({
       queueStore: {
         load: async () => structuredClone(records),
         save: async (next) => {
+          // A real store writes a file: timers can fire while it does.
+          if (saveDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, saveDelayMs));
+          }
           records = structuredClone(next);
         },
       },
@@ -413,6 +417,19 @@ describe("RecordingUploader", () => {
       // Without the recorder's elapsed time the duration is the span from start to the file's last write.
       expect(records[0].duration_ms).toBeGreaterThan(0);
       expect(uploader.getStatus().last_skipped).toEqual({ file_name: path.basename(crashed.file_path), at: clock, reason: "file_incomplete" });
+    });
+
+    it("startup waits the startup delay before the first upload, also when settling a leftover takes real time", async () => {
+      const finished = await queuedRecord({ state: "recording", size_bytes: 0, mtime_ms: 0, duration_ms: 0, enqueued_at_ms: 0 });
+      records = [finished];
+
+      const uploader = createUploader({ saveDelayMs: 20 });
+      await uploader.initialize();
+      // Longer than the slow save: a drain armed while settling would have started by now.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(records.map((record) => record.state)).toEqual(["queued"]);
+      expect(storage.creates).toBe(0);
     });
   });
 

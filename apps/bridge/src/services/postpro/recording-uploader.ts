@@ -329,16 +329,23 @@ export class RecordingUploader {
     elapsedSeconds: number | null,
   ): Promise<void> {
     const running = this.records.filter((record) => record.state === "recording");
+    let queued = false;
     if (transition.type === "stopped") {
       for (const record of running) {
-        await this.finishRecording(record, transition.lastError, elapsedSeconds);
+        queued = (await this.finishRecording(record, transition.lastError, elapsedSeconds)) || queued;
       }
       await this.persist();
+      if (queued) {
+        this.scheduleDrain(0);
+      }
       return;
     }
     // A leftover record means its stop was never seen: settle it before the new recording.
     for (const record of running) {
-      await this.finishRecording(record, null, null);
+      queued = (await this.finishRecording(record, null, null)) || queued;
+    }
+    if (queued) {
+      this.scheduleDrain(0);
     }
     const now = this.now();
     this.records.push({
@@ -372,13 +379,15 @@ export class RecordingUploader {
 
   /**
    * Settles a recording that is over: it becomes an upload task or is
-   * dropped (with the reason the user is shown, if any).
+   * dropped (with the reason the user is shown, if any). Returns whether it
+   * was queued; the caller arms the drain (at startup with the startup delay,
+   * so a drain armed here cannot start before it while the store writes).
    */
   private async finishRecording(
     record: RecordingUploadRecordT,
     lastError: string | null,
     elapsedSeconds: number | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const stat = await fs.stat(record.file_path).catch(() => null);
     const partExists = await fs.access(`${record.file_path}${PART_SUFFIX}`).then(
       () => true,
@@ -400,7 +409,7 @@ export class RecordingUploader {
         this.deps.logger.info(`[RecordingUpload] Not uploading ${fileName}: ${decision.reason}`);
         this.publishNow();
       }
-      return;
+      return false;
     }
     const durationMs =
       elapsedSeconds !== null ? elapsedSeconds * 1000 : Math.max(0, stat.mtimeMs - record.recorded_at_ms);
@@ -413,7 +422,7 @@ export class RecordingUploader {
     record.updated_at_ms = now;
     this.deps.logger.info(`[RecordingUpload] Queued ${fileName} (${stat.size} bytes)`);
     this.publishNow();
-    this.scheduleDrain(0);
+    return true;
   }
 
   // --- queue ---------------------------------------------------------------
