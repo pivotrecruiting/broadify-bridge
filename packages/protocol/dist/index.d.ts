@@ -764,3 +764,22 @@ export type ModeActivateResultT = {
     mode: BridgeModeT;
     restored: ModeActivationRestoreTargetT[];
 };
+/** Payload of `meeting_media_delete` (strict): the id of a stored content asset. */
+export type MeetingMediaDeletePayloadT = {
+    asset_id: string;
+};
+/** `command_result.data` of a successful `meeting_media_delete`. */
+export type MeetingMediaDeleteResultT = {
+    asset_id: string;
+    deleted: true;
+};
+/**
+ * `errorCode` of a refused `meeting_media_delete`:
+ * - `meeting_media_asset_not_found`: no asset is stored under the id.
+ * - `meeting_media_asset_on_air`: the asset is on the program (the content
+ *   video, or the presentation page of the media layer). The bridge does not
+ *   take it off air by itself; the client removes it from the program first.
+ *
+ * Bridges without the command answer `error: "Unknown command"` (no code).
+ */
+export type MeetingMediaDeleteErrorCodeT = "meeting_media_asset_not_found" | "meeting_media_asset_on_air";

@@ -163,6 +163,10 @@ const RELAY_COMMAND_POLICY: Record<RelayCommand, RelayCommandPolicyT> = {
   meeting_media_fetch: sideEffect("meeting_media_fetch", "helper_start", 120_000, 115_000, "meeting.media_fetch", ["meeting.media"]),
   meeting_media_list: readOnly("meeting_media_list", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.media"]),
   meeting_media_get: readOnly("meeting_media_get", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.media"]),
+  // Removes a stored content asset. Runs in the lane of meeting_content_video_set
+  // so its on-air check cannot race with that asset being put on air. A replay
+  // after success would only answer meeting_media_asset_not_found.
+  meeting_media_delete: sideEffect("meeting_media_delete", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, MEETING_GRAPHICS_LANE, ["meeting.media"]),
   meeting_media_rendering_status: readOnly("meeting_media_rendering_status", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.media"]),
   meeting_content_video_set: sideEffect("meeting_content_video_set", "graphics", 20_000, 16_000, MEETING_GRAPHICS_LANE, ["meeting.graphics"]),
   meeting_browser_source_set: sideEffect("meeting_browser_source_set", "graphics", 20_000, 16_000, MEETING_GRAPHICS_LANE, ["meeting.graphics"]),

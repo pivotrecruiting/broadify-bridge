@@ -97,9 +97,11 @@ const mockMeetingMediaGetAsset = jest.fn();
 const mockMeetingMediaListAssets = jest.fn();
 const mockMeetingMediaSaveUpload = jest.fn();
 const mockMeetingMediaRenderingStatus = jest.fn();
+const mockMeetingMediaDeleteAsset = jest.fn();
 jest.mock("./meeting-media-service.js", () => ({
   meetingMediaService: {
     getAsset: (...args: unknown[]) => mockMeetingMediaGetAsset(...args),
+    deleteAsset: (...args: unknown[]) => mockMeetingMediaDeleteAsset(...args),
     listAssets: (...args: unknown[]) => mockMeetingMediaListAssets(...args),
     saveUpload: (...args: unknown[]) => mockMeetingMediaSaveUpload(...args),
     renderingStatus: (...args: unknown[]) =>
@@ -154,6 +156,7 @@ import {
 } from "./meeting-command-handler.js";
 import { MeetingHelperRequestError } from "./meeting-helper-client.js";
 import { meetingContentSourceState } from "./meeting-content-source-state.js";
+import { MeetingMediaAssetNotFoundError } from "./meeting-media-errors.js";
 import { setBridgeContext } from "../bridge-context.js";
 import { buildFrameBusConfig } from "../graphics/framebus/framebus-config.js";
 
@@ -253,6 +256,10 @@ describe("meeting-command-handler", () => {
     mockMeetingMediaListAssets.mockResolvedValue([]);
     mockMeetingMediaSaveUpload.mockResolvedValue({});
     mockMeetingMediaRenderingStatus.mockResolvedValue({});
+    mockMeetingMediaDeleteAsset.mockImplementation(async (assetId: string) => ({
+      ok: true,
+      assetId,
+    }));
     meetingContentSourceState.reset();
     setBridgeContext({
       userDataDir: "/tmp",
@@ -2795,6 +2802,157 @@ describe("meeting-command-handler", () => {
         height: 0.5,
       });
       expect(sentHtml()).toContain("left:540px;top:960px;width:540px;height:960px;");
+    });
+  });
+
+  describe("meeting_media_delete", () => {
+    const pageMediaLayer = (overrides: Record<string, unknown> = {}) => ({
+      program: {
+        media_layer: {
+          enabled: true,
+          source: "page",
+          asset_id: "asset-deck",
+          ...overrides,
+        },
+      },
+    });
+
+    it("deletes a stored asset that is not on the program", async () => {
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-deck",
+      });
+
+      expect(result).toEqual({
+        success: true,
+        data: { asset_id: "asset-deck", deleted: true },
+      });
+      expect(mockMeetingMediaDeleteAsset).toHaveBeenCalledWith("asset-deck");
+    });
+
+    it("deletes without a running engine (no helper to ask)", async () => {
+      mockIsRunning.mockReturnValue(false);
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-deck",
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockClient.getState).not.toHaveBeenCalled();
+      expect(mockMeetingMediaDeleteAsset).toHaveBeenCalledWith("asset-deck");
+    });
+
+    it("answers meeting_media_asset_not_found for an id without an asset", async () => {
+      mockMeetingMediaDeleteAsset.mockRejectedValue(
+        new MeetingMediaAssetNotFoundError("asset-gone"),
+      );
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-gone",
+      });
+
+      expect(result).toEqual({
+        success: false,
+        error: "Meeting media asset asset-gone was not found.",
+        errorCode: "meeting_media_asset_not_found",
+      });
+    });
+
+    it("rethrows other delete failures as command errors", async () => {
+      mockMeetingMediaDeleteAsset.mockRejectedValue(
+        new Error("Invalid meeting media asset ID."),
+      );
+
+      await expect(
+        handleMeetingCommand("meeting_media_delete", { asset_id: "bad" }),
+      ).rejects.toThrow("Invalid meeting media asset ID.");
+    });
+
+    it.each([[{}], [{ asset_id: "" }], [{ asset_id: "a-b", extra: true }]])(
+      "rejects the invalid payload %p",
+      async (payload) => {
+        await expect(
+          handleMeetingCommand("meeting_media_delete", payload),
+        ).rejects.toThrow("Invalid payload for meeting_media_delete");
+        expect(mockMeetingMediaDeleteAsset).not.toHaveBeenCalled();
+      },
+    );
+
+    it("refuses the video that plays on the content layer and deletes nothing", async () => {
+      mockMeetingBackGraphicsGetStatus.mockReturnValue({
+        layers: [{ layerId: "meeting-content-video" }],
+      });
+      await handleMeetingCommand("meeting_content_video_set", {
+        asset_id: "asset-video",
+      });
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-video",
+      });
+
+      expect(result).toEqual({
+        success: false,
+        error:
+          "The video is on the program. Take it off the program before deleting it.",
+        errorCode: "meeting_media_asset_on_air",
+      });
+      expect(mockMeetingMediaDeleteAsset).not.toHaveBeenCalled();
+    });
+
+    it("deletes a video whose content layer is gone (stale content_source)", async () => {
+      mockMeetingBackGraphicsGetStatus.mockReturnValue({
+        layers: [{ layerId: "meeting-content-video" }],
+      });
+      await handleMeetingCommand("meeting_content_video_set", {
+        asset_id: "asset-video",
+      });
+      mockMeetingBackGraphicsGetStatus.mockReturnValue({ layers: [] });
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-video",
+      });
+
+      expect(result.success).toBe(true);
+    });
+
+    it("refuses the presentation the helper's media layer shows", async () => {
+      mockClient.getState.mockResolvedValue(pageMediaLayer());
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-deck",
+      });
+
+      expect(result).toEqual({
+        success: false,
+        error:
+          "The presentation is on the program. Take it off the program before deleting it.",
+        errorCode: "meeting_media_asset_on_air",
+      });
+      expect(mockMeetingMediaDeleteAsset).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a disabled media layer", { enabled: false }],
+      ["a screen share with a stale asset id", { source: "screen" }],
+      ["another presentation", { asset_id: "asset-other" }],
+    ])("deletes while the media layer shows %s", async (_label, overrides) => {
+      mockClient.getState.mockResolvedValue(pageMediaLayer(overrides));
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-deck",
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockMeetingMediaDeleteAsset).toHaveBeenCalledWith("asset-deck");
+    });
+
+    it("deletes when the helper state cannot be read (best effort)", async () => {
+      mockClient.getState.mockRejectedValue(new Error("timeout"));
+
+      const result = await handleMeetingCommand("meeting_media_delete", {
+        asset_id: "asset-deck",
+      });
+
+      expect(result.success).toBe(true);
     });
   });
 

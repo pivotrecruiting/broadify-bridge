@@ -175,6 +175,20 @@ describe("relay-command-policy", () => {
     );
   });
 
+  it("deletes content as a fast side effect in the lane of the content video layer", () => {
+    expect(getRelayCommandPolicy("meeting_media_delete")).toEqual(
+      expect.objectContaining({
+        executionMode: "side_effect",
+        timeoutClass: "fast",
+        relayTimeoutMs: 12_000,
+        concurrencyKey: getRelayCommandPolicy("meeting_content_video_set").concurrencyKey,
+        invalidates: ["meeting.media"],
+        replayPolicy: "same_request_id_only",
+        responseMode: "sync",
+      }),
+    );
+  });
+
   describe("resolveRelayCommandLane", () => {
     const MEETING_LAYER_PAYLOAD = { layerId: "meeting-preset-1-lower-third" };
     const STUDIO_LAYER_PAYLOAD = { layerId: "lower-third-1" };

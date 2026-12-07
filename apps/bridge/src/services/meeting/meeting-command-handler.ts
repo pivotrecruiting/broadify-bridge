@@ -12,6 +12,7 @@ import {
   MeetingEngineStartSchema,
   MeetingGraphicsConfigureOutputsSchema,
   MeetingKeyerConfigureSchema,
+  MeetingMediaDeleteSchema,
   MeetingMediaFetchSchema,
   MeetingMediaGetSchema,
   MeetingOutputConfigureSchema,
@@ -28,6 +29,11 @@ import {
   meetingMediaService,
   videoMimeForFilename,
 } from "./meeting-media-service.js";
+import {
+  MEETING_MEDIA_ASSET_ON_AIR_CODE,
+  MeetingMediaAssetNotFoundError,
+} from "./meeting-media-errors.js";
+import type { MeetingStatusT } from "./meeting-status-types.js";
 import {
   DEFAULT_MEETING_CONTENT_STAGE_SIZE,
   MEETING_BROWSER_SOURCE_LAYER_ID,
@@ -67,6 +73,7 @@ import {
 import { loadFrameBusModule } from "../graphics/framebus/framebus-client.js";
 import type {
   MeetingCameraRotationSetResultT,
+  MeetingMediaDeleteResultT,
   MeetingProgramFormatT,
   MeetingRecordingCodecT,
   MeetingRecordingUploadConfigureResultT,
@@ -596,6 +603,40 @@ function clearMeetingGraphicsFrameBus(
       `[Meeting] Could not clear meeting graphics FrameBus (${reason}): ${message}`,
     );
   }
+}
+
+/**
+ * Where a stored media asset is on the program, if anywhere: the bridge's own
+ * content video layer, or the page media layer of the running helper (a
+ * presentation; a screen share keeps a stale `asset_id` and does not count).
+ * The helper is read best effort: without an answer the asset counts as off
+ * air, so a stuck helper never blocks a delete.
+ */
+async function findOnAirMediaUse(
+  assetId: string,
+): Promise<"video" | "presentation" | null> {
+  if (meetingContentSourceState.snapshot().video?.asset_id === assetId) {
+    return "video";
+  }
+  const client = meetingHelperManager.getClient();
+  if (!client || !meetingHelperManager.isRunning()) {
+    return null;
+  }
+  let engineState: MeetingStatusT["engine"];
+  try {
+    engineState = await client.getState();
+  } catch {
+    return null;
+  }
+  const mediaLayer = engineState?.program?.media_layer;
+  if (
+    mediaLayer?.enabled === true &&
+    mediaLayer.source !== "screen" &&
+    mediaLayer.asset_id === assetId
+  ) {
+    return "presentation";
+  }
+  return null;
 }
 
 /**
@@ -1162,6 +1203,35 @@ export async function handleMeetingCommand(
         "Invalid payload for meeting_media_get",
       );
       return { success: true, data: await meetingMediaService.getAsset(asset_id) };
+    }
+
+    case "meeting_media_delete": {
+      const { asset_id } = parseRelayPayload(
+        MeetingMediaDeleteSchema,
+        payload ?? {},
+        "Invalid payload for meeting_media_delete",
+      );
+      // Refuse instead of taking content off air: the program changes only
+      // through explicit content commands (meeting_content_video_set,
+      // meeting_program_update), never as a side effect of a library edit.
+      const onAir = await findOnAirMediaUse(asset_id);
+      if (onAir) {
+        return {
+          success: false,
+          error: `The ${onAir} is on the program. Take it off the program before deleting it.`,
+          errorCode: MEETING_MEDIA_ASSET_ON_AIR_CODE,
+        };
+      }
+      try {
+        await meetingMediaService.deleteAsset(asset_id);
+      } catch (error) {
+        if (error instanceof MeetingMediaAssetNotFoundError) {
+          return { success: false, error: error.message, errorCode: error.code };
+        }
+        throw error;
+      }
+      const deleted: MeetingMediaDeleteResultT = { asset_id, deleted: true };
+      return { success: true, data: deleted };
     }
 
     case "meeting_media_rendering_status": {

@@ -272,3 +272,6 @@ export const MeetingMediaGetSchema = z
     asset_id: z.string().min(1).max(120),
   })
   .strict();
+
+/** Payload of `meeting_media_delete`: same id shape as `meeting_media_get`. */
+export const MeetingMediaDeleteSchema = MeetingMediaGetSchema;
