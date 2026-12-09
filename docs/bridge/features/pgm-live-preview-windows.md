@@ -458,8 +458,15 @@ Offen bis zur Sitzung am Gerät:
   lesbar allein über die Test-Naht); in `program.stream.status` steht es nicht. Sichtbar wird es dort nur daran, dass
   `encoded_frames` langsamer wächst als die Bildrate des Programms.
 - Meldet der MFT im Betrieb `MEError` (Treiber-Update, GPU-Wechsel), lehnt der Encoder danach jedes Bild ab (siehe
-  „Encoder (D4)“). Der Worker zählt diese Bilder nur als verworfen; neu eingerichtet wird der Encoder erst, wenn sich
-  Bildgröße oder Profil ändern oder der Helper neu startet. Im PGM-Helper ist es dasselbe.
+  „Encoder (D4)“) und meldet sich über `VideoEncoder::broken()` als defekt. Der Worker zählt das abgelehnte Bild
+  als verworfen, baut den Encoder sofort ab (bei einem Encoder, der nur ablehnt, ohne sich defekt zu melden, nach
+  `kMaxConsecutiveEncodeFailures` = 5 Bildern in Folge) und richtet beim nächsten Bild einen neuen ein
+  (`encode_failure_policy.h`, gemeinsam mit dem PGM-Helper); der Keyframe-Wunsch überlebt das fehlgeschlagene
+  Bild. Sichtbar als `encoder_restarts` in `program.stream.status` und als Ereignis
+  `meeting_program_stream {event:"encoder_restarted"}`; im PGM-Helper `pgm_encoder_restarted` und die Zähler
+  `encoded_frames`, `dropped_frames`, `encoder_restarts` in `pgm.status`. Der Media-Foundation-Pfad selbst ist
+  unverändert (`forceNext_` hält den Keyframe-Wunsch schon intern); die Erholung sitzt im Aufrufer, hier nicht
+  am Gerät gebaut (Runbook).
 - Der Helper selbst kennt keinen Laufzeit-Schalter. Ob ein Offer bis zu ihm kommt, entscheidet die Bridge
   (`BRIDGE_PGM_WINDOWS`).
 

@@ -81,14 +81,23 @@ Local commits only; nothing is pushed, no bridge/helper/renderer instance is sta
 
 ## Review
 - Round: 1/3
-- Verdict: pending
-- Must-fix (open): -
-- Notes (non-blocking): -
-- Handoff to human (if any): -
+- Verdict: PASS (criteria 1-7 met; checks below run by Claude, real output recorded)
+- Must-fix (open): none
+- Notes (non-blocking): the heartbeat re-publishes the cached frame, so a 4K program pays one half-scale
+  downscale per second while a viewer watches a still picture (~ms); the `remote` profile is picked by the first
+  viewer only (helper rule unchanged); the Windows (Media Foundation) encoder path is covered by the shared
+  caller-level recovery and `broken()` (session `failed_`), compiled only on Windows - not built here.
+- Handoff to human (if any): none
 
 ## Verification
-- [ ] Tests pass: meeting-helper ctest (gating, program stream rpc/loopback/nv12 loopback/idle), pgm-helper ctest,
-      touched jest suites
-- [ ] Lint / type-check pass: `npm run lint`, `npm run build:protocol`, `npm run build:bridge`
+- [x] Tests pass: meeting-helper ctest 74/74 (full suite, incl. frame_pipeline_gating_test, program_stream_rpc_test,
+      program_stream_loopback_test, program_stream_nv12_loopback_test, program_stream_idle_test,
+      program_stream_scale_test); pgm-helper ctest 23/23 (binary + tests, WebRTC on, incl.
+      encode_failure_policy_test); jest touched suites 5 suites / 220 tests (meeting-program-stream,
+      pgm-command-schemas, meeting-command-handler, pgm-command-handler, pgm-helper-manager)
+- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:protocol` and `npm run build:bridge` (tsc) clean
 - [ ] Browser-verified (if UI-affecting) - n/a (helper/bridge change; no bridge or helper may be started)
-- [ ] Before/after: gating test and nv12 loopback test fail against the old code for the right reason
+- [x] Before/after: with the heartbeat gate returning false (old behaviour) frame_pipeline_gating_test fails
+      ("a still program with a stream viewer publishes once per heartbeat"); with the old program_stream.cpp
+      program_stream_nv12_loopback_test fails (no `encoder_restarts` in the status, encoder kept). Both pass with
+      the change.

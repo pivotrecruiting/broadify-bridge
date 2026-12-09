@@ -43,9 +43,25 @@ für Windows ADR-0009.
   `remote` → 1280×720), die Kopie ist an Breite, Höhe und Zeilenlänge des Puffers gebunden, ein nicht passendes
   Bild wird verworfen und gezählt (`dropped_frames`). Ist der Store geleert (Kamera-Stopp), wartet der Thread auf
   das nächste Bild, statt im Kreis zu laufen. Die Leiter deckelt die kurze Kante, Hochkant bleibt Hochkant
-  (1080×1920 → `lan` 1080×1920, `remote` 720×1280). RPC `program.viewer.offer/close`,
-  `program.sessions.list`, `program.stream.status`; Bridge-Befehle `meeting_program_offer/close/sessions/status`
-  (gleiche Schemata wie `pgm_webrtc_*`, Mode-Gate Meeting, `bridges:view_program`, Sessions in
+  (1080×1920 → `lan` 1080×1920, `remote` 720×1280). Heartbeat: Solange ein Zuschauer verbunden ist
+  (`programStreamClientCount`), veröffentlicht die Frame-Pipeline auch ein stehendes Programm (Kamera aus,
+  stehende Folie) einmal pro Sekunde erneut in den `PreviewFrameStore` (`shouldPublishPreviewHeartbeat`,
+  `frame_pipeline_gating.h`, am 1-s-Heartbeat der Pipeline) – kein neues Rendern, das gepufferte Bild geht noch
+  einmal raus. So bekommt der Viewer weiter Bilder (sein Stall-Watchdog ~5 s bleibt still) und ein
+  Keyframe-Wunsch (PLI, neuer Zuschauer) wird binnen einer Sekunde beantwortet statt erst bei der nächsten
+  Bildänderung. Reine MJPEG-Clients bekommen keinen Heartbeat. Encoder-Erholung: lehnt der Encoder
+  `kMaxConsecutiveEncodeFailures` (5) Bilder in Folge ab oder meldet er sich selbst als defekt
+  (`VideoEncoder::broken()`: VideoToolbox nach `kVTInvalidSessionErr`, Media Foundation nach gescheiterter
+  Session), baut der Worker ihn ab und richtet beim nächsten Bild einen neuen ein (gemeinsame Regel
+  `pgm-helper/src/common/encode_failure_policy.h`, auch im PGM-Helper); der Keyframe-Wunsch überlebt das
+  fehlgeschlagene Bild, der neue Encoder startet mit Keyframe. Zähler `encoder_restarts` im Status, Ereignis
+  `meeting_program_stream {event:"encoder_restarted", reason:"encode_failed"|"encoder_broken"}` bzw.
+  `pgm_encoder_restarted`. RPC `program.viewer.offer/close`,
+  `program.sessions.list`, `program.stream.status` (`viewers`, `encoded_frames`, `dropped_frames`,
+  `encoder_restarts`, `encoded_bytes`, `encoder`, `last_error`); Bridge-Befehle
+  `meeting_program_offer/close/sessions/status` (Schemata wie `pgm_webrtc_*`; `meeting_program_offer` zusätzlich
+  optional `profile: "auto"|"lan"|"remote"`, Standard `auto`, der erste Zuschauer wählt die Stufe; Mode-Gate
+  Meeting, `bridges:view_program`, Sessions in
   `services/meeting/meeting-program-stream.ts` mit Grenze, Nutzerbindung und Abgleich). Fähigkeit
   `get_status.capabilities.live_program.meeting_preview`. Web: das schwebende Fenster wählt die Quelle je Modus
   (Studio/Postproduction → Mischer-PGM, Meeting → Meeting-Programm) und startet die Session beim
@@ -114,8 +130,12 @@ Plattformen gibt: `backend` und `hardware`.
   Offline: `FETCHCONTENT_SOURCE_DIR_LIBDATACHANNEL` / `FETCHCONTENT_SOURCE_DIR_OPUS` setzen.
 - `SKIP_PGM_HELPER_BUILD=1` lässt Build und Artefakt-Prüfung aus (Windows-Builds, CI ohne Netz).
 - Tests: `npm run test:pgm-helper-native` (ctest: Annex B inkl. SPS-`profile_idc`, Bitratenleiter und Aufnahme-Ziel,
-  Archiv-Policy, Signalmessung, Aufnahme-Signal-Gate, RPC-Dispatch, Transport, VideoToolbox-Smoke mit zwei parallelen
-  Encodern Main/High (überspringt ohne Hardware-Encoder), WebRTC-Loopback mit zwei Peers im Prozess). Die Verdrahtung
+  Archiv-Policy, Signalmessung, Aufnahme-Signal-Gate, Encoder-Neuaufbau-Regel (`encode_failure_policy_test`),
+  RPC-Dispatch, Transport, VideoToolbox-Smoke mit zwei parallelen
+  Encodern Main/High (überspringt ohne Hardware-Encoder), WebRTC-Loopback mit zwei Peers im Prozess). Meeting-Seite:
+  `npm run test:meeting-helper-native` (`frame_pipeline_gating_test` für den Heartbeat,
+  `program_stream_nv12_loopback_test` für Neuaufbau nach N Ablehnungen bzw. defektem Encoder mit erhaltenem
+  Keyframe-Wunsch und `encoder_restarts`). Die Verdrahtung
   des Aufnahme-Encoders in `PgmEngine` ist mit `pgm_core` allein nicht testbar (Capture/VideoToolbox) und wird im
   Feldtest per ffprobe und `pgm_perf` geprüft.
 - Medien laufen nie über den Relay; Signalisierung über den signierten Befehlsweg.
