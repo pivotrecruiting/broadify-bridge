@@ -13,6 +13,7 @@
 - Feature: Graphics Commands & Payloads: `docs/bridge/features/graphics-commands.md`
 - Feature: Meeting Status Contract: `docs/bridge/features/meeting-status-contract.md`
 - Feature: Meeting Screen Sharing: `docs/bridge/features/meeting-screen-sharing.md`
+- Feature: Meeting Camera Lifecycle (warmer Wechsel, Wiederherstellung, ADR-0012): `docs/bridge/features/meeting-camera-lifecycle.md`
 - Feature: Output-Konfiguration & Pixel-Policy: `docs/bridge/features/output-config.md`
 - Feature: Assets & Template-Security: `docs/bridge/features/assets-and-template-security.md`
 - Feature: Engine Connection Lifecycle: `docs/bridge/features/engine-connection-lifecycle.md`

@@ -17,3 +17,4 @@ bekommt die alte den Status „abgelöst durch ADR-NNNN“.
 | [0009](0009-live-pgm-windows-media-foundation.md) | Live-PGM unter Windows: Media-Foundation-Hardware-Encoder, OpenSSL statisch, WASAPI | akzeptiert (Umsetzung hinter Schaltern) |
 | [0010](0010-meeting-aufnahmeformat-und-faehigkeiten.md) | Meeting: Aufnahmeformat und Fähigkeiten | akzeptiert (Fähigkeitsmodell und macOS-Codecs umgesetzt; Windows-HEVC, 4K, 50/60 fps folgen; 4K ohne Keying unter macOS umgesetzt hinter `BRIDGE_MEETING_UHD`, am Gerät nicht gemessen, Nachtrag 2026-11-24; Grafik-Formatwächter, Hochformat aus 4K und Kameradrehung als Entwurf, Nachtrag 2026-11-26) |
 | [0011](0011-aufnahme-upload-zur-plattform.md) | Aufnahme-Upload zur Plattform | akzeptiert |
+| [0012](0012-kamera-warmer-wechsel-und-select.md) | Meeting-Kamera: additiver Satz, warmer Wechsel, `camera.select` oeffnet | akzeptiert (macOS; Windows-Aufnahmepfad unveraendert) |

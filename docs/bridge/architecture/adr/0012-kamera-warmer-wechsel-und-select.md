@@ -1,0 +1,62 @@
+# ADR-0012: Meeting-Kamera – additiver Satz, warmer Wechsel, `camera.select` oeffnet
+
+- Status: akzeptiert (Umsetzung macOS; Windows-Aufnahmepfad unveraendert)
+- Datum: 2026-12-09
+
+## Kontext
+Der Klicktest des Product Owners (MacBook M1 Pro, interne plus externe USB-Kamera) zeigte zwei Dinge: Bild-in-Bild
+einschalten und zwischen Kameras wechseln friert das Programm sekundenlang ein, und eine abgestuerzte externe Webcam
+kam trotz Banner „Verbindung wird wiederhergestellt“ nie zurueck.
+
+Ursache im macOS-Backend (`camera_avfoundation.mm`): `startSet` stoppte jede Session – auch die laufende
+Programmkamera –, zaehlte alle Geraete und Formate neu auf und oeffnete die Kameras nacheinander, jede mit Mikrofon.
+`camera.start` tat dasselbe fuer eine Kamera. `camera.select` setzte den Programmzeiger auf eine Kamera ohne Session;
+schlug der folgende Start fehl, blieb das letzte Bild eingefroren auf Sendung. Laufzeitfehler und Geraeteabzug wurden
+nur protokolliert, `reopen()` war nicht implementiert, der Bildstand-Reopen lief nur unter Windows, und die
+Helper-Events erreichten die Bridge unter macOS nie (Start ueber `/usr/bin/open`).
+
+## Entscheidung
+1. **Der Kamerasatz ist additiv.** `startSet` behaelt jede offene Session mit gleichem Geraet und gleicher Groesse,
+   oeffnet nur fehlende Kameras (parallel), schliesst nur nicht mehr angeforderte – und das erst, wenn die neuen laufen.
+   Eine Session mit anderer Groesse oder anderem Geraet wird erst geschlossen, dann geoeffnet: ein Geraet laeuft nie
+   zweimal mit verschiedenen Formaten. Die Programmkamera stoppt nie, solange sie im Satz bleibt.
+2. **Der Programmwechsel ist warm.** Eine offene Kamera, die Bilder liefert, bekommt nur den Zeiger. Eine geschlossene
+   wird neben der laufenden Programmkamera geoeffnet; der Zeiger wandert mit dem ersten Bild (hoechstens 4 s). Schlaegt
+   das fehl, bleibt die alte Kamera auf Sendung, die Antwort ist ein sichtbarer Fehlercode mit Grund, der Zustand folgt
+   dem Backend (kein `camera_running: false`, kein `-1`). Andere offene Kameras bleiben warm; `camera.stop` schliesst alle.
+3. **Der Programmzeiger zeigt nie auf eine Kamera ohne Session.** `camera.select` bei laufender Kamera oeffnet die
+   gewaehlte Kamera auf Verlangen wie `camera.start` (Antwort `opened: true`) statt nur den Zeiger zu bewegen; ohne
+   laufende Kamera merkt es wie bisher die Kamera fuer den naechsten Start (`opened: false`). Die Alternative – `select`
+   bei laufender Kamera abzulehnen – haette den Ablauf „select, dann start“ der Web-App gebrochen; die Alternative, den
+   Zeiger weiter blind zu setzen, war der Fehler.
+4. **Wiederherstellung unter macOS ueber den stable key mit Backoff** (0,5/1/2/5 s, unbegrenzt bis `camera.stop`) nach
+   Laufzeitfehler, Geraeteabzug oder Bildstand; der Geraete-Connect weckt den Reopen sofort. Die PiP-Kamera wird
+   ebenso ueberwacht. Der Fehler steht sticky in `state.get`, bis der Reopen gelingt. Der Windows-Pfad bleibt, wie er ist
+   (`recoverCamera` leitet dort auf das bestehende `reopen()`).
+5. **Helper-Events erreichen die Bridge auch ohne stdout.** Der Helper haelt einen Ring der letzten Event-Zeilen und
+   liefert sie in `state.get` (`events_after_seq` → `helper_events`); die Bridge liest ihn nur, wenn stdout nicht
+   verbunden ist, und behandelt die Zeilen wie stdout-Zeilen.
+6. **Mikrofon nur fuer den Auto-Director**, nie blockierend auf die Freigabe; `denied`/`restricted` lehnt den Director
+   sichtbar ab (`auto_director_microphone_denied`).
+7. **Replay nach Absturz** loescht veraltete Programm-Entscheidungen: ein `cameraStart` loescht `cameraSelect` und
+   `cameraProgramSelect`, ein `cameraOpenSet` zusaetzlich `cameraStart`; `select` und `program_select` ersetzen einander.
+8. **Kontrakt bleibt additiv**: `state.get` bekommt `active_camera_stable_key`, `cameras_open`, `pip_camera_stalled`,
+   `microphone_permission_status`, `helper_events`; `camera.select` bekommt `opened`. Nichts Bestehendes aendert Form.
+
+## Alternativen
+- `camera.select` bei laufender Kamera ablehnen (`camera_select_not_open`): klar, aber bricht den bestehenden
+  Web-Ablauf; verworfen.
+- Beim warmen Wechsel die alte Kamera schliessen: spart USB-Bandbreite, kostet beim Zurueckwechseln wieder Sekunden;
+  verworfen, da genau dieser Wechsel langsam war. Bei Bedarf kann die Web-App den Satz mit `camera.open_set`
+  verkleinern.
+- Event-Log-Datei der Bridge tailen statt Ring in `state.get`: zweiter Leser auf einer Datei, Rotation und
+  Zeilenpuffer in der Bridge; der Ring fuellt die bestehende Poll-Schleife ohne neue Fehlerwege.
+
+## Folgen
+- Mehr offene Sessions gleichzeitig (zwei bis drei Kameras) kosten USB-Bandbreite und etwas CPU; dafuer kein
+  Bildstand beim Wechsel und beim Einschalten von PiP.
+- Zwei Sessions auf einem Geraet gibt es nur im Fall „anderes Geraet, gleicher Index“ nicht; die Groessenaenderung
+  (Keying an/aus) friert die Programmkamera weiterhin kurz ein – bewusst.
+- Nicht am Geraet gemessen: der warme Wechsel und der parallele Start wurden nur gebaut und per Unit-Test geprueft
+  (kein Helper-Start in der Entwicklungsumgebung); Test am MacBook mit externer USB-Kamera steht aus.
+- Doku: `docs/bridge/features/meeting-camera-lifecycle.md`, Status-Kontrakt, Relay-Protokoll, `output-helper.md`.

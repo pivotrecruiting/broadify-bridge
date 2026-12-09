@@ -304,6 +304,19 @@ Log-Zeile `Rejected unknown command: <command>`. Multi-Kamera
 `meeting_camera_pip_set`, `meeting_camera_auto_director`) ist davon nicht
 betroffen.
 
+#### Kamerawechsel (ADR-0012)
+`meeting_camera_select` bei laufender Kamera oeffnet eine nicht offene Kamera
+auf Verlangen (Ergebnis zusaetzlich `opened: boolean`); `meeting_camera_start`
+wechselt unter macOS warm, und ein fehlgeschlagener Wechsel laesst die
+bisherige Kamera auf Sendung (`camera_start_failed` / `camera_select_failed`
+mit Grund). `meeting_camera_open_set` ist additiv. `meeting_camera_pip_set` und
+`meeting_camera_open_set` loesen jetzt einen Status-Push aus. Neue Fehlercodes:
+`auto_director_microphone_denied` (`meeting_camera_auto_director`). Neue
+additive Felder in `meeting_status.engine`: `active_camera_stable_key`,
+`cameras_open`, `pip_camera_stalled`, `microphone_permission_status`
+(Details im [Meeting Status Contract](./meeting-status-contract.md) und in
+[meeting-camera-lifecycle.md](./meeting-camera-lifecycle.md)).
+
 ### command_result
 Antwort der Bridge.
 ```json
