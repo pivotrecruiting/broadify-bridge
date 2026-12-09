@@ -1,4 +1,4 @@
-import { PGM_SDP_MAX_BYTES, PgmWebrtcOfferSchema, isSaneRecvonlyOffer } from "./pgm-command-schemas.js";
+import { MeetingProgramOfferSchema, PGM_SDP_MAX_BYTES, PgmWebrtcOfferSchema, isSaneRecvonlyOffer } from "./pgm-command-schemas.js";
 
 const OFFER = ["v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "t=0 0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=recvonly", "a=rtpmap:96 H264/90000"].join("\r\n");
 
@@ -28,5 +28,16 @@ describe("PgmWebrtcOfferSchema", () => {
     expect(PgmWebrtcOfferSchema.safeParse({ ...base, extra: 1 }).success).toBe(false);
     expect(PgmWebrtcOfferSchema.safeParse({ ...base, session_id: "nope" }).success).toBe(false);
     expect(PgmWebrtcOfferSchema.safeParse({ ...base, ice_servers: [{ urls: [] }] }).success).toBe(false);
+  });
+
+  it("takes the ladder profile for the meeting program only (the PGM profile belongs to pgm_source_select)", () => {
+    // Additive: an offer without a profile is unchanged; "remote" picks the 720p tier for the viewer's path.
+    expect(MeetingProgramOfferSchema.parse(base)).not.toHaveProperty("profile");
+    expect(MeetingProgramOfferSchema.parse({ ...base, profile: "remote" })).toMatchObject({ profile: "remote" });
+    expect(MeetingProgramOfferSchema.safeParse({ ...base, profile: "auto" }).success).toBe(true);
+    expect(MeetingProgramOfferSchema.safeParse({ ...base, profile: "lan" }).success).toBe(true);
+    expect(MeetingProgramOfferSchema.safeParse({ ...base, profile: "4k" }).success).toBe(false);
+    expect(MeetingProgramOfferSchema.safeParse({ ...base, extra: 1 }).success).toBe(false);
+    expect(PgmWebrtcOfferSchema.safeParse({ ...base, profile: "remote" }).success).toBe(false);
   });
 });
