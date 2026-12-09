@@ -26,7 +26,7 @@ using broadify::meeting::resolveCameraUpscaleReason;
 
 namespace {
 
-// 9:16 at 30 fps on an Apple Silicon Mac with the release switch, from a
+// 9:16 at 30 fps on an Apple Silicon Mac with at least 16 GB, from a
 // camera that delivers 4K at 25 and 30 fps, keying off.
 CameraCapturePlanInput portrait30() {
   CameraCapturePlanInput input;

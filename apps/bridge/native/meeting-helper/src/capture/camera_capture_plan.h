@@ -16,8 +16,7 @@ enum class CameraUpscaleReason {
   // The camera has no large enough mode (no 4K; or 720p in a 1080p program).
   CameraSize,
   // This machine/bridge does not capture 4K for a portrait program
-  // (--camera-uhd-portrait-max-fps not given: Windows, Intel Mac, < 16 GB,
-  // release switch off).
+  // (--camera-uhd-portrait-max-fps not given: Windows, Intel Mac, < 16 GB).
   Host,
   // The camera has 4K, but not at the program frame rate (Cam Link 4K: 4K
   // up to 30 fps).

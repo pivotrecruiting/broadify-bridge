@@ -17,8 +17,8 @@ Use the helper sidecar event log (`meeting-helper-events.log`) plus
 | Budget visible | Program-loop overhead is visible and causes tier/cadence reaction instead of hidden drops. | `frame_overhead_ms` and `budget_threshold_ms` are present; `keyer_budget_overrun` is followed by a tier step or `keyer_budget_recovered` within 2 s. |
 | Windows SHM | VCam DLL reaches SHM quickly after helper start. | VCam log transport switches away from TCP; expected within about 3 s when mappings are healthy. |
 | macOS keyed continuity | No raw/un-keyed camera frame appears during normal keyer cadence skips. | `keyer_degradation_stage_change` reports `fused`/`no_subject`, plus no unexpected `passthrough`; camera stalls emit `camera_stalled` and `camera_recovered`. |
-| Portrait camera (macOS, ADR-0010 addendum 2026-11-26) | Sharp 9:16: a camera mounted upright with `meeting_camera_rotation_set` 90/270, or a 4K camera at 25/30 fps with `BRIDGE_MEETING_UHD=1`. Only after the owner's go, see `docs/bridge/architecture/meeting-portrait-camera-design.md`, section 9. | `engine.camera_format`: turned camera `rotation` 90, `scale_factor` 1.000, `upscaled:false`; 4K camera `requested_width:3840`, `scale_factor` 0.889; 1080p camera upright `scale_factor` 1.778 with an `upscale_reason`; keying on in 4K logs `camera_capture_lowered`; a turned camera in 16:9 `fit:"contain"`. |
-| 4K program (macOS, `BRIDGE_MEETING_UHD=1`) | 3840x2160 holds its rate without keying; Teams/Zoom and the web preview stay 1080p. Only after the owner's go, see [4K program (macOS)](#4k-program-macos). | `state.get.program_format` 3840x2160; `engine.camera_format` 3840x2160 with a 4K camera; `compositor_backend:"metal"`; `keyer.get.metrics.program_fps` >= 29.9, `preview_downscale_ms` about 2, `recorder_ms`, `vcam_publish_dropped` not rising; raw-frame handshake 1920x1080. |
+| Portrait camera (macOS, ADR-0010 addendum 2026-11-26) | Sharp 9:16: a camera mounted upright with `meeting_camera_rotation_set` 90/270, or a 4K camera at 25/30 fps on an Apple Silicon Mac with at least 16 GB. Only after the owner's go, see `docs/bridge/architecture/meeting-portrait-camera-design.md`, section 9. | `engine.camera_format`: turned camera `rotation` 90, `scale_factor` 1.000, `upscaled:false`; 4K camera `requested_width:3840`, `scale_factor` 0.889; 1080p camera upright `scale_factor` 1.778 with an `upscale_reason`; keying on in 4K logs `camera_capture_lowered`; a turned camera in 16:9 `fit:"contain"`. |
+| 4K program (macOS, released 2026-12-09 without a device test) | 3840x2160 holds its rate without keying; Teams/Zoom and the web preview stay 1080p. The acceptance test still to run, only after the owner's go, see [4K program (macOS)](#4k-program-macos). | `state.get.program_format` 3840x2160; `engine.camera_format` 3840x2160 with a 4K camera; `compositor_backend:"metal"`; `keyer.get.metrics.program_fps` >= 29.9, `preview_downscale_ms` about 2, `recorder_ms`, `vcam_publish_dropped` not rising; raw-frame handshake 1920x1080. |
 
 ## Camera capture formats (macOS)
 
@@ -76,10 +76,12 @@ swift -e 'import AVFoundation; for d in AVCaptureDevice.devices(for: .video) { p
 ## 4K program (macOS)
 
 ADR-0010, addendum "4K nur ohne Keying, macOS". Implemented and unit-tested,
-**not yet measured on a device**; the bridge reports `program_formats.uhd`
-only with `BRIDGE_MEETING_UHD=1`, and only on Apple Silicon with at least
-16 GB (`isMeetingUhdHost`). The device test (design doc
-`docs/bridge/architecture/meeting-4k-program-design.md`, section 8) needs the
+**released on 2026-12-09 by owner decision without the device test, not yet
+measured on a device**; the bridge reports `program_formats.uhd` on every
+Apple Silicon Mac with at least 16 GB (`isMeetingUhdHost`; the former switch
+`BRIDGE_MEETING_UHD` is gone). The device test (design doc
+`docs/bridge/architecture/meeting-4k-program-design.md`, section 8) is the
+acceptance test still to run; it needs the
 owner's go and a time window, the RC app closed and an own bridge identity,
 a camera that really delivers 3840x2160, at least 60 GB free on the internal
 SSD, and Teams or Zoom. About 60 to 75 minutes.

@@ -48,15 +48,21 @@ Local commits only; nothing is pushed, no bridge/helper/renderer instance is sta
    suites, `npm run test:release-contracts`, `npm run build:protocol`, `npm run build:bridge` pass.
 
 ## Review
-- Round: 0/3
-- Verdict: (pending)
-- Must-fix (open):
+- Round: 1/3
+- Verdict: PASS (all criteria met, checks below run by Claude)
+- Must-fix (open): none
 - Notes (non-blocking): released without the device test by owner decision; the risk stays with the device test
-  (design doc section 8), which is the acceptance test still to run.
-- Handoff to human (if any):
+  (design doc section 8), which is the acceptance test still to run. The two status suites
+  (`command-router.test.ts`, `server-registration.test.ts`) now expect `uhd`/`camera_uhd_portrait` depending on the
+  machine running the test (`isMeetingUhdHost(currentMeetingHost())`). Two comments in the meeting helper
+  (`camera_capture_plan.h`, `camera_capture_plan_test.cpp`) lost the words "release switch"; comments only, no
+  native build needed.
+- Handoff to human (if any): none. Risk: untested on a device.
 
 ## Verification
-- [ ] Tests pass
-- [ ] Lint / type-check pass
+- [x] Tests pass: `npm run test:jest` -> 249 suites / 3325 tests passed; the four touched suites 268/268;
+      `npm run test:release-contracts` 142/142 passed
+- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:protocol` and `npm run build:bridge` (tsc) clean
 - [ ] Browser-verified (if UI-affecting) — n/a (capability gate; no bridge may be started)
-- [ ] Before/after: with the switch in place the new host-only test fails (no `uhd` without env), without it passes
+- [x] Before/after: the new test file against the HEAD sources (switch in place) -> 9 failed / 85 passed, each for
+      the right reason (no `uhd` / no `camera_uhd_portrait` without the env variable); with the new sources 94/94

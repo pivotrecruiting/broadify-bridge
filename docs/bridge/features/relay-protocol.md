@@ -189,8 +189,8 @@ wird mit `meeting_keyer_fps_unsupported` und
 Keying läuft; darüber antwortet `meeting_keyer_configure` mit `enabled: true`
 mit `meeting_keyer_resolution_unsupported` und
 `data { program_height, keyer_max_height }` (vor der Bildraten-Prüfung) – und
-`uhd` (optional, nur macOS auf Apple Silicon mit mindestens 16 GB, bis zum
-Gerätetest nur mit `BRIDGE_MEETING_UHD=1`)
+`uhd` (optional, nur macOS auf Apple Silicon mit mindestens 16 GB; seit
+2026-12-09 ohne Schalter freigegeben)
 – das 4K-Programm `{ width: 3840, height: 2160, fps: [25, 30] }`, nur
 Querformat, nie mit Keying. `recording_probe` (optional) – Zustand
 der Encoder-Probe des Helpers: `pending`, `done` oder `failed`. `recording`
