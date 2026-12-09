@@ -1,61 +1,62 @@
-# Task: Delete meeting content from the bridge (`meeting_media_delete`)
+# Task: Release the 4K program without the `BRIDGE_MEETING_UHD` switch
 
 ## Raw request
-Product owner (2026-12-07): "Everything I can upload on the scene page I must also be able to delete there."
-Logos and backgrounds (Supabase assets) can already be deleted on `/scene`. Content (presentations, videos) lives
-in the bridge's local media library (`meeting_media_fetch` stores it), and no relay command deletes it.
+Owner decision (2026-12-09): the 4K program (UHD) is released now **without** the planned device test. The release
+switch `BRIDGE_MEETING_UHD` goes; the host check (Apple Silicon, at least 16 GB) stays. The device test plan remains
+in the design doc as the acceptance test still to run.
 Local commits only; nothing is pushed, no bridge/helper/renderer instance is started.
 
 ## Context
 - Customer / project: broadify bridge
-- Worktree / branch: ~/broadify-bridge-worktrees/meeting-media-delete,
-  feature/meeting-media-delete
-- Base branch: dev (a1040b2d)
-- Web counterpart: broadify web, branch `fix-scene-content-delete` (shows an update hint on older bridges)
-- Relay: unchanged (forwards unknown commands with its default fast policy)
+- Worktree / branch: ~/broadify-bridge-worktrees/meeting-uhd-release, feature/meeting-uhd-release
+- Base branch: dev (8ff330a7, rc.29)
+- Decision record: ADR-0010, addendum "4K nur ohne Keying, macOS" (2026-11-24) and addendum 2026-11-26
+  (`camera_uhd_portrait` shares the gate); design `docs/bridge/architecture/meeting-4k-program-design.md`.
+- Web app: unchanged; it already reads `program_formats.uhd` and `camera_uhd_portrait` from `get_status`.
 
 ## Plan
-1. **Command.** `meeting_media_delete { asset_id }` (snake_case like `meeting_media_get`), wired exactly like
-   `meeting_media_get`: strict schema, allowlist, handler case, policy (side effect, fast budget,
-   invalidates `meeting.media`), protocol types, docs.
-2. **Lane.** The command runs on the `meeting.graphics` lane, the lane of `meeting_content_video_set`, so the
-   on-air check below cannot race with a video being put on air.
-3. **On air: refuse.** The bridge never changes the program implicitly; content leaves the program only by an
-   explicit content command. A missing asset today is a plain command error and the program stays as it is.
-   So a delete of content that is on air is refused with `errorCode: "meeting_media_asset_on_air"`:
-   - video: `content_source.video.asset_id` (the bridge's own content layer state);
-   - presentation: the helper's `program.media_layer` (`enabled`, not `source: "screen"`, same `asset_id`),
-     read best effort from `state.get` while the engine runs.
-4. **Not found.** An id without a stored asset answers `errorCode: "meeting_media_asset_not_found"`.
-   An id with an invalid shape is a validation error, as for `meeting_media_get`.
-5. **Render in flight.** A render that finishes after the delete must not bring the asset back: the service
-   remembers deleted ids, skips metadata writes for them, and removes the folder again when the render ends.
+1. **Switch out.** `meeting-capabilities.ts`: remove `MEETING_UHD_ENV`, `isMeetingUhdReleased` and the `env`
+   parameter of `getMeetingProgramFormatLimits`, `getMeetingCameraUhdPortrait` and `getMeetingCapabilities`
+   (`MeetingCapabilityDepsT.env`). `uhd` and `camera_uhd_portrait` depend only on the platform (`darwin`) and the
+   host check `isMeetingUhdHost` (arm64, at least `MEETING_UHD_MIN_MEMORY_BYTES`); the recording heights keep
+   following the encoder probe (`encoder.uhd`).
+2. **Plumbing.** `meeting-helper-manager.ts`: `resolveMeetingHelperCameraUhdPortraitArgs` loses its `environment`
+   parameter. No other reader of the variable exists in electron, scripts, config or release contracts (grep).
+3. **Tests.** `meeting-capabilities.test.ts`: drop the env fixtures and the "reads the switch" case; the gate cases
+   become host cases ("darwin + arm64 + 32 GB -> uhd present", "arm64 with 8 GB -> none", "x64 -> none",
+   "win32/linux -> none"). Comments in `command-router.test.ts`, `server-registration.test.ts` and the
+   helper-manager test lose the switch; the test environment host (this Mac) is what those suites see, so their
+   expectations take `isMeetingUhdHost(currentMeetingHost())` into account where `uhd` would now appear.
+4. **Docs.** ADR-0010 status + decision note (released 2026-12-09 without device test by owner decision; the device
+   test plan in the design doc, section 8, remains the acceptance test to run), ADR README row, design doc header,
+   sections 2.6, 6 and 8, portrait design 3.4/9, field checklist, `meeting-status-contract.md`,
+   `meeting-recording.md`, `relay-protocol.md`, protocol JSDoc (`packages/protocol/src/index.ts` and the tracked
+   `dist/index.d.ts` through `npm run build:protocol`).
 
 ## Acceptance criteria
-1. `meeting_media_delete` is in the allowlist, has a side-effect policy (fast, `meeting.graphics` lane,
-   invalidates `meeting.media`), and is handled by the meeting handler (tests).
-2. Success removes the asset folder and answers `{ asset_id, deleted: true }`; the asset no longer appears in
-   `listAssets` (service test with a real temp dir).
-3. Unknown id → `success: false`, `errorCode: "meeting_media_asset_not_found"`; invalid payload → validation
-   error (tests).
-4. Video on air (content_source) or presentation on air (helper media layer) → `success: false`,
-   `errorCode: "meeting_media_asset_on_air"`, nothing deleted (tests). Screen share with the same stale
-   asset id does not block (test).
-5. A render finishing after the delete leaves no folder and no metadata (service test).
-6. Protocol package exports the payload/result types and error codes; relay protocol doc lists the command.
-7. `npm run lint`, `npm run test:jest`, `npm run build:protocol`, `npm run build:bridge` pass. No native code
-   changes (no ctest needed).
+1. No file in the repo reads or names `BRIDGE_MEETING_UHD`, `MEETING_UHD_ENV` or `isMeetingUhdReleased`, except
+   the ADR/design history that records that the switch existed and was removed (grep).
+2. `getMeetingProgramFormatLimits("darwin", { arch: "arm64", totalMemoryBytes: 32 GB })` reports `uhd`
+   `{ 3840, 2160, [25, 30] }`; arm64 with 8 GB, x64 with any memory, and win32/linux report no `uhd` (tests).
+3. `getMeetingCameraUhdPortrait` and `capabilities.meeting.camera_uhd_portrait` follow the same gate (tests);
+   `resolveMeetingHelperCameraUhdPortraitArgs("darwin", host)` passes `--camera-uhd-portrait-max-fps 30` on a
+   qualifying Mac and nothing otherwise (test).
+4. The base envelope, `keyer_max_height: 1080` and the recording heights (2160 only with `uhd` and a 4K encoder)
+   are unchanged (existing tests still pass).
+5. Docs name the release date and the owner decision, and no doc still says the bridge needs the switch.
+6. `npm run lint`, `npx jest apps/bridge/src/services/meeting/meeting-capabilities.test.ts` and the other touched
+   suites, `npm run test:release-contracts`, `npm run build:protocol`, `npm run build:bridge` pass.
 
 ## Review
-- Round: 1/3
-- Verdict: PASS (all criteria met, checks below run by Claude)
-- Must-fix (open): none
-- Notes (non-blocking): presentation on-air check reads the helper best effort; a helper that does not answer
-  never blocks a delete. Web counterpart shows "update the Bridge" on `error: "Unknown command"`.
-- Handoff to human (if any): none
+- Round: 0/3
+- Verdict: (pending)
+- Must-fix (open):
+- Notes (non-blocking): released without the device test by owner decision; the risk stays with the device test
+  (design doc section 8), which is the acceptance test still to run.
+- Handoff to human (if any):
 
 ## Verification
-- [x] Tests pass: `npm test` -> jest 249 suites / 3324 tests passed; release contracts 142/142 passed
-- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:protocol` and `npm run build:bridge` (tsc) clean
-- [ ] Browser-verified (if UI-affecting) — n/a (bridge command; no bridge may be started)
-- [x] Before/after: without the deleted-id guard the render test fails (folder written back), with it it passes
+- [ ] Tests pass
+- [ ] Lint / type-check pass
+- [ ] Browser-verified (if UI-affecting) — n/a (capability gate; no bridge may be started)
+- [ ] Before/after: with the switch in place the new host-only test fails (no `uhd` without env), without it passes
