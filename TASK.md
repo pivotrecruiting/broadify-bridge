@@ -102,15 +102,21 @@ additive set, replay rules).
     helper tests, built with cmake, nothing launched) pass.
 
 ## Review
-- Round: 0/3
-- Verdict: (pending)
-- Must-fix (open):
-- Notes (non-blocking):
-- Handoff to human (if any): device test on the MacBook (internal + external USB camera) after merge; the
-  parallel start and the first-frame wait were not measured on hardware here.
+- Round: 1/3
+- Verdict: PASS (all criteria met; checks below run by Claude, outputs recorded)
+- Must-fix (open): none
+- Notes (non-blocking): the stub camera of `control_server_test` keeps the Windows "start replaces the set"
+  semantics, so the additive macOS behaviour is covered by the pure-policy tests and the AVFoundation code is
+  compile-checked only (no device, no helper start here). `camera.start` on macOS keeps other open cameras as warm
+  standbys; the webapp can shrink the set with `camera.open_set` if USB bandwidth matters.
+- Handoff to human (if any): device test on the MacBook (internal + external USB camera): PiP on/off, switch,
+  unplug/replug the external camera, keyer on/off while two cameras are open. The parallel start and the
+  first-frame wait were not measured on hardware here.
 
 ## Verification
-- [ ] Tests pass (jest + ctest)
-- [ ] Lint / type-check pass (`npm run lint`, `npm run build:bridge`)
+- [x] Tests pass: native `ctest` 77/77 (meeting helper build dir, MODNET off, nothing launched); jest
+  `apps/bridge/src/services/meeting` 26 suites / 617 tests passed
+- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:bridge` (tsc) clean
 - [ ] Browser-verified (if UI-affecting) — n/a, no helper/bridge may be started here
-- [ ] Before/after: the new control-server assertions fail against the old `camera.select`/`camera.start` code
+- [x] Before/after: with the dev `control_server.cpp` the extended `control_server_test` fails at
+  "camera.select while running did not open the switched-to camera"; with the change it passes
