@@ -54,4 +54,8 @@ if(HELPER_COMMON_BUILD_TESTS)
   add_executable(recording_encode_policy_test tests/recording_encode_policy_test.cpp)
   target_link_libraries(recording_encode_policy_test PRIVATE helper_common)
   add_test(NAME recording_encode_policy_test COMMAND recording_encode_policy_test)
+  # Bounded ring of recent helper events (polled by state.get on macOS).
+  add_executable(helper_event_ring_test tests/helper_event_ring_test.cpp)
+  target_link_libraries(helper_event_ring_test PRIVATE helper_common)
+  add_test(NAME helper_event_ring_test COMMAND helper_event_ring_test)
 endif()
