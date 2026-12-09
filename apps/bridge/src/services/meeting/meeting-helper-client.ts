@@ -77,8 +77,15 @@ export class MeetingHelperClient extends LineRpcClient {
     return this.rpc("control.shutdown");
   }
 
-  async getState(): Promise<Record<string, unknown>> {
-    return this.rpc("state.get");
+  /**
+   * `events_after_seq`: the helper answers with `helper_events` (its recent
+   * event lines after that seq) so a bridge without the helper's stdout
+   * (macOS, LaunchServices launch) still sees camera health events.
+   */
+  async getState(
+    options?: { events_after_seq?: number },
+  ): Promise<Record<string, unknown>> {
+    return options ? this.rpc("state.get", options) : this.rpc("state.get");
   }
 
   async getPipelineState(): Promise<Record<string, unknown>> {

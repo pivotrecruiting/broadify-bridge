@@ -943,6 +943,7 @@ export async function handleMeetingCommand(
       );
       if (result.success) {
         meetingHelperManager.noteCameraCall("cameraOpenSet", options);
+        meetingHelperManager.requestStatusPublish("camera_open_set");
       }
       return result;
     }
@@ -974,6 +975,7 @@ export async function handleMeetingCommand(
       );
       if (result.success) {
         meetingHelperManager.noteCameraCall("cameraPipSet", options);
+        meetingHelperManager.requestStatusPublish("camera_pip_set");
       }
       return result;
     }

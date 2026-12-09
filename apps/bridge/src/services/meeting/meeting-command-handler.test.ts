@@ -2598,11 +2598,17 @@ describe("meeting-command-handler", () => {
         { camera_index: 1 },
         "camera_program_select",
       ],
+      // PiP on/off and the open set change the program picture; without a
+      // forced publish the webapp waited up to a poll interval for it.
+      ["meeting_camera_pip_set", { camera_index: 1 }, "camera_pip_set"],
+      ["meeting_camera_open_set", { camera_indices: [0, 1] }, "camera_open_set"],
     ])("%s requests a status publish", async (command, payload, reason) => {
       mockClient.cameraSelect.mockResolvedValue({ ok: true });
       mockClient.cameraStart.mockResolvedValue({ ok: true });
       mockClient.cameraStop.mockResolvedValue({ ok: true });
       mockClient.cameraProgramSelect.mockResolvedValue({ ok: true });
+      mockClient.cameraPipSet.mockResolvedValue({ ok: true, pip_index: 1 });
+      mockClient.cameraOpenSet.mockResolvedValue({ ok: true, program_index: 0, open: [0, 1] });
       mockClient.screenStart.mockResolvedValue({ ok: true });
       mockClient.screenStop.mockResolvedValue({ ok: true });
       mockClient.screenPick.mockResolvedValue({ ok: true });

@@ -903,6 +903,62 @@ describe("meeting-helper-manager", () => {
       });
     });
 
+    describe("replay list: a newer program decision drops the stale ones", () => {
+      it("cameraStart drops an older select and program_select", () => {
+        const manager = new MeetingHelperManager();
+        manager.noteCameraCall("cameraSelect", { stable_key: "cam-b" });
+        manager.noteCameraCall("cameraProgramSelect", { camera_index: 1 });
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-a" });
+        expect(manager.restorableCameraCallMethods()).toEqual(["cameraStart"]);
+      });
+
+      it("cameraOpenSet redefines the open set and the program", () => {
+        const manager = new MeetingHelperManager();
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-a" });
+        manager.noteCameraCall("cameraSelect", { stable_key: "cam-b" });
+        manager.noteCameraCall("cameraPipSet", { camera_index: 1 });
+        manager.noteCameraCall("cameraOpenSet", { camera_indices: [1, 0] });
+        expect(manager.restorableCameraCallMethods()).toEqual([
+          "cameraOpenSet",
+          "cameraPipSet",
+        ]);
+      });
+
+      it("select after start stays (it is the newer program choice)", () => {
+        const manager = new MeetingHelperManager();
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-a" });
+        manager.noteCameraCall("cameraSelect", { stable_key: "cam-b" });
+        expect(manager.restorableCameraCallMethods()).toEqual([
+          "cameraStart",
+          "cameraSelect",
+        ]);
+      });
+
+      it("select and program_select replace each other", () => {
+        const manager = new MeetingHelperManager();
+        manager.noteCameraCall("cameraOpenSet", { camera_indices: [0, 1] });
+        manager.noteCameraCall("cameraSelect", { stable_key: "cam-b" });
+        manager.noteCameraCall("cameraProgramSelect", { camera_index: 0 });
+        expect(manager.restorableCameraCallMethods()).toEqual([
+          "cameraOpenSet",
+          "cameraProgramSelect",
+        ]);
+        manager.noteCameraCall("cameraSelect", { stable_key: "cam-b" });
+        expect(manager.restorableCameraCallMethods()).toEqual([
+          "cameraOpenSet",
+          "cameraSelect",
+        ]);
+      });
+
+      it("stop clears everything", () => {
+        const manager = new MeetingHelperManager();
+        manager.noteCameraCall("cameraOpenSet", { camera_indices: [0, 1] });
+        manager.noteCameraCall("cameraPipSet", { camera_index: 1 });
+        manager.noteCameraStopped();
+        expect(manager.restorableCameraCallMethods()).toEqual([]);
+      });
+    });
+
     it("replays the keyer before the cameras, so a keyed camera opens once at 1080p", async () => {
       const manager = new MeetingHelperManager();
       const calls: string[] = [];
@@ -1185,6 +1241,146 @@ describe("meeting-helper-manager", () => {
       expect(mockPublishBridgeEvent).not.toHaveBeenCalledWith(
         expect.objectContaining({ event: "meeting_error" }),
       );
+    });
+
+    it.each([
+      ["camera_runtime_error", { camera_index: 1, reason: "device stopped" }],
+      ["camera_disconnected", { camera_index: 1, device_name: "USB Cam" }],
+      ["camera_first_frame_timeout", { camera_index: 1, reason: "USB Cam" }],
+    ])("forwards %s as a status publish and one error event", (type, fields) => {
+      const manager = new MeetingHelperManager();
+      const publishStatus = jest.fn(async () => {});
+      const internals = manager as unknown as {
+        publishStatus: (reason: string, force: boolean) => Promise<void>;
+        handleStdoutLine: (line: string, logger: typeof mockLogger) => void;
+      };
+      internals.publishStatus = publishStatus;
+      mockPublishBridgeEvent.mockClear();
+
+      internals.handleStdoutLine(JSON.stringify({ type, ...fields }), mockLogger);
+
+      expect(publishStatus).toHaveBeenCalledWith(type, true);
+      expect(mockPublishBridgeEvent).toHaveBeenCalledTimes(1);
+      expect(mockPublishBridgeEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: "meeting_error",
+          data: expect.objectContaining({ code: type }),
+        }),
+      );
+    });
+
+    it.each(["camera_connected", "camera_interrupted", "camera_resumed", "camera_program_switched"])(
+      "forwards %s as a status publish without an error event",
+      (type) => {
+        const manager = new MeetingHelperManager();
+        const publishStatus = jest.fn(async () => {});
+        const internals = manager as unknown as {
+          publishStatus: (reason: string, force: boolean) => Promise<void>;
+          handleStdoutLine: (line: string, logger: typeof mockLogger) => void;
+        };
+        internals.publishStatus = publishStatus;
+        mockPublishBridgeEvent.mockClear();
+
+        internals.handleStdoutLine(JSON.stringify({ type, camera_index: 0 }), mockLogger);
+
+        expect(publishStatus).toHaveBeenCalledWith(type, true);
+        expect(mockPublishBridgeEvent).not.toHaveBeenCalledWith(
+          expect.objectContaining({ event: "meeting_error" }),
+        );
+      },
+    );
+
+    describe("helper events from state.get (macOS, stdout not connected)", () => {
+      type EventInternalsT = {
+        stdoutConnected: boolean;
+        lastHelperEventSeq: number;
+        handleStdoutLine: jest.Mock;
+        consumeHelperEvents: (engineState: Record<string, unknown>) => void;
+      };
+      const armed = (stdoutConnected: boolean) => {
+        const manager = new MeetingHelperManager();
+        const internals = manager as unknown as EventInternalsT;
+        internals.stdoutConnected = stdoutConnected;
+        internals.handleStdoutLine = jest.fn();
+        return internals;
+      };
+
+      it("routes each new event line through the stdout handler once", () => {
+        const internals = armed(false);
+        const ring = {
+          seq: 2,
+          events: [
+            { seq: 1, line: { type: "camera_runtime_error", camera_index: 1 } },
+            { seq: 2, line: { type: "camera_reopen_scheduled", camera_index: 1 } },
+          ],
+        };
+
+        internals.consumeHelperEvents({ helper_events: ring });
+        internals.consumeHelperEvents({ helper_events: ring });
+
+        expect(internals.handleStdoutLine).toHaveBeenCalledTimes(2);
+        expect(internals.handleStdoutLine).toHaveBeenNthCalledWith(
+          1,
+          JSON.stringify({ type: "camera_runtime_error", camera_index: 1 }),
+          expect.anything(),
+        );
+        expect(internals.lastHelperEventSeq).toBe(2);
+      });
+
+      it("advances the seq to the helper's newest even without new lines", () => {
+        const internals = armed(false);
+        internals.consumeHelperEvents({ helper_events: { seq: 7, events: [] } });
+        expect(internals.lastHelperEventSeq).toBe(7);
+        expect(internals.handleStdoutLine).not.toHaveBeenCalled();
+      });
+
+      it("ignores the ring while stdout is connected (Windows, dev spawn)", () => {
+        const internals = armed(true);
+        internals.consumeHelperEvents({
+          helper_events: {
+            seq: 1,
+            events: [{ seq: 1, line: { type: "camera_stalled", age_ms: 1500 } }],
+          },
+        });
+        expect(internals.handleStdoutLine).not.toHaveBeenCalled();
+        expect(internals.lastHelperEventSeq).toBe(0);
+      });
+
+      it("tolerates an older helper without helper_events", () => {
+        const internals = armed(false);
+        internals.consumeHelperEvents({ camera_running: true });
+        internals.consumeHelperEvents({ helper_events: "nope" });
+        expect(internals.handleStdoutLine).not.toHaveBeenCalled();
+      });
+
+      it("asks state.get only for events after the last seen seq", async () => {
+        const manager = new MeetingHelperManager();
+        const getState = jest.fn(async () => ({
+          camera_running: true,
+          helper_events: { seq: 3, events: [] },
+        }));
+        const internals = manager as unknown as {
+          state: string;
+          stdoutConnected: boolean;
+          lastHelperEventSeq: number;
+          client: unknown;
+        };
+        internals.state = "running";
+        internals.stdoutConnected = false;
+        internals.lastHelperEventSeq = 2;
+        internals.client = {
+          getState,
+          framebusStatus: jest.fn().mockResolvedValue({}),
+          keyerGet: jest.fn().mockResolvedValue({}),
+          recordingStatus: jest.fn().mockResolvedValue({ recording: null }),
+          virtualCameraStatus: jest.fn().mockResolvedValue(null),
+        };
+
+        await manager.getFullStatus();
+
+        expect(getState).toHaveBeenCalledWith({ events_after_seq: 2 });
+        expect(internals.lastHelperEventSeq).toBe(3);
+      });
     });
 
     it("ignores the noisy camera_reopen_attempt event", () => {
