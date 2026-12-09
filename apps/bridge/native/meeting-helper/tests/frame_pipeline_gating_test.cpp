@@ -12,6 +12,7 @@ using broadify::meeting::clampFramePacingDeadline;
 using broadify::meeting::earlyCameraWakeRenderDeadline;
 using broadify::meeting::framePacingDeadlineReached;
 using broadify::meeting::fusedKeyerHoldScale;
+using broadify::meeting::shouldPublishPreviewHeartbeat;
 using broadify::meeting::shouldRenderEarlyCameraWake;
 using broadify::meeting::shouldRunFusedKeyerWork;
 using broadify::meeting::shouldRunProgramWork;
@@ -108,6 +109,54 @@ int main() {
       ok &= expect(gate.shouldPublish(true, true, start + interval * 6),
                    "the next rendered frame is published once a consumer is there");
     }
+  }
+
+  // Program stream heartbeat. A still program publishes nothing through the
+  // gate; with a program stream viewer the cached frame goes out again on the
+  // pipeline's 1 s heartbeat, so over a still second the viewer gets exactly
+  // one frame. Without a viewer (MJPEG-only consumers included) nothing.
+  {
+    const auto interval = std::chrono::milliseconds(33);
+    const auto heartbeat = std::chrono::milliseconds(1000);
+    const auto start =
+        std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    for (const int viewers : {0, 1, 2}) {
+      PreviewPublishGate gate(interval, 1u);
+      auto lastHeartbeatAt = start;
+      int published = 0;
+      int heartbeats = 0;
+      // One rendered frame, then 60 still ticks (two seconds of program).
+      for (int tick = 0; tick <= 60; ++tick) {
+        const auto at = start + interval * tick;
+        const bool heartbeatDue = at - lastHeartbeatAt >= heartbeat;
+        const bool rendered = tick == 0;
+        bool publish = gate.shouldPublish(rendered, /*consumerActive=*/true, at);
+        if (shouldPublishPreviewHeartbeat(viewers, /*hasProgramFrame=*/true,
+                                          publish, heartbeatDue)) {
+          publish = true;
+          lastHeartbeatAt = at;
+          ++heartbeats;
+        }
+        published += publish ? 1 : 0;
+      }
+      if (viewers == 0) {
+        ok &= expect(heartbeats == 0 && published == 1,
+                     "a still program without a stream viewer publishes the rendered frame only");
+      } else {
+        // Tick 31 (1.023 s) is due; the next one (2.023 s) lies beyond the
+        // 60 ticks: one heartbeat after the render, never two in one second.
+        ok &= expect(heartbeats == 1 && published == 2,
+                     "a still program with a stream viewer publishes once per heartbeat");
+      }
+    }
+    ok &= expect(!shouldPublishPreviewHeartbeat(1, false, false, true),
+                 "heartbeat needs a program frame");
+    ok &= expect(!shouldPublishPreviewHeartbeat(1, true, true, true),
+                 "a tick that publishes anyway is no heartbeat");
+    ok &= expect(!shouldPublishPreviewHeartbeat(1, true, false, false),
+                 "no heartbeat before it is due");
+    ok &= expect(shouldPublishPreviewHeartbeat(1, true, false, true),
+                 "heartbeat due with a viewer, a frame and nothing published");
   }
 
   // Fused keyer hold scale: doubled only when the keyer runs above 30 times

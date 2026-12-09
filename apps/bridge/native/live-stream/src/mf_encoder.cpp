@@ -544,6 +544,12 @@ class Session : public std::enable_shared_from_this<Session> {
     return stop_;
   }
 
+  /** The session gave up after kMaxConsecutiveErrors (or an event failure): every enqueue() fails from now on. */
+  bool failed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failed_;
+  }
+
   // Tries the candidates in policy order; the first one that configures wins.
   bool open() {
     std::vector<MfEncoderCandidate> candidates;
@@ -1202,6 +1208,12 @@ class MediaFoundationEncoder final : public VideoEncoder {
   bool encode(const CapturedFrame &frame, bool forceKeyframe) override {
     const std::shared_ptr<Session> session = current();
     return session && session->enqueue(frame, forceKeyframe);
+  }
+
+  // A failed session refuses every frame; the owner rebuilds (configure() replaces the session).
+  bool broken() const override {
+    const std::shared_ptr<Session> session = current();
+    return session && session->failed();
   }
 
   void setBitrate(uint32_t bitrateKbps, uint32_t maxBitrateKbps) override {

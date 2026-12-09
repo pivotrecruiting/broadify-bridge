@@ -134,6 +134,10 @@ std::string PgmEngine::statusJsonLocked() const {
     out << "null";
   }
   out << ",\"audio\":" << (audioRunning_ ? "true" : "false") << ",\"viewers\":" << publisher_->viewerCount()
+      // Preview encoder counters, like the meeting helper's program.stream.status: a frozen viewer is
+      // diagnosed from the web (frames still encoded? dropped? encoder rebuilt?).
+      << ",\"encoded_frames\":" << encodedFrames_.load() << ",\"dropped_frames\":" << droppedFrames_.load()
+      << ",\"encoder_restarts\":" << encoderRestarts_.load()
       << ",\"recording\":" << recordingJsonLocked() << ",\"last_error\":";
   if (lastErrorCode_.empty()) {
     out << "null";
@@ -346,6 +350,7 @@ bool PgmEngine::ensureEncoderForSignalLocked(std::string &errorCode, std::string
   target_ = target;
   encoderConfigured_ = true;
   encoderRetry_.reset();
+  encodeFailures_.reset();
   keyframeWanted_.store(true);
   // Says which encoder was picked; on Windows that is the encoder MFT the search ended up with.
   const EncoderInfo info = encoder_->info();
@@ -355,6 +360,21 @@ bool PgmEngine::ensureEncoderForSignalLocked(std::string &errorCode, std::string
                   ",\"backend\":\"" + jsonEscape(info.backend) + "\",\"hardware\":" + (info.hardware ? "true" : "false") +
                   encoderDetailJsonMembers(info) + "}");
   return true;
+}
+
+void PgmEngine::restartEncoderLocked(bool encoderBroken) {
+  // encode() kept failing (common/encode_failure_policy.h): the encoder has lost its session (invalid
+  // VideoToolbox session, failed Media Foundation session after MEError) or is not coming back by itself.
+  // A fresh encoder object; the next frame sets it up through ensureEncoderForSignalLocked(), which forces
+  // a keyframe. The retry pause is cleared: the failure was in encoding, not in setting up.
+  const uint64_t restarts = encoderRestarts_.fetch_add(1) + 1;
+  encoder_.reset();
+  encoderConfigured_ = false;
+  encodeFailures_.reset();
+  encoderRetry_.reset();
+  keyframeWanted_.store(true);
+  emitHelperEvent(std::string("{\"type\":\"pgm_encoder_restarted\",\"reason\":\"") +
+                  (encoderBroken ? "encoder_broken" : "encode_failed") + "\",\"encoder_restarts\":" + std::to_string(restarts) + "}");
 }
 
 void PgmEngine::onFrame(const CapturedFrame &frame) {
@@ -427,8 +447,21 @@ void PgmEngine::onFrame(const CapturedFrame &frame) {
     }
   }
   if (encoder != nullptr) {
-    if (!encoder->encode(frame, forceKey)) {
+    if (encoder->encode(frame, forceKey)) {
+      encodeFailures_.onSuccess();
+    } else {
       droppedFrames_.fetch_add(1);
+      if (forceKey) {
+        keyframeWanted_.store(true);  // the request (PLI, new viewer) outlives the frame that failed
+      }
+      const bool broken = encoder->broken();
+      if (encodeFailures_.onFailure(broken)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (encoder_.get() == encoder) {
+          restartEncoderLocked(broken);
+          statusChanged = true;
+        }
+      }
     }
   }
   if (recordingEncoder) {

@@ -117,6 +117,12 @@ bool PreviewPublishGate::shouldPublish(
   return true;
 }
 
+bool shouldPublishPreviewHeartbeat(int programStreamClients, bool hasProgramFrame,
+                                   bool publishedThisTick, bool heartbeatDue) {
+  return programStreamClients > 0 && hasProgramFrame && !publishedThisTick &&
+         heartbeatDue;
+}
+
 uint32_t fusedKeyerHoldScale(uint32_t programFps, double cameraFps) {
   return outputDivisor(
       std::min(static_cast<double>(programFps), std::round(cameraFps)));

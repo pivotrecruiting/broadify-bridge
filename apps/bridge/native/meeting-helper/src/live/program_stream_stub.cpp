@@ -21,7 +21,8 @@ void ProgramStream::viewerClose(const std::string &) {}
 size_t ProgramStream::viewerCount() const { return 0; }
 std::string ProgramStream::sessionsJson() const { return "[]"; }
 std::string ProgramStream::statusJson() const {
-  return "{\"supported\":false,\"active\":false,\"viewers\":0,\"encoder\":null,\"encoded_frames\":0,\"dropped_frames\":0}";
+  return "{\"supported\":false,\"active\":false,\"viewers\":0,\"encoder\":null,\"encoded_frames\":0,\"dropped_frames\":0,"
+         "\"encoder_restarts\":0}";
 }
 
 }  // namespace broadify::meeting

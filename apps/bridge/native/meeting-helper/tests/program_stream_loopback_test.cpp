@@ -17,11 +17,14 @@
 //       (PROGRAM_STREAM_TEST_ENCODER). Runs on every platform without
 //       hardware: the frames must arrive as frame-size NV12 with the right
 //       pixels, no encoder call may happen while the PreviewFrameStore lock is
-//       held, a frame the encoder refuses is counted as dropped, and a failed
+//       held, a frame the encoder refuses is counted as dropped, an encoder
+//       that keeps refusing (or reports itself broken) is torn down and set up
+//       again with the keyframe request kept (`encoder_restarts`), and a failed
 //       encoder set-up must not be repeated with every frame but must not
 //       hold back another target, nor anything after a set-up that worked.
 #include "live/program_stream.h"
 
+#include "encode_failure_policy.h"  // the PGM helper's rebuild decision the worker shares
 #include "encoder_retry_backoff.h"  // the PGM helper's back-off the worker paces failed set-ups with
 #include "helper_common/helper_event_log.h"
 #include "live_stream/bitrate_ladder.h"
@@ -299,18 +302,21 @@ int consumerCount(MeetingState &state) {
   return state.programStreamClientCount;
 }
 
-std::vector<std::string> encoderConfiguredEvents(const std::string &path) {
+std::vector<std::string> programStreamEvents(const std::string &path, const std::string &event) {
   std::vector<std::string> events;
   // The path is UTF-8, like the one the event log writes to.
   std::ifstream file(std::filesystem::u8path(path));
   std::string line;
   while (std::getline(file, line)) {
-    if (contains(line, "\"type\":\"meeting_program_stream\"") && contains(line, "\"event\":\"encoder_configured\"")) {
+    if (contains(line, "\"type\":\"meeting_program_stream\"") && contains(line, "\"event\":\"" + event + "\"")) {
       events.push_back(line);
     }
   }
   return events;
 }
+
+std::vector<std::string> encoderConfiguredEvents(const std::string &path) { return programStreamEvents(path, "encoder_configured"); }
+std::vector<std::string> encoderRestartedEvents(const std::string &path) { return programStreamEvents(path, "encoder_restarted"); }
 
 std::string encoderJsonFor(const EncodeTarget &target) {
   return "\"width\":" + std::to_string(target.width) + ",\"height\":" + std::to_string(target.height) + ",\"fps\":" +
@@ -389,6 +395,7 @@ struct TestEncoderState {
   uint32_t failWidth = 0;  // configure() also fails for a target of this width
   int refuseEncodes = 0;   // encode() returns false for this many frames
   int refusedEncodes = 0;
+  bool broken = false;     // the encoder reports itself broken and refuses every frame (until configured again)
   int configureAttempts = 0;
   int failedAttempts = 0;
   std::vector<std::chrono::steady_clock::time_point> attemptTimes;
@@ -484,9 +491,17 @@ class TestEncoder final : public VideoEncoder {
       return false;
     }
     state.configured.push_back(target);
+    state.broken = false;  // a new session, like VideoToolbox's configure() clears its invalid-session flag
     configured_ = true;
     first_ = true;
     return true;
+  }
+
+  // What a VideoToolbox encoder says after kVTInvalidSessionErr, a Media Foundation one after its session failed.
+  bool broken() const override {
+    TestEncoderState &state = encoderState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.broken;
   }
 
   bool encode(const CapturedFrame &frame, bool forceKeyframe) override {
@@ -498,6 +513,10 @@ class TestEncoder final : public VideoEncoder {
     {
       TestEncoderState &state = encoderState();
       std::lock_guard<std::mutex> lock(state.mutex);
+      if (state.broken) {
+        ++state.refusedEncodes;
+        return false;  // a broken encoder refuses every frame
+      }
       if (state.refuseEncodes > 0) {
         --state.refuseEncodes;
         ++state.refusedEncodes;
@@ -790,27 +809,101 @@ int main() {
 
 #if defined(PROGRAM_STREAM_TEST_ENCODER)
     // The encoder refuses frames (encode() returns false, as an encoder that failed or is closing does):
-    // each of them is counted as dropped, and the stream keeps its encoder.
+    // each of them is counted as dropped. A short run keeps the encoder; a run of
+    // kMaxConsecutiveEncodeFailures tears it down and sets a new one up (encode_failure_policy.h).
+    const int kRefusalsKept = static_cast<int>(broadify::pgm::kMaxConsecutiveEncodeFailures) - 1;
+    const int kRefusalsRestart = static_cast<int>(broadify::pgm::kMaxConsecutiveEncodeFailures);
+    if (numberField(stream.statusJson(), "encoder_restarts") != 0) {
+      fail("encoder_restarts must start at 0: " + stream.statusJson());
+    }
     {
+      // One short of the threshold: dropped, the encoder stays, nothing is rebuilt.
       const std::string before = stream.statusJson();
       {
         std::lock_guard<std::mutex> lock(encoderState().mutex);
-        encoderState().refuseEncodes = 5;
+        encoderState().refuseEncodes = kRefusalsKept;
       }
-      if (!waitFor([&] { return refusedEncodes() == 5; }, 5000)) {
+      if (!waitFor([&] { return refusedEncodes() == kRefusalsKept; }, 5000)) {
         fail("the encoder was not handed further frames");
       }
-      // Two more frames through the encoder: by then the worker has counted the fifth refusal.
+      // Two more frames through the encoder: by then the worker has counted the last refusal.
       const uint64_t encodedAtRefusal = numberField(stream.statusJson(), "encoded_frames");
       if (!waitFor([&] { return numberField(stream.statusJson(), "encoded_frames") >= encodedAtRefusal + 2; }, 5000)) {
         fail("no frames encoded after the refused ones: " + stream.statusJson());
       }
       const std::string after = stream.statusJson();
-      if (numberField(after, "dropped_frames") != numberField(before, "dropped_frames") + 5) {
-        fail("5 refused frames must count as 5 dropped frames: " + before + " -> " + after);
+      if (numberField(after, "dropped_frames") != numberField(before, "dropped_frames") + static_cast<uint64_t>(kRefusalsKept)) {
+        fail("refused frames must count as dropped frames: " + before + " -> " + after);
+      }
+      if (!contains(after, encoderStatusFor(remoteLandscape)) || !contains(after, "\"last_error\":null") ||
+          numberField(after, "encoder_restarts") != 0 || configuredEncoders() != 1) {
+        fail("a short run of refused frames must not change the encoder or report an error: " + after);
+      }
+    }
+    {
+      // The threshold: the encoder is torn down and a new one configured for the same target; the
+      // restart is counted and reported, and the first frame of the new encoder is a forced keyframe
+      // (the request survives the frames that failed).
+      const std::string before = stream.statusJson();
+      const uint64_t forcedBefore = [] {
+        std::lock_guard<std::mutex> lock(encoderState().mutex);
+        return encoderState().forcedKeyframes;
+      }();
+      {
+        std::lock_guard<std::mutex> lock(encoderState().mutex);
+        encoderState().refuseEncodes = kRefusalsRestart;
+      }
+      if (!waitFor([&] { return configuredEncoders() == 2; }, 5000)) {
+        fail("the encoder was not set up again after " + std::to_string(kRefusalsRestart) + " refused frames: " + stream.statusJson());
+      }
+      const uint64_t encodedAtRestart = numberField(stream.statusJson(), "encoded_frames");
+      if (!waitFor([&] { return numberField(stream.statusJson(), "encoded_frames") >= encodedAtRestart + 2; }, 5000)) {
+        fail("no frames encoded by the new encoder: " + stream.statusJson());
+      }
+      const std::string after = stream.statusJson();
+      if (numberField(after, "encoder_restarts") != 1) {
+        fail("one restart must be counted: " + after);
+      }
+      if (numberField(after, "dropped_frames") != numberField(before, "dropped_frames") + static_cast<uint64_t>(kRefusalsRestart)) {
+        fail("the refused frames before the restart count as dropped: " + before + " -> " + after);
       }
       if (!contains(after, encoderStatusFor(remoteLandscape)) || !contains(after, "\"last_error\":null")) {
-        fail("a refused frame must not change the encoder or report an error: " + after);
+        fail("the new encoder must have the same target and no error: " + after);
+      }
+      {
+        std::lock_guard<std::mutex> lock(encoderState().mutex);
+        if (encoderState().forcedKeyframes < forcedBefore + 1) {
+          fail("the new encoder must start on a forced keyframe");
+        }
+      }
+      const std::vector<std::string> restarted = encoderRestartedEvents(eventLog);
+      if (restarted.size() != 1 || !contains(restarted[0], "\"reason\":\"encode_failed\",\"encoder_restarts\":1}")) {
+        fail("expected one encoder_restarted event with reason encode_failed, got " + std::to_string(restarted.size()));
+      }
+    }
+    {
+      // An encoder that reports itself broken is rebuilt on its first failed frame, not after the run.
+      {
+        std::lock_guard<std::mutex> lock(encoderState().mutex);
+        encoderState().broken = true;
+      }
+      if (!waitFor([&] { return configuredEncoders() == 3; }, 5000)) {
+        fail("a broken encoder was not set up again: " + stream.statusJson());
+      }
+      const int refusedByBroken = refusedEncodes() - kRefusalsKept - kRefusalsRestart;
+      if (refusedByBroken != 1) {
+        fail("a broken encoder must be rebuilt after one refused frame, not " + std::to_string(refusedByBroken));
+      }
+      if (!waitFor([&] { return numberField(stream.statusJson(), "encoder_restarts") == 2; }, 2000)) {
+        fail("the broken encoder's restart must be counted: " + stream.statusJson());
+      }
+      const std::vector<std::string> restarted = encoderRestartedEvents(eventLog);
+      if (restarted.size() != 2 || !contains(restarted[1], "\"reason\":\"encoder_broken\",\"encoder_restarts\":2}")) {
+        fail("expected a second encoder_restarted event with reason encoder_broken");
+      }
+      const uint64_t encodedAtRestart = numberField(stream.statusJson(), "encoded_frames");
+      if (!waitFor([&] { return numberField(stream.statusJson(), "encoded_frames") >= encodedAtRestart + 2; }, 5000)) {
+        fail("no frames encoded after the broken encoder was replaced: " + stream.statusJson());
       }
     }
 #endif
@@ -903,13 +996,20 @@ int main() {
     if (!waitFor([&] { return second->rtpPackets->load() >= 15; }, 10000)) {
       fail("the second viewer received too little RTP");
     }
-    // One encoder per target, in the order the program and the viewers asked for.
+    // One encoder per target, in the order the program and the viewers asked for; the NV12 build
+    // has two more for the first target, from the two restarts.
     const std::vector<std::string> events = encoderConfiguredEvents(eventLog);
-    const EncodeTarget expected[] = {remoteLandscape, selectEncodeTarget(1080, 1920, 30, 1, EncodeProfile::Remote), lanPortrait};
-    if (events.size() != 3) {
-      fail("expected 3 encoder_configured events, got " + std::to_string(events.size()));
+    std::vector<EncodeTarget> expected = {remoteLandscape};
+#if defined(PROGRAM_STREAM_TEST_ENCODER)
+    expected.push_back(remoteLandscape);
+    expected.push_back(remoteLandscape);
+#endif
+    expected.push_back(selectEncodeTarget(1080, 1920, 30, 1, EncodeProfile::Remote));
+    expected.push_back(lanPortrait);
+    if (events.size() != expected.size()) {
+      fail("expected " + std::to_string(expected.size()) + " encoder_configured events, got " + std::to_string(events.size()));
     }
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < expected.size(); ++i) {
       if (!contains(events[i], encoderEventFor(expected[i]))) {
         fail("encoder_configured event " + std::to_string(i) + ": " + events[i]);
       }
@@ -974,25 +1074,29 @@ int main() {
 #if defined(PROGRAM_STREAM_TEST_ENCODER)
   {
     expectNoViolation("hand-over");
-    // The 640x360 set-up that worked between the two 960x540 failures is the fourth event.
+    // The 640x360 set-up that worked between the two 960x540 failures is the sixth event (three for the
+    // first target: the set-up and the two restarts).
     const std::vector<std::string> events = encoderConfiguredEvents(eventLog);
-    if (events.size() != 4 || !contains(events[3], encoderEventFor(selectEncodeTarget(640, 360, 30, 1, EncodeProfile::Lan)))) {
-      fail("expected a fourth encoder_configured event, for the 640x360 program; got " + std::to_string(events.size()));
+    if (events.size() != 6 || !contains(events[5], encoderEventFor(selectEncodeTarget(640, 360, 30, 1, EncodeProfile::Lan)))) {
+      fail("expected a sixth encoder_configured event, for the 640x360 program; got " + std::to_string(events.size()));
     }
     TestEncoderState &encoder = encoderState();
     std::lock_guard<std::mutex> lock(encoder.mutex);
-    const EncodeTarget expected[] = {remoteLandscape, selectEncodeTarget(1080, 1920, 30, 1, EncodeProfile::Remote),
+    const EncodeTarget expected[] = {remoteLandscape, remoteLandscape, remoteLandscape,
+                                     selectEncodeTarget(1080, 1920, 30, 1, EncodeProfile::Remote),
                                      selectEncodeTarget(1080, 1920, 30, 1, EncodeProfile::Lan),
                                      selectEncodeTarget(640, 360, 30, 1, EncodeProfile::Lan)};
     // The program frame each of these encoders was fed with.
-    const std::pair<uint32_t, uint32_t> programSizes[] = {{1920, 1080}, {1080, 1920}, {1080, 1920}, {640, 360}};
-    // The failed attempts (the first set-up, 960x540 twice), and exactly one set-up per target that worked.
-    if (encoder.failedAttempts < 3 || encoder.configured.size() != 4 ||
-        encoder.configureAttempts != encoder.failedAttempts + 4) {
+    const std::pair<uint32_t, uint32_t> programSizes[] = {{1920, 1080}, {1920, 1080}, {1920, 1080}, {1080, 1920}, {1080, 1920}, {640, 360}};
+    constexpr size_t kConfigured = 6;
+    // The failed attempts (the first set-up, 960x540 twice), and exactly one set-up per target that
+    // worked, plus the two restarts of the first one.
+    if (encoder.failedAttempts < 3 || encoder.configured.size() != kConfigured ||
+        encoder.configureAttempts != encoder.failedAttempts + static_cast<int>(kConfigured)) {
       fail("encoder set-ups: " + std::to_string(encoder.configureAttempts) + " attempts, " + std::to_string(encoder.failedAttempts) +
            " failed, " + std::to_string(encoder.configured.size()) + " configured");
     }
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < kConfigured; ++i) {
       if (encoder.configured[i].width != expected[i].width || encoder.configured[i].height != expected[i].height ||
           encoder.configured[i].bitrateKbps != expected[i].bitrateKbps || encoder.configured[i].profileName != expected[i].profileName) {
         fail("encoder target " + std::to_string(i) + " does not come from the frame geometry and the viewer's profile");
@@ -1000,10 +1104,10 @@ int main() {
     }
     // The frames stay at the size of the program frame, also where the target is smaller (1920x1080 into
     // 1280x720, 1080x1920 into 720x1280): scaling to the target is the encoder's input stage.
-    if (encoder.firstFrameSizes.size() != 4) {
+    if (encoder.firstFrameSizes.size() != kConfigured) {
       fail("not every configured encoder was given a frame");
     }
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < kConfigured; ++i) {
       if (encoder.firstFrameSizes[i] != programSizes[i]) {
         fail("encoder " + std::to_string(i) + " was given " + std::to_string(encoder.firstFrameSizes[i].first) + "x" +
              std::to_string(encoder.firstFrameSizes[i].second) + " frames, not the program frame");
@@ -1012,7 +1116,8 @@ int main() {
     if (encoder.lastWidth != 640 || encoder.lastHeight != 360) {
       fail("the last frame handed to an encoder is not the 640x360 program frame");
     }
-    if (encoder.forcedKeyframes < 3) {
+    // Every new encoder (set-up, two restarts, two targets, 640x360) and viewer starts on a forced keyframe.
+    if (encoder.forcedKeyframes < 5) {
       fail("a new encoder or viewer must start on a forced keyframe");
     }
     if (encoder.storeLockProbes < 8) {

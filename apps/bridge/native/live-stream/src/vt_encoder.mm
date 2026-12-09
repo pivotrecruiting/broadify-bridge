@@ -61,6 +61,7 @@ class VideoToolboxEncoder final : public VideoEncoder {
     applyBitrateLocked(target.bitrateKbps, target.maxBitrateKbps);
     VTCompressionSessionPrepareToEncodeFrames(session_);
     forceKeyframe_.store(true);
+    invalidated_.store(false);
     return true;
   }
 
@@ -79,8 +80,15 @@ class VideoToolboxEncoder final : public VideoEncoder {
     const OSStatus status = VTCompressionSessionEncodeFrame(session, frame.pixelBuffer, pts, kCMTimeInvalid,
                                                             (__bridge CFDictionaryRef)frameProps,
                                                             reinterpret_cast<void *>(frame.captureNs), nullptr);
+    if (status == kVTInvalidSessionErr) {
+      // The session is gone (GPU reset, sleep/wake, media server restart) and never comes back: the
+      // owner reads broken() and rebuilds. configure() starts a fresh session and clears the flag.
+      invalidated_.store(true);
+    }
     return status == noErr;
   }
+
+  bool broken() const override { return invalidated_.load(); }
 
   void setBitrate(uint32_t bitrateKbps, uint32_t maxBitrateKbps) override {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -195,6 +203,7 @@ class VideoToolboxEncoder final : public VideoEncoder {
   VTCompressionSessionRef session_ = nullptr;
   EncodeTarget target_;
   std::atomic<bool> forceKeyframe_{false};
+  std::atomic<bool> invalidated_{false};
   std::mutex mutex_;
 };
 
