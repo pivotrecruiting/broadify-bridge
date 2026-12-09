@@ -1983,9 +1983,18 @@ void runFramePipeline(const Options &options,
   auto lastCameraFrameAt = std::chrono::steady_clock::time_point{};
   bool cameraStallReported = false;
   uint64_t cameraStallWindowCountReported = 0u;
-#if defined(_WIN32)
   CameraStallReopenBackoff cameraReopenBackoff;
   RateMeter cameraInputRate;
+#if defined(__APPLE__)
+  // PiP camera stall watch (macOS): the second open camera has no reader
+  // callback of its own, so the loop watches its frame age like the
+  // program camera's. Windows sessions recover through their own capture
+  // callbacks.
+  auto pipWatchdogStartAt = std::chrono::steady_clock::time_point{};
+  auto lastPipFrameAt = std::chrono::steady_clock::time_point{};
+  bool pipStallReported = false;
+  uint64_t pipStallWindowCountReported = 0u;
+  CameraStallReopenBackoff pipReopenBackoff;
 #endif
   AsyncKeyerWorker keyerWorker(options, state, running);
   GraphicsFrameBusReader backGraphicsReader(kMeetingBackGraphicsFrameBusName);
@@ -2171,9 +2180,7 @@ void runFramePipeline(const Options &options,
         lastCameraFrameAt = programStart;
         cameraWatchdogStartAt = programStart;
         cameraStallWindowCountReported = 0u;
-#if defined(_WIN32)
         cameraInputRate.tick(programStart);
-#endif
         if (cameraStallReported) {
           emitHelperEvent("{\"type\":\"camera_recovered\"}");
           std::lock_guard<std::mutex> lock(state.mutex);
@@ -2187,9 +2194,7 @@ void runFramePipeline(const Options &options,
         cameraWatchdogStartAt = std::chrono::steady_clock::time_point{};
         cameraStallReported = false;
         cameraStallWindowCountReported = 0u;
-#if defined(_WIN32)
         cameraReopenBackoff = CameraStallReopenBackoff{};
-#endif
         std::lock_guard<std::mutex> lock(state.mutex);
         state.cameraStalled = false;
       } else {
@@ -2214,7 +2219,6 @@ void runFramePipeline(const Options &options,
             }
             cameraStallReported = true;
           }
-#if defined(_WIN32)
           const uint64_t windowCount = static_cast<uint64_t>(
               std::chrono::duration_cast<std::chrono::milliseconds>(age).count() /
               kCameraStallWindow.count());
@@ -2240,9 +2244,12 @@ void runFramePipeline(const Options &options,
                 captureSize.height = state.programCameraPlan.height;
               }
             }
-            camera.reopen(captureSize.width, captureSize.height, options.fps);
+            // Windows: the backend's capture-management reopen of the
+            // program camera (recoverCamera's default); macOS: the reopen
+            // of this camera by device id with backoff.
+            camera.recoverCamera(camera.activeCameraIndex(), captureSize.width,
+                                 captureSize.height, options.fps);
           }
-#endif
         }
       }
 
@@ -2266,9 +2273,84 @@ void runFramePipeline(const Options &options,
         if (!latestPipFrame.rgba.empty()) {
           lastPipCameraTimestampNs = latestPipFrame.timestampNs;
         }
+#if defined(__APPLE__)
+        // The PiP camera's own stall watch: same window and backoff as the
+        // program camera, recovery by device id through recoverCamera.
+        if (hasNewPipFrame) {
+          lastPipFrameAt = programStart;
+          pipWatchdogStartAt = programStart;
+          pipStallWindowCountReported = 0u;
+          if (pipStallReported) {
+            emitHelperEvent("{\"type\":\"camera_recovered\",\"camera_index\":" +
+                            std::to_string(runtime.pipCameraIndex) +
+                            ",\"role\":\"pip\"}");
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.pipCameraStalled = false;
+            pipStallReported = false;
+          }
+        } else {
+          if (pipWatchdogStartAt == std::chrono::steady_clock::time_point{}) {
+            pipWatchdogStartAt = programStart;
+          }
+          if (isCameraFrameStalled(programStart, lastPipFrameAt, pipWatchdogStartAt,
+                                   kCameraStallWindow)) {
+            const auto pipAge = programStart -
+                (lastPipFrameAt == std::chrono::steady_clock::time_point{}
+                     ? pipWatchdogStartAt : lastPipFrameAt);
+            const auto pipAgeMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(pipAge).count();
+            if (!pipStallReported) {
+              emitHelperEvent("{\"type\":\"camera_stalled\",\"camera_index\":" +
+                              std::to_string(runtime.pipCameraIndex) +
+                              ",\"role\":\"pip\",\"age_ms\":" +
+                              std::to_string(pipAgeMs) + "}");
+              {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                state.pipCameraStalled = true;
+              }
+              pipStallReported = true;
+            }
+            const uint64_t pipWindowCount = static_cast<uint64_t>(
+                pipAgeMs / kCameraStallWindow.count());
+            const bool newPipStallWindow = pipWindowCount > pipStallWindowCountReported;
+            if (newPipStallWindow) {
+              pipStallWindowCountReported = pipWindowCount;
+            }
+            if (shouldReopenStalledCamera(pipReopenBackoff, programStart,
+                                          newPipStallWindow, false, 0.0)) {
+              emitHelperEvent("{\"type\":\"camera_stalled\",\"event\":\"reopen\","
+                              "\"camera_index\":" +
+                              std::to_string(runtime.pipCameraIndex) +
+                              ",\"role\":\"pip\",\"reopen_count_lifetime\":" +
+                              std::to_string(pipReopenBackoff.reopenCount) + "}");
+              CaptureRequestSize pipSize = captureRequestSize(options);
+              {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (state.programCameraPlanned) {
+                  pipSize.width = state.programCameraPlan.width;
+                  pipSize.height = state.programCameraPlan.height;
+                }
+              }
+              camera.recoverCamera(runtime.pipCameraIndex, pipSize.width,
+                                   pipSize.height, options.fps);
+            }
+          }
+        }
+#endif
       } else {
         latestPipFrame = VideoFrame{};
         lastPipCameraTimestampNs = 0u;
+#if defined(__APPLE__)
+        lastPipFrameAt = std::chrono::steady_clock::time_point{};
+        pipWatchdogStartAt = std::chrono::steady_clock::time_point{};
+        pipStallWindowCountReported = 0u;
+        pipReopenBackoff = CameraStallReopenBackoff{};
+        if (pipStallReported) {
+          pipStallReported = false;
+          std::lock_guard<std::mutex> lock(state.mutex);
+          state.pipCameraStalled = false;
+        }
+#endif
       }
       const bool screenWanted = runtime.screenRunning &&
           snapshot.mediaLayer.enabled && snapshot.mediaLayer.source == "screen";

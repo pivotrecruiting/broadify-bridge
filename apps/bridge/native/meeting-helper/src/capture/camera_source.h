@@ -65,6 +65,18 @@ struct CameraCaptureFormat {
   std::optional<CameraCaptureDraw> draw;
 };
 
+// One open camera stream for state.get (`cameras_open`): which camera, how
+// many frames it delivered and how old its newest frame is (-1 before the
+// first). `pending` marks a stream that is opening beside the running program
+// camera (warm switch, reopen) and has not been committed yet.
+struct CameraStreamStatus {
+  int cameraIndex = -1;
+  std::string stableKey;
+  uint64_t frames = 0;
+  int64_t lastFrameAgeMs = -1;
+  bool pending = false;
+};
+
 struct VideoFrame {
   uint32_t width = 0;
   uint32_t height = 0;
@@ -143,6 +155,33 @@ class CameraSource {
   }
   virtual std::string cameraPermissionStatus() const = 0;
   virtual std::string requestCameraPermission() = 0;
+  // Microphone (auto-director) authorization as the backend sees it:
+  // "authorized" | "denied" | "restricted" | "not_determined" |
+  // "prompt_requested" | "unsupported". Never blocks on the prompt.
+  virtual std::string microphonePermissionStatus() const { return "unsupported"; }
+  // Pair the open cameras' microphones only while the auto-director needs
+  // their levels; a backend without audio capture ignores it.
+  virtual void setAudioLevelsEnabled(bool enabled) { (void)enabled; }
+
+  // --- Verifiable active camera (state.get) --------------------------------
+  // Stable key (device id) of the program camera, empty while none runs.
+  virtual std::string activeCameraStableKey() const { return ""; }
+  // Every open (and pending) camera stream with its frame counters; empty on
+  // backends that do not report per-camera streams.
+  virtual std::vector<CameraStreamStatus> openCameraStatus() const { return {}; }
+
+  // --- Recovery -------------------------------------------------------------
+  // Reopen ONE camera by its stable identity after a stall, a runtime error
+  // or a device disconnect: asynchronously with backoff where the backend has
+  // it. The default routes the program camera to reopen() (Windows: its
+  // existing capture-management reopen) and refuses any other camera.
+  virtual bool recoverCamera(int cameraIndex, uint32_t width, uint32_t height,
+                             uint32_t fps) {
+    if (cameraIndex < 0 || cameraIndex != activeCameraIndex()) {
+      return false;
+    }
+    return reopen(width, height, fps);
+  }
 
   // --- Multi-camera (Conference) ---------------------------------------------
   // Open several cameras at once and switch the program feed between them with
@@ -192,5 +231,7 @@ std::string cameraToJson(const CameraInfo &camera);
 // The camera_format value of state.get: the object, or null.
 std::string cameraCaptureFormatToJson(
     const std::optional<CameraCaptureFormat> &format);
+// The cameras_open value of state.get: a JSON array, [] when none is open.
+std::string cameraStreamStatusToJson(const std::vector<CameraStreamStatus> &streams);
 
 }  // namespace broadify::meeting

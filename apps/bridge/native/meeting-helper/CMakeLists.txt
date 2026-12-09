@@ -476,6 +476,14 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(camera_reopen_policy_test
     tests/camera_reopen_policy_test.cpp
   )
+  # Additive camera set (keep/open/reopen/close) and the warm program switch
+  # decision of the macOS backend (header-only, AVFoundation-free).
+  add_executable(camera_set_plan_test
+    tests/camera_set_plan_test.cpp
+  )
+  add_executable(camera_warm_switch_test
+    tests/camera_warm_switch_test.cpp
+  )
   add_executable(frame_pipeline_gating_test
     tests/frame_pipeline_gating_test.cpp
     src/pipeline/frame_pipeline_gating.cpp
@@ -666,6 +674,8 @@ if(MEETING_HELPER_BUILD_TESTS)
     capture_format_selection_test
     recorder_frame_mailbox_test
     camera_reopen_policy_test
+    camera_set_plan_test
+    camera_warm_switch_test
     latest_frame_slot_test
     guarded_frame_slot_test
     screen_capture_source_test

@@ -1,5 +1,7 @@
 #include "control/control_server.h"
 #include "capture/screen_capture_stub.h"
+#include "helper_common/helper_event_log.h"
+#include "util/helper_event_log.h"
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
 
@@ -99,6 +101,13 @@ class StubCameraSource final : public CameraSource {
     lastWidth = width;
     lastHeight = height;
     lastFps = fps;
+    if (failNextStart) {
+      // Like a failed warm switch on macOS: the camera that was on air stays
+      // on air, nothing about the running state changes.
+      failNextStart = false;
+      liveError = "stub: camera delivered no frame";
+      return false;
+    }
     running_ = true;
     activeIndex_ = cameraIndex;
     // Mirror the real backends: start() opens a capture session, so the camera
@@ -158,8 +167,32 @@ class StubCameraSource final : public CameraSource {
   uint64_t stickyLastErrorAtMs() const override { return stickyErrorAtMs; }
   std::string cameraPermissionStatus() const override { return "authorized"; }
   std::string requestCameraPermission() override { return "authorized"; }
+  std::string microphonePermissionStatus() const override { return microphoneStatus; }
+  void setAudioLevelsEnabled(bool enabled) override { audioLevelsEnabled = enabled; }
+  std::string activeCameraStableKey() const override {
+    if (!running_) {
+      return "";
+    }
+    return activeIndex_ == 0 ? "camera-a-key" : activeIndex_ == 1 ? "camera-b-key" : "";
+  }
+  std::vector<broadify::meeting::CameraStreamStatus> openCameraStatus() const override {
+    std::vector<broadify::meeting::CameraStreamStatus> streams;
+    for (int index : openSet_) {
+      broadify::meeting::CameraStreamStatus status;
+      status.cameraIndex = index;
+      status.stableKey = index == 0 ? "camera-a-key" : "camera-b-key";
+      status.frames = 42u + static_cast<uint64_t>(index);
+      status.lastFrameAgeMs = index == 0 ? 33 : -1;
+      streams.push_back(status);
+    }
+    return streams;
+  }
 
   std::string liveError;
+  // The next start() fails without touching the running state.
+  bool failNextStart = false;
+  bool audioLevelsEnabled = false;
+  std::string microphoneStatus = "authorized";
   std::optional<CameraCaptureFormat> captureFormat;
   // uhd_fps both stub cameras report (unset = backend without 4K discovery).
   std::optional<std::vector<uint32_t>> uhdFps;
@@ -455,21 +488,60 @@ int main() {
     fail("stable_key did not take precedence over camera_index");
   }
 
-  // Regression: switching to a not-yet-opened camera. camera.select moves the
-  // program pointer without opening a session; camera.start must still OPEN the
-  // target. The idempotency guard keys on activeCameraSet() (a live session),
-  // not on the moved activeCameraIndex() alone — trusting the pointer made
-  // start() short-circuit and left the switched-to camera (external webcams,
-  // both platforms) black.
-  (void)rpc("{\"id\":\"4a\",\"method\":\"camera.select\","
+  // Switching to a not-yet-opened camera while one runs (ADR-0012):
+  // camera.select itself opens the target through the backend's start (warm
+  // on macOS), so the program pointer never rests on a camera without a
+  // session; the camera.start that the webapp sends next is then idempotent.
+  const std::string selectedOpen =
+      rpc("{\"id\":\"4a\",\"method\":\"camera.select\","
                           "\"camera_index\":1}");
+  if (!contains(selectedOpen, "\"opened\":true") || camera.startCalls != 3 ||
+      camera.startedIndices.back() != 1) {
+    stopServer();
+    fail("camera.select while running did not open the switched-to camera");
+  }
   const std::string switched =
       rpc("{\"id\":\"4b\",\"method\":\"camera.start\","
                         "\"camera_index\":1}");
-  if (!contains(switched, "\"reopened\":true") || camera.startCalls != 3 ||
-      camera.startedIndices.back() != 1) {
+  if (!contains(switched, "\"reopened\":false") || camera.startCalls != 3) {
     stopServer();
-    fail("camera.start after select did not open the switched-to camera");
+    fail("camera.start after an opening select was not idempotent");
+  }
+  // Selecting the camera that already is the program: nothing to open.
+  const std::string selectedSame =
+      rpc("{\"id\":\"4a2\",\"method\":\"camera.select\","
+                          "\"camera_index\":1}");
+  if (!contains(selectedSame, "\"opened\":false") || camera.startCalls != 3) {
+    stopServer();
+    fail("camera.select of the running program camera opened it again");
+  }
+  // A failed warm switch (the new camera never delivers) keeps the program
+  // on the camera that was on air: no camera_running:false, no -1 pointer.
+  camera.failNextStart = true;
+  const std::string failedSwitch =
+      rpc("{\"id\":\"4a3\",\"method\":\"camera.start\","
+                          "\"camera_index\":0}");
+  if (!contains(failedSwitch, "camera_start_failed") ||
+      !contains(failedSwitch, "delivered no frame")) {
+    stopServer();
+    fail("failed warm switch did not answer camera_start_failed with the reason");
+  }
+  {
+    const std::string afterFailure = rpc("{\"id\":\"4a4\",\"method\":\"state.get\"}");
+    if (!contains(afterFailure, "\"camera_running\":true") ||
+        !contains(afterFailure, "\"active_camera_index\":1") ||
+        !contains(afterFailure, "\"active_camera_stable_key\":\"camera-b-key\"")) {
+      stopServer();
+      fail("failed warm switch marked the running camera as stopped");
+    }
+  }
+  camera.failNextStart = true;
+  const std::string failedSelect =
+      rpc("{\"id\":\"4a5\",\"method\":\"camera.select\","
+                          "\"camera_index\":0}");
+  if (!contains(failedSelect, "camera_select_failed") || camera.activeCameraIndex() != 1) {
+    stopServer();
+    fail("failed opening select did not answer camera_select_failed or moved the pointer");
   }
 
   // recording.start parses the codec of the recording format (ADR-0010). A
@@ -791,6 +863,88 @@ int main() {
   if (!contains(badProgram, "camera_program_select_failed")) {
     stopServer();
     fail("program_select accepted an unknown stable_key");
+  }
+
+  // Verifiable active camera (additive state.get fields): the device id the
+  // program comes from, every open stream with its counters, the PiP stall
+  // flag and the microphone status.
+  {
+    const std::string verifiable = rpc("{\"id\":\"7f1\",\"method\":\"state.get\"}");
+    if (!contains(verifiable, "\"active_camera_stable_key\":\"camera-b-key\"") ||
+        !contains(verifiable, "\"cameras_open\":[{\"camera_index\":1,\"stable_key\":\"camera-b-key\",\"frames\":43,\"last_frame_age_ms\":null,\"pending\":false},{\"camera_index\":0,\"stable_key\":\"camera-a-key\",\"frames\":42,\"last_frame_age_ms\":33,\"pending\":false}]") ||
+        !contains(verifiable, "\"pip_camera_stalled\":false") ||
+        !contains(verifiable, "\"microphone_permission_status\":\"authorized\"")) {
+      stopServer();
+      fail("state.get did not report the verifiable active camera fields");
+    }
+    (void)rpc("{\"id\":\"7f2\",\"method\":\"camera.stop\"}");
+    const std::string stopped = rpc("{\"id\":\"7f3\",\"method\":\"state.get\"}");
+    if (!contains(stopped, "\"active_camera_stable_key\":null") ||
+        !contains(stopped, "\"cameras_open\":[]")) {
+      stopServer();
+      fail("state.get did not clear the active camera fields after camera.stop");
+    }
+    // camera.select while nothing runs only records the program camera.
+    const int startsBefore = camera.startCalls;
+    const std::string recorded = rpc("{\"id\":\"7f4\",\"method\":\"camera.select\",\"camera_index\":1}");
+    if (!contains(recorded, "\"opened\":false") || camera.startCalls != startsBefore) {
+      stopServer();
+      fail("camera.select while stopped opened a camera");
+    }
+    (void)rpc("{\"id\":\"7f5\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0]}");
+  }
+
+  // Recent helper events ride along with state.get for a client without
+  // stdout (macOS): only those after events_after_seq, newest seq alongside.
+  {
+    broadify::helper::resetRecentHelperEventsForTesting();
+    broadify::meeting::emitHelperEvent("{\"type\":\"camera_runtime_error\",\"camera_index\":1,\"reason\":\"gone\"}");
+    broadify::meeting::emitHelperEvent("{\"type\":\"camera_reopen_scheduled\",\"camera_index\":1}");
+    const std::string all = rpc("{\"id\":\"7f6\",\"method\":\"state.get\"}");
+    if (!contains(all, "\"helper_events\":{\"seq\":2,\"events\":[{\"seq\":1,\"line\":{\"type\":\"camera_runtime_error\",\"camera_index\":1,\"reason\":\"gone\"}},{\"seq\":2,\"line\":{\"type\":\"camera_reopen_scheduled\",\"camera_index\":1}}]}")) {
+      stopServer();
+      fail("state.get did not carry the recent helper events");
+    }
+    const std::string tail = rpc("{\"id\":\"7f7\",\"method\":\"state.get\",\"events_after_seq\":1}");
+    if (!contains(tail, "\"helper_events\":{\"seq\":2,\"events\":[{\"seq\":2,")) {
+      stopServer();
+      fail("state.get did not filter the helper events by events_after_seq");
+    }
+    const std::string none = rpc("{\"id\":\"7f8\",\"method\":\"state.get\",\"events_after_seq\":2}");
+    if (!contains(none, "\"helper_events\":{\"seq\":2,\"events\":[]}")) {
+      stopServer();
+      fail("state.get returned already seen helper events");
+    }
+  }
+
+  // The auto-director pairs the microphones only while it runs, and a denied
+  // microphone refuses the director visibly instead of running deaf.
+  {
+    const std::string on = rpc("{\"id\":\"7f9\",\"method\":\"camera.auto_director\",\"enabled\":true}");
+    if (!contains(on, "\"auto_director\":true") || !camera.audioLevelsEnabled ||
+        !contains(on, "\"microphone_permission_status\":\"authorized\"")) {
+      stopServer();
+      fail("auto_director on did not enable the camera audio levels");
+    }
+    const std::string off = rpc("{\"id\":\"7f10\",\"method\":\"camera.auto_director\",\"enabled\":false}");
+    if (!contains(off, "\"auto_director\":false") || camera.audioLevelsEnabled) {
+      stopServer();
+      fail("auto_director off did not disable the camera audio levels");
+    }
+    camera.microphoneStatus = "denied";
+    const std::string denied = rpc("{\"id\":\"7f11\",\"method\":\"camera.auto_director\",\"enabled\":true}");
+    if (!contains(denied, "auto_director_microphone_denied") || camera.audioLevelsEnabled) {
+      stopServer();
+      fail("auto_director with a denied microphone was not refused");
+    }
+    {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      if (state.autoDirectorEnabled) {
+        stopServer();
+        fail("refused auto_director was still enabled in the state");
+      }
+    }
+    camera.microphoneStatus = "authorized";
   }
 
   // state.get reports the program camera's capture format, and null while

@@ -385,6 +385,55 @@ bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
                                  plan, fps);
 }
 
+// Opens `cameraIndex` as the program camera in the size of its plan and
+// records plan, reasons and rotations. Shared by camera.start and by
+// camera.select while a camera runs (ADR-0012: the program pointer never
+// moves to a camera without a session; selecting a closed one opens it).
+// On macOS the backend keeps the running program camera on air until the new
+// one delivers (warm switch); a failed switch therefore leaves the previous
+// camera running, and the state follows the backend instead of declaring the
+// camera stopped.
+struct ProgramCameraStart {
+  bool started = false;
+  std::string errorResponse;
+};
+
+ProgramCameraStart openProgramCamera(const std::string &id, const char *failureCode,
+                                     MeetingState &state, CameraSource &camera,
+                                     const Options &options,
+                                     const std::vector<CameraInfo> &cameras,
+                                     int cameraIndex) {
+  // Capture size from the plan (planCameraCapture): the program size in
+  // landscape; in portrait 1920x1080, or 3840x2160 from an upright camera
+  // with 4K at the program rate where the host allows it.
+  const CameraCapturePlan plan = planProgramCamera(state, options, cameras, cameraIndex);
+  const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
+  if (started) {
+    rememberProgramCameraPlan(state, plan);
+    rememberCameraPlanReasons(state, options, cameras, camera.activeCameraSet());
+    refreshCameraRotationIndex(state, cameras);
+  }
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.cameraRunning = camera.isRunning();
+    state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
+    if (started) {
+      state.cameraStalled = false;
+    }
+    markProgramDirty(state);
+  }
+  ProgramCameraStart result;
+  result.started = started;
+  if (!started) {
+    const std::string permissionStatus = camera.cameraPermissionStatus();
+    const std::string code = permissionStatus == "denied" || permissionStatus == "restricted"
+        ? "camera_permission_denied"
+        : failureCode;
+    result.errorResponse = errorResponse(id, code, camera.lastError());
+  }
+  return result;
+}
+
 // camera_format of state.get with how the program draws it; caller holds
 // state.mutex.
 std::optional<CameraCaptureFormat> programCaptureFormatLocked(
@@ -783,6 +832,11 @@ std::string handleRpc(const std::string &line,
            << "\"preview_running\":true,"
            << "\"active_camera_index\":" << (state.activeCameraIndex >= 0 ? std::to_string(state.activeCameraIndex) : "null") << ","
            << "\"pip_camera_index\":" << (state.pipCameraIndex >= 0 ? std::to_string(state.pipCameraIndex) : "null") << ","
+           << "\"pip_camera_stalled\":" << (state.pipCameraStalled ? "true" : "false") << ","
+           // Verifiable active camera: the device id the program feed comes
+           // from and every open stream with its frame counters (additive).
+           << "\"active_camera_stable_key\":" << nullableJsonString(camera.activeCameraStableKey()) << ","
+           << "\"cameras_open\":" << cameraStreamStatusToJson(camera.openCameraStatus()) << ","
            << "\"auto_director_enabled\":" << (state.autoDirectorEnabled ? "true" : "false") << ","
            << "\"keyer_enabled\":" << (state.keyerEnabled ? "true" : "false") << ","
            << "\"pipeline_mode\":\"" << jsonEscape(state.pipelineMode) << "\","
@@ -809,6 +863,12 @@ std::string handleRpc(const std::string &line,
            // consumers of the transient value.
            << "\"camera_last_error\":" << (camera.stickyLastError().empty() ? "null" : "\"" + jsonEscape(camera.stickyLastError()) + "\"") << ","
            << "\"camera_last_error_at\":" << (camera.stickyLastErrorAtMs() == 0 ? "null" : std::to_string(camera.stickyLastErrorAtMs())) << ","
+           << "\"microphone_permission_status\":\"" << jsonEscape(camera.microphonePermissionStatus()) << "\","
+           // Recent helper events for a control client that cannot read stdout
+           // (macOS: launched through /usr/bin/open): only those after the
+           // client's last seen seq (events_after_seq), newest seq alongside.
+           << "\"helper_events\":" << recentHelperEventsJson(static_cast<uint64_t>(
+                  std::max(0LL, static_cast<long long>(extractIntField(line, "events_after_seq", 0))))) << ","
            << "\"screen_capture\":{"
            << "\"running\":" << (screenStatus.running ? "true" : "false")
            << ",\"picker_pending\":" << (screenStatus.pickerPending ? "true" : "false")
@@ -855,11 +915,29 @@ std::string handleRpc(const std::string &line,
       return errorResponse(id, "camera_select_failed",
                            "Requested camera stable_key is not available.");
     }
-    const bool selected = camera.selectCamera(cameraIndex);
-    if (!selected) {
-      return errorResponse(id, "camera_select_failed", camera.lastError());
+    if (!camera.isRunning()) {
+      // Nothing on air: record the program camera for the next camera.start.
+      const bool selected = camera.selectCamera(cameraIndex);
+      if (!selected) {
+        return errorResponse(id, "camera_select_failed", camera.lastError());
+      }
+      return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) +
+                                ",\"selection_source\":\"native_helper\",\"opened\":false}");
     }
-    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"selection_source\":\"native_helper\"}");
+    // A camera runs: the program pointer only ever moves to an open camera
+    // (ADR-0012), so a closed one is opened on demand - warm on macOS (the
+    // running camera stays on air until the new one delivers its first frame).
+    if (activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
+      return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) +
+                                ",\"selection_source\":\"native_helper\",\"opened\":false}");
+    }
+    const ProgramCameraStart opened = openProgramCamera(
+        id, "camera_select_failed", state, camera, options, listed.get(), cameraIndex);
+    if (!opened.started) {
+      return opened.errorResponse;
+    }
+    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) +
+                              ",\"selection_source\":\"native_helper\",\"opened\":true}");
   }
 
   if (method == "camera.start") {
@@ -919,31 +997,10 @@ std::string handleRpc(const std::string &line,
       state.cameraStalled = false;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
-    // Capture size from the plan (planCameraCapture): the program size in
-    // landscape; in portrait 1920x1080, or 3840x2160 from an upright camera
-    // with 4K at the program rate where the host allows it.
-    const std::vector<CameraInfo> &cameras = listed.get();
-    const CameraCapturePlan plan =
-        planProgramCamera(state, options, cameras, cameraIndex);
-    const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
-    if (started) {
-      rememberProgramCameraPlan(state, plan);
-      rememberCameraPlanReasons(state, options, cameras, {cameraIndex});
-      refreshCameraRotationIndex(state, cameras);
-    }
-    {
-      std::lock_guard<std::mutex> lock(state.mutex);
-      state.cameraRunning = started;
-      state.activeCameraIndex = started ? camera.activeCameraIndex() : -1;
-      state.cameraStalled = false;
-      markProgramDirty(state);
-    }
-    if (!started) {
-      const std::string permissionStatus = camera.cameraPermissionStatus();
-      const std::string code = permissionStatus == "denied" || permissionStatus == "restricted"
-          ? "camera_permission_denied"
-          : "camera_start_failed";
-      return errorResponse(id, code, camera.lastError());
+    const ProgramCameraStart opened = openProgramCamera(
+        id, "camera_start_failed", state, camera, options, listed.get(), cameraIndex);
+    if (!opened.started) {
+      return opened.errorResponse;
     }
     return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
   }
@@ -1031,6 +1088,7 @@ std::string handleRpc(const std::string &line,
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = false;
     state.cameraStalled = false;
+    state.pipCameraStalled = false;
     state.activeCameraIndex = -1;
     markProgramDirty(state);
     return okResponse(id, "{\"ok\":true}");
@@ -1326,9 +1384,24 @@ std::string handleRpc(const std::string &line,
   // Conference auto-director on/off (+ optional speech threshold). The pipeline
   // loop reads these flags and cuts the program to the loudest camera.
   if (method == "camera.auto_director") {
+    bool enabled = false;
+    {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      enabled = extractBoolField(line, "enabled", state.autoDirectorEnabled);
+    }
+    // The microphones are paired only while the director needs their levels.
+    // A denied or restricted microphone cannot drive the director: refuse
+    // visibly instead of running a director that never hears anyone.
+    camera.setAudioLevelsEnabled(enabled);
+    const std::string microphoneStatus = camera.microphonePermissionStatus();
+    if (enabled && (microphoneStatus == "denied" || microphoneStatus == "restricted")) {
+      camera.setAudioLevelsEnabled(false);
+      return errorResponse(id, "auto_director_microphone_denied",
+                           "Microphone permission is " + microphoneStatus +
+                               "; the auto-director needs the camera microphones.");
+    }
     std::lock_guard<std::mutex> lock(state.mutex);
-    state.autoDirectorEnabled =
-        extractBoolField(line, "enabled", state.autoDirectorEnabled);
+    state.autoDirectorEnabled = enabled;
     const double threshold =
         extractDoubleField(line, "threshold", state.autoDirectorThreshold);
     if (threshold > 0.0 && threshold < 1.0) {
@@ -1337,7 +1410,8 @@ std::string handleRpc(const std::string &line,
     std::ostringstream result;
     result << "{\"ok\":true,\"auto_director\":"
            << (state.autoDirectorEnabled ? "true" : "false")
-           << ",\"threshold\":" << state.autoDirectorThreshold << "}";
+           << ",\"threshold\":" << state.autoDirectorThreshold
+           << ",\"microphone_permission_status\":\"" << jsonEscape(microphoneStatus) << "\"}";
     return okResponse(id, result.str());
   }
 

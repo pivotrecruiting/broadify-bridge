@@ -106,6 +106,9 @@ struct MeetingState {
   int activeCameraIndex = -1;
   // Conference: a second open camera drawn as picture-in-picture (-1 = off).
   int pipCameraIndex = -1;
+  // The PiP camera stopped delivering frames (its own stall watch, macOS);
+  // state.get: pip_camera_stalled.
+  bool pipCameraStalled = false;
   // Conference auto-director ("Auto-Regie"): when enabled, the program feed
   // automatically follows the loudest camera microphone, with hysteresis so a
   // brief cough or door slam does not trigger a cut. Manual program selection
