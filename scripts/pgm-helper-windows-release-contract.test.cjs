@@ -910,8 +910,8 @@ test("the Windows CI rehearses the release gate with the release's own install s
   assert.equal(packageJson.scripts.test, "npm run test:jest && npm run test:release-contracts");
   assert.ok(packageJson.scripts["dist:win"].split(" && ").includes("npm run build"));
 
-  // The job runs for everything the tests read.
-  const paths = workflow.slice(workflow.indexOf("\n    paths:\n"), workflow.indexOf("\npermissions:\n"));
+  // The job runs for everything the tests read (one list for the push and the pull request trigger).
+  const paths = workflow.slice(workflow.indexOf("\n    paths: &trigger_paths\n"), workflow.indexOf("\npermissions:\n"));
   for (const entry of [
     "src/**",
     "apps/bridge/src/**",

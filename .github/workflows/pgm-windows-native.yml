@@ -1,12 +1,18 @@
 name: PGM Windows Native
 
 # Compile + ctest for the Windows side of the live program preview (ADR-0009,
-# docs/bridge/features/pgm-live-preview-windows.md). Runs on the stacked
-# feature/pgm-win-* branches and manually; it never builds or publishes a
-# release. Green here means "compiles and the tests pass on a hosted runner",
-# not "verified on hardware". One job runs on macOS: the chain changes the
-# meeting helper's program stream there too, and its tests are a gate of the
-# macOS release build.
+# docs/bridge/features/pgm-live-preview-windows.md). Runs on pull requests
+# into dev, on the stacked feature/pgm-win-* branches and manually; it never
+# builds or publishes a release. Green here means "compiles and the tests pass
+# on a hosted runner", not "verified on hardware". One job runs on macOS: the
+# chain changes the meeting helper's program stream there too, and its tests
+# are a gate of the macOS release build.
+#
+# A pull request runs every job, also when it comes from a fork (no secrets,
+# read-only token): no job reads a secret, signs anything or needs a
+# self-hosted runner or a hardware encoder. A job that ever does gets
+# `if: github.event_name != 'pull_request'`; today only the upload of the
+# unsigned pgm-helper.exe is left out there.
 #
 # Jobs:
 #   core     pure modules only (pgm_core, live_stream_core, helper_common):
@@ -66,7 +72,8 @@ on:
   push:
     branches:
       - "feature/pgm-win-**"
-    paths:
+    # One list for both triggers: pull_request reuses it through the alias.
+    paths: &trigger_paths
       # bridge-tests: what jest and the release contract tests read, and what
       # the Windows release installs before it runs them.
       - src/**
@@ -105,10 +112,18 @@ on:
       - scripts/lib/windows-native-dependency-policy.cjs
       - scripts/lib/windows-vc-runtime.cjs
       - .github/workflows/pgm-windows-native.yml
+  # Without this trigger the Windows native code of a pull request is first
+  # compiled by a release build.
+  pull_request:
+    branches:
+      - dev
+    paths: *trigger_paths
 
 permissions:
   contents: read
 
+# One run per branch or pull request (github.ref is refs/pull/<number>/merge
+# there): a newer push replaces the run in progress.
 concurrency:
   group: pgm-windows-native-${{ github.ref }}
   cancel-in-progress: true
@@ -800,7 +815,11 @@ jobs:
           exit 0
 
       # Unsigned, for the device session only (docs: runbook). Never a release artifact.
+      # Not for a pull request: its run only reports, and a fork's code must
+      # not end up as a downloadable helper of this repository. A manual run
+      # on the branch provides the exe.
       - name: Upload pgm-helper.exe (unsigned)
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: pgm-helper-windows-x64-unsigned-${{ github.sha }}

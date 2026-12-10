@@ -231,3 +231,18 @@ test("the CI workflow builds the helper through the switch and proves there is n
   assert.match(workflow, /\n  push:\n    branches:\n      - "feature\/pgm-win-\*\*"\n/);
   assert.match(workflow, /\npermissions:\n  contents: read\n/);
 });
+
+test("the CI workflow also runs for pull requests into dev, with nothing a fork's run would lack", () => {
+  const workflow = read(".github/workflows/pgm-windows-native.yml");
+  // The path list of the push trigger, reused by alias: the two cannot drift apart.
+  assert.match(workflow, /\n  push:\n    branches:\n      - "feature\/pgm-win-\*\*"\n(?:    #.*\n)*    paths: &trigger_paths\n/);
+  assert.match(workflow, /\n  pull_request:\n    branches:\n      - dev\n    paths: \*trigger_paths\n/);
+  // One run per pull request (its ref is refs/pull/<number>/merge): a newer push replaces the run in progress.
+  assert.match(workflow, /\nconcurrency:\n  group: pgm-windows-native-\$\{\{ github\.ref \}\}\n  cancel-in-progress: true\n/);
+  // A fork's pull request gets no secrets and a read-only token, and it must never run on a runner of our own.
+  const code = workflow.replace(/#.*$/gm, "");
+  assert.doesNotMatch(code, /\bsecrets\.|pull_request_target|self-hosted/);
+  assert.deepEqual([...new Set(code.match(/\n    runs-on: .*/g))].sort(), ["\n    runs-on: macos-15", "\n    runs-on: windows-2022"]);
+  // The unsigned exe is stored for pushes and manual runs only.
+  assert.match(workflow, /\n      - name: Upload pgm-helper\.exe \(unsigned\)\n        if: github\.event_name != 'pull_request'\n        uses: /);
+});
