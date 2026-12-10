@@ -166,6 +166,15 @@ export function isMeetingCameraRotationSupported(
 }
 
 /**
+ * Platforms whose helper changes the set of open cameras additively
+ * (ADR-0012): a camera that stays in the set with the same capture format
+ * keeps running, a missing one is opened next to it. The Windows backend
+ * closes every camera on each set change; it is added here once it follows
+ * and has been checked on a device.
+ */
+const MEETING_CAMERA_SET_ADDITIVE_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
+
+/**
  * `capabilities.meeting.camera_uhd_portrait`: the 4K camera picture of a
  * portrait program goes the same expensive way as the 4K program (4K capture
  * session, BGRA conversion, copy and texture upload per frame), so it has the
@@ -338,6 +347,10 @@ function resolveRecordingCapability(
  * `engine_stop_guard` says that `meeting_engine_stop` takes
  * `refuse_if_recording`. A check in the command handler, so true on every
  * platform.
+ *
+ * `camera_set: "additive"` says that a change of the open camera set leaves
+ * the cameras that stay in it running (`MEETING_CAMERA_SET_ADDITIVE_PLATFORMS`,
+ * macOS only for now).
  */
 export function getMeetingCapabilities(
   deps: MeetingCapabilityDepsT = {},
@@ -367,6 +380,9 @@ export function getMeetingCapabilities(
     engine_stop_guard: true,
     ...(isMeetingCameraRotationSupported(platform) ? { camera_rotation: true } : {}),
     ...(cameraUhdPortrait ? { camera_uhd_portrait: cameraUhdPortrait } : {}),
+    ...(MEETING_CAMERA_SET_ADDITIVE_PLATFORMS.includes(platform)
+      ? { camera_set: "additive" as const }
+      : {}),
   };
 }
 

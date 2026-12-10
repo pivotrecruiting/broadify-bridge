@@ -74,6 +74,7 @@ describe("meeting-capabilities", () => {
       graphics_format_guard: true,
       engine_stop_guard: true,
       camera_rotation: true,
+      camera_set: "additive",
     });
     // Same helper code, but not verified on a Windows device yet.
     expect(getMeetingCapabilities({ platform: "win32" })).toEqual({
@@ -105,6 +106,13 @@ describe("meeting-capabilities", () => {
       expect(getMeetingCapabilities({ platform }).engine_stop_guard).toBe(true);
     },
   );
+
+  it("advertises the additive camera set on macOS only (ADR-0012)", () => {
+    expect(getMeetingCapabilities({ platform: "darwin" }).camera_set).toBe("additive");
+    // The Windows backend closes every camera on each set change.
+    expect(getMeetingCapabilities({ platform: "win32" })).not.toHaveProperty("camera_set");
+    expect(getMeetingCapabilities({ platform: "linux" })).not.toHaveProperty("camera_set");
+  });
 
   describe("camera rotation and 4K portrait capture (ADR-0010 addendum 2026-11-26)", () => {
     it("advertises camera_rotation on macOS only", () => {

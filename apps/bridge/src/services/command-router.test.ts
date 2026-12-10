@@ -304,9 +304,11 @@ describe("command-router", () => {
             recording_upload: false,
             graphics_format_guard: true,
             engine_stop_guard: true,
-            // Camera rotation is macOS only in v1; the 4K portrait capture
-            // has the gate of the 4K program.
-            ...(process.platform === "darwin" ? { camera_rotation: true } : {}),
+            // Camera rotation and the additive camera set are macOS only;
+            // the 4K portrait capture has the gate of the 4K program.
+            ...(process.platform === "darwin"
+              ? { camera_rotation: true, camera_set: "additive" }
+              : {}),
             ...(uhdHost ? { camera_uhd_portrait: { fps: [25, 30] } } : {}),
           },
         }),

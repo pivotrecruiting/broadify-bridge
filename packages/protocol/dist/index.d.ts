@@ -597,6 +597,16 @@ export type MeetingCapabilitiesT = {
      * this is set.
      */
     engine_stop_guard?: boolean;
+    /**
+     * `additive`: a change of the open camera set (`meeting_camera_open_set`,
+     * a camera start or select) leaves a camera that stays in the set with the
+     * same capture format running and opens a missing one next to it
+     * (ADR-0012). macOS only. Absent on Windows, where every camera is closed
+     * and opened again on each set change, and on older bridges. To tell the
+     * two apart, read the platform of the bridge: `get_status.data.platform`
+     * (also `platform` of the meeting status).
+     */
+    camera_set?: "additive";
 };
 /**
  * Payload of `meeting_engine_stop` (strict). `refuse_if_recording: true`
