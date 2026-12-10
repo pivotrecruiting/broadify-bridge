@@ -307,6 +307,18 @@ nicht mehr (das kopierte sonst jeden 1080p-Frame, ~250 MB/s, in ein Segment
 ohne Leser). `virtualCameraStop()` stoppt entsprechend nur den Raw-Frame-Stream
 und laesst einen laufenden FrameBus unangetastet.
 
+Das FrameBus-Segment existiert nur, solange der Ausgang an ist: Die Bildschleife
+legt es im ersten Takt nach `output.framebus.start` an und entfernt es im ersten
+Takt nach `output.framebus.stop`. Scheitert das Anlegen, meldet der Helper ein
+Event `{"type":"error","code":"framebus_open_failed"}` (ueber `emitHelperEvent`,
+auf macOS also auch ueber `state.get.helper_events`), setzt `framebus_running`
+wieder auf `false` und rechnet das Bild weiter. Ein neues `output.framebus.start`
+versucht es erneut. Vorher legte die Schleife das Segment beim Start an und
+endete still, wenn das scheiterte: kein Programmbild, keine virtuelle Kamera,
+keine Live-Kachel (Audit CTRL-V8, PIPE-11). Auf Windows scheitert das Anlegen
+auch, wenn ein Mapping dieses Namens noch gehalten wird (`ERROR_ALREADY_EXISTS`);
+POSIX uebernimmt den Namen wie bisher mit einem neuen Segment.
+
 ```bash
 npm run build:vcam-helper
 ```
