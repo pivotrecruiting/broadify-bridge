@@ -791,6 +791,9 @@ if(MEETING_HELPER_BUILD_TESTS)
     endif()
     add_test(NAME ${helper_test} COMMAND ${helper_test})
   endforeach()
+  # A lab that waits for a probe before it reads frames blocks on the fake
+  # clock; the timeout turns that into a failure.
+  set_tests_properties(camera_lab_test PROPERTIES TIMEOUT 60)
 
   if(WIN32)
     target_include_directories(shm_frame_reader_no_frame_test PRIVATE src)

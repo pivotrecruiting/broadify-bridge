@@ -135,11 +135,12 @@ class CameraLab {
   CameraLab(CameraSource &camera, CameraLabProbes &probes, CameraLabIo io, CameraLabMode mode,
             std::vector<CameraLabMode> formatChanges = defaultCameraLabFormatChanges());
 
-  // The guided session: device list (again after each change by hand), time
-  // to the first frame per camera, format changes on a running session,
-  // a second reader, then every camera open while the person sleeps, wakes
-  // or locks the computer. 0 when it ran to the end, 2 when the start was
-  // not confirmed (nothing was opened).
+  // The guided session: device list (again after each change by hand and
+  // once more before the measurements), time to the first frame per camera,
+  // format changes on a running session, a second reader, then every camera
+  // open while the person sleeps, wakes or locks the computer. Cameras are
+  // opened by stable key. 0 when it ran to the end, 2 when the start was not
+  // confirmed (nothing was opened).
   int run();
 
  private:
@@ -158,8 +159,10 @@ class CameraLab {
   void measureFirstFrames(const std::vector<CameraInfo> &cameras);
   void measureFormatChanges(const std::vector<CameraInfo> &cameras);
   void probeSecondReaders(const std::vector<CameraInfo> &cameras);
-  void observe(const std::vector<CameraInfo> &cameras);
+  void observe(const std::vector<CameraInfo> &measured);
 
+  // Opens the camera by its stable key; a key that is no longer listed or
+  // another device that streams is an error.
   Opened open(const CameraInfo &camera);
   // Appends the program camera's new frames until `until`, or earlier once
   // `done` returns true.

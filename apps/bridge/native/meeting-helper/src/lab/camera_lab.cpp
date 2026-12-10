@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -99,6 +100,33 @@ std::future<T> readyFuture(T value) {
   return promise.get_future();
 }
 
+// Position of the camera with this stable key in `list`, -1 when it is not
+// listed.
+int positionOf(const std::vector<CameraInfo> &list, const std::string &stableKey) {
+  const auto found = std::find_if(list.begin(), list.end(), [&stableKey](const CameraInfo &camera) {
+    return camera.stableKey == stableKey;
+  });
+  return found == list.end() ? -1 : static_cast<int>(found - list.begin());
+}
+
+// `sessions_opened` and `sessions_closed` of one device between two snapshots
+// of the session ledger: a reopen by the backend while the lab measured.
+std::string sessionDeltaJson(const std::map<std::string, CameraSessionCounts> &before,
+                             const std::map<std::string, CameraSessionCounts> &after,
+                             const std::string &stableKey) {
+  const auto count = [&stableKey](const std::map<std::string, CameraSessionCounts> &sessions,
+                                  uint64_t CameraSessionCounts::*field) {
+    const auto found = sessions.find(stableKey);
+    return found == sessions.end() ? uint64_t{0} : found->second.*field;
+  };
+  std::ostringstream out;
+  out << ",\"sessions_opened\":"
+      << count(after, &CameraSessionCounts::opens) - count(before, &CameraSessionCounts::opens)
+      << ",\"sessions_closed\":"
+      << count(after, &CameraSessionCounts::closes) - count(before, &CameraSessionCounts::closes);
+  return out.str();
+}
+
 bool isNextAnswer(const std::string &answer) {
   std::string word;
   for (const char ch : answer) {
@@ -177,15 +205,9 @@ int64_t longestFrameGapMs(const std::vector<CameraLabFrame> &frames, uint64_t af
 
 CameraListChange compareCameraLists(const std::vector<CameraInfo> &before,
                                     const std::vector<CameraInfo> &after) {
-  const auto positionIn = [](const std::vector<CameraInfo> &list, const std::string &key) {
-    const auto found = std::find_if(list.begin(), list.end(), [&key](const CameraInfo &camera) {
-      return camera.stableKey == key;
-    });
-    return found == list.end() ? -1 : static_cast<int>(found - list.begin());
-  };
   CameraListChange change;
   for (size_t index = 0; index < before.size(); ++index) {
-    const int to = positionIn(after, before[index].stableKey);
+    const int to = positionOf(after, before[index].stableKey);
     if (to < 0) {
       change.removed.push_back(before[index].stableKey);
     } else if (to != static_cast<int>(index)) {
@@ -193,7 +215,7 @@ CameraListChange compareCameraLists(const std::vector<CameraInfo> &before,
     }
   }
   for (const CameraInfo &camera : after) {
-    if (positionIn(before, camera.stableKey) < 0) {
+    if (positionOf(before, camera.stableKey) < 0) {
       change.added.push_back(camera.stableKey);
     }
   }
@@ -255,13 +277,10 @@ std::vector<CameraInfo> CameraLab::listDevices() {
 
   const std::vector<CameraInfo> first = camera_.listCameras();
   emitDevices(0, first);
-  std::vector<CameraInfo> latest = first;
+  // Every answer lists again, `n` too: the last round is the list measured.
   for (int round = 1;; ++round) {
     const std::optional<std::string> answer = io_.ask(kDevicesPrompt).get();
-    if (!answer || isNextAnswer(*answer)) {
-      return latest;
-    }
-    latest = camera_.listCameras();
+    const std::vector<CameraInfo> latest = camera_.listCameras();
     emitDevices(round, latest);
     const CameraListChange change = compareCameraLists(first, latest);
     std::ostringstream line = beginLine("devices_compare");
@@ -285,6 +304,9 @@ std::vector<CameraInfo> CameraLab::listDevices() {
     keys(change.removed);
     line << "}";
     io_.emit(line.str());
+    if (!answer || isNextAnswer(*answer)) {
+      return latest;
+    }
   }
 }
 
@@ -345,24 +367,41 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
       camera_.stop();
       continue;
     }
-    uint64_t lastNs = opened.first->ns;
+    // Each change starts from the newest frame so far, so a gap that spans
+    // two changes is still counted.
+    CameraLabFrame last = *opened.first;
+    uint64_t lastNs = last.ns;
     CameraLabMode from = mode_;
     for (const CameraLabMode &to : formatChanges_) {
-      std::vector<CameraLabFrame> frames;
+      std::vector<CameraLabFrame> frames{last};
       recordFrames(frames, lastNs, io_.now() + kFormatLead);
+      const std::map<std::string, CameraSessionCounts> sessionsBefore = camera_.cameraSessions();
       const TimePoint changeAt = io_.now();
-      std::future<CameraLabFormatChange> pending = probes_.changeFormatInPlace(camera, to);
-      recordFrames(frames, lastNs, changeAt + kFormatWindow);
-      const CameraLabFormatChange change = pending.get();
       const uint64_t changeNs = toNs(changeAt);
+      std::future<CameraLabFormatChange> pending = probes_.changeFormatInPlace(camera, to);
+      // The whole window, and longer while the call runs or a gap is still
+      // open, up to the first-frame limit.
+      recordFrames(frames, lastNs, changeAt + kFirstFrameTimeout, [&] {
+        const TimePoint now = io_.now();
+        return now >= changeAt + kFormatWindow && isReady(pending) &&
+               toNs(now) < frames.back().ns + kLongGapNs;
+      });
+      const CameraLabFormatChange change = pending.get();
+      const uint64_t endNs = toNs(io_.now());
+      const auto firstAfter = std::partition_point(
+          frames.begin(), frames.end(),
+          [changeNs](const CameraLabFrame &frame) { return frame.ns <= changeNs; });
+      const CameraLabFrame &before =
+          firstAfter == frames.begin() ? frames.front() : *std::prev(firstAfter);
+      // Only a change of size has a first frame in the new size.
+      const bool sizeChanges = change.width != before.width || change.height != before.height;
       const auto firstNewSize =
-          std::find_if(frames.begin(), frames.end(), [&](const CameraLabFrame &frame) {
-            return frame.ns > changeNs && frame.width == change.width &&
-                   frame.height == change.height;
-          });
-      const auto framesAfter =
-          std::count_if(frames.begin(), frames.end(),
-                        [changeNs](const CameraLabFrame &frame) { return frame.ns > changeNs; });
+          sizeChanges ? std::find_if(firstAfter, frames.end(),
+                                     [&change](const CameraLabFrame &frame) {
+                                       return frame.width == change.width &&
+                                              frame.height == change.height;
+                                     })
+                      : frames.end();
       std::ostringstream line = beginLine("format_change");
       line << ",\"stable_key\":" << quoted(camera.stableKey) << ",\"from\":" << modeJson(from)
            << ",\"to\":" << modeJson(to) << ",\"applied\":" << (change.applied ? "true" : "false")
@@ -374,9 +413,16 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
            << ",\"first_new_size_ms\":"
            << (firstNewSize == frames.end() ? "null"
                                             : std::to_string(nsToMs(changeNs, firstNewSize->ns)))
-           << ",\"frames_after\":" << framesAfter
+           << ",\"frames_after\":" << (frames.end() - firstAfter)
+           // A gap still open at the limit: its length so far, a lower bound.
+           << ",\"open_gap_ms\":"
+           << (endNs < frames.back().ns + kLongGapNs
+                   ? "null"
+                   : std::to_string(nsToMs(frames.back().ns, endNs)))
+           << sessionDeltaJson(sessionsBefore, camera_.cameraSessions(), camera.stableKey)
            << ",\"error\":" << quotedOrNull(change.failure) << "}";
       io_.emit(line.str());
+      last = frames.back();
       from = to;
     }
     camera_.stop();
@@ -400,6 +446,7 @@ void CameraLab::probeSecondReaders(const std::vector<CameraInfo> &cameras) {
     }
     uint64_t lastNs = opened.first->ns;
     std::vector<CameraLabFrame> frames{*opened.first};
+    const std::map<std::string, CameraSessionCounts> sessionsBefore = camera_.cameraSessions();
     const TimePoint openAt = io_.now();
     std::future<CameraLabSecondReader> pending =
         probes_.openSecondReader(camera, kSecondReaderTimeout);
@@ -417,20 +464,32 @@ void CameraLab::probeSecondReaders(const std::vector<CameraInfo> &cameras) {
          << ",\"first_reader_frames_during\":" << framesDuring
          << ",\"first_reader_frames_after\":" << frames.size() - 1u - framesDuring
          << ",\"first_reader_max_gap_ms\":"
-         << msOrNull(longestFrameGapMs(frames, toNs(openAt), kNoLimitNs)) << "}";
+         << msOrNull(longestFrameGapMs(frames, toNs(openAt), kNoLimitNs))
+         << sessionDeltaJson(sessionsBefore, camera_.cameraSessions(), camera.stableKey) << "}";
     io_.emit(line.str());
     camera_.stop();
   }
 }
 
-void CameraLab::observe(const std::vector<CameraInfo> &cameras) {
+void CameraLab::observe(const std::vector<CameraInfo> &measured) {
+  // The measured cameras at their positions now (R6).
+  const std::vector<CameraInfo> listed = camera_.listCameras();
+  std::vector<CameraInfo> cameras;
+  std::vector<int> indices;
+  for (const CameraInfo &camera : measured) {
+    const int position = positionOf(listed, camera.stableKey);
+    if (position < 0) {
+      std::ostringstream line = beginLine("observe");
+      line << ",\"stable_key\":" << quoted(camera.stableKey) << ",\"error\":\"not listed\"}";
+      io_.emit(line.str());
+      continue;
+    }
+    cameras.push_back(listed[static_cast<size_t>(position)]);
+    indices.push_back(cameras.back().cameraIndex);
+  }
   if (cameras.empty()) {
     io_.emit("{\"type\":\"camera_lab\",\"step\":\"observe\",\"skipped\":\"no_camera\"}");
     return;
-  }
-  std::vector<int> indices;
-  for (const CameraInfo &camera : cameras) {
-    indices.push_back(camera.cameraIndex);
   }
   copiedFrameNs_.clear();
   if (!camera_.startSet(indices, mode_.width, mode_.height, mode_.fps)) {
@@ -527,14 +586,6 @@ void CameraLab::observe(const std::vector<CameraInfo> &cameras) {
 
   const uint64_t endNs = toNs(io_.now());
   const std::map<std::string, CameraSessionCounts> sessionsAfter = camera_.cameraSessions();
-  const auto sessionDelta = [&](const std::string &stableKey,
-                                uint64_t CameraSessionCounts::*field) {
-    const auto before = sessionsBefore.find(stableKey);
-    const auto after = sessionsAfter.find(stableKey);
-    const uint64_t was = before == sessionsBefore.end() ? 0u : before->second.*field;
-    const uint64_t is = after == sessionsAfter.end() ? 0u : after->second.*field;
-    return is - was;
-  };
   for (const CameraInfo &camera : cameras) {
     const Watch &watch = watches[camera.stableKey];
     std::ostringstream line = beginLine("observe_summary");
@@ -544,10 +595,7 @@ void CameraLab::observe(const std::vector<CameraInfo> &cameras) {
          << ",\"gaps_over_250ms\":" << watch.longGaps << ",\"last_frame_age_ms\":"
          << (watch.lastNs == 0u ? "null" : std::to_string(nsToMs(watch.lastNs, endNs)))
          << ",\"resumed_after_last_notification_ms\":" << msOrNull(watch.resumedMs)
-         << ",\"sessions_opened\":"
-         << sessionDelta(camera.stableKey, &CameraSessionCounts::opens)
-         << ",\"sessions_closed\":"
-         << sessionDelta(camera.stableKey, &CameraSessionCounts::closes) << "}";
+         << sessionDeltaJson(sessionsBefore, sessionsAfter, camera.stableKey) << "}";
     io_.emit(line.str());
   }
   camera_.stop();
@@ -555,11 +603,25 @@ void CameraLab::observe(const std::vector<CameraInfo> &cameras) {
 
 CameraLab::Opened CameraLab::open(const CameraInfo &camera) {
   Opened result;
+  // By stable key (R6): its position now, outside the measured open, and
+  // the device that streams is checked where the backend names it.
+  const std::vector<CameraInfo> listed = camera_.listCameras();
+  const int position = positionOf(listed, camera.stableKey);
+  if (position < 0) {
+    result.error = "not listed";
+    return result;
+  }
   const TimePoint openAt = io_.now();
-  result.opened = camera_.start(camera.cameraIndex, mode_.width, mode_.height, mode_.fps);
+  result.opened = camera_.start(listed[static_cast<size_t>(position)].cameraIndex, mode_.width,
+                                mode_.height, mode_.fps);
   result.openMs = msBetween(openAt, io_.now());
   if (!result.opened) {
     result.error = camera_.lastError();
+    return result;
+  }
+  const std::string streaming = camera_.activeCameraStableKey();
+  if (!streaming.empty() && streaming != camera.stableKey) {
+    result.error = "another camera streams: " + streaming;
     return result;
   }
   std::vector<CameraLabFrame> frames;
