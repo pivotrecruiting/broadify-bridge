@@ -1,11 +1,12 @@
 // The camera lab (--camera-lab) on the synthetic camera, a manual clock and
 // fake probes: device list rounds and their comparison, cameras opened by
-// stable key after the list changed, time to the first frame, the gaps of
-// format changes on a running session (one longer than the window, one
+// stable key after the list changed (the probes get the entry they were
+// opened under), time to the first frame, the gaps of format changes on a
+// running session (one longer than the window, one beyond the limit, a call
 // beyond the limit), a second reader that stalls the first, backend reopens
-// in each step, the observation around scripted notifications, the path for
-// backends without per-camera status, and a start that is not confirmed.
-// No device, no port.
+// in each step and in a lead, the observation around scripted notifications
+// and of a set that opened another camera, the path for backends without
+// per-camera status, and a start that is not confirmed. No device, no port.
 #include "lab/camera_lab.h"
 
 #include "capture/camera_synthetic.h"
@@ -193,6 +194,7 @@ class FakeProbes : public CameraLabProbes {
                                                          CameraLabMode mode) override {
     const FormatScript script = formatScripts[formatCalls_++ % formatScripts.size()];
     const std::string key = camera.stableKey;
+    formatCameraIndices[key].push_back(camera.cameraIndex);
     const int64_t at = time_.ms();
     if (script.reopenLaterMs >= 0) {
       time_.at(at + script.reopenLaterMs, [this, key, mode] { reopenSession(camera_, key, mode); });
@@ -221,6 +223,7 @@ class FakeProbes : public CameraLabProbes {
                                                       milliseconds timeout) override {
     secondReaderTimeout = timeout;
     const std::string key = camera.stableKey;
+    secondReaderCameraIndex[key] = camera.cameraIndex;
     const auto answer = std::make_shared<std::promise<CameraLabSecondReader>>();
     const int64_t at = time_.ms();
     time_.at(at + 190, [this, key] {
@@ -256,6 +259,9 @@ class FakeProbes : public CameraLabProbes {
 
   milliseconds secondReaderTimeout{0};
   bool stopped = false;
+  // The camera index each probe call got, by stable key.
+  std::map<std::string, std::vector<int>> formatCameraIndices;
+  std::map<std::string, int> secondReaderCameraIndex;
 
  private:
   // The device takes the new format and pauses.
@@ -514,6 +520,11 @@ void testFullSession() {
   CHECK(changes[7] ==
         "{\"type\":\"camera_lab\",\"step\":\"format_change\",\"stable_key\":\"d\","
         "\"error\":\"not listed\"}");
+  // The probes get each camera's entry of the list it was opened from (a at
+  // 0, b at 1 after the swap), not the measured list's (b at 0, a at 1).
+  CHECK((probes.formatCameraIndices["b"] == std::vector<int>{1, 1, 1}));
+  CHECK((probes.formatCameraIndices["a"] == std::vector<int>{0, 0, 0}));
+  CHECK(probes.secondReaderCameraIndex["b"] == 1 && probes.secondReaderCameraIndex["a"] == 0);
 
   // The second reader stalls the first one from 190 ms to 700 ms and
   // answers after 300 ms: the lab reads the first reader meanwhile (five

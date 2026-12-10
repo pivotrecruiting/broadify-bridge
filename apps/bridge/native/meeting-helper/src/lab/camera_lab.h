@@ -148,6 +148,9 @@ class CameraLab {
 
   // One open of the camera at the lab's mode and the wait for its first frame.
   struct Opened {
+    // The listed entry the camera was opened under (its position now); the
+    // probes get this one, not the measured list's.
+    CameraInfo camera;
     bool opened = false;
     int64_t openMs = -1;
     int64_t firstFrameMs = -1;

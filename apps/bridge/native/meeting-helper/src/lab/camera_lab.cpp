@@ -380,7 +380,8 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
       recordFrames(frames, lastNs, io_.now() + kFormatLead);
       const TimePoint changeAt = io_.now();
       const uint64_t changeNs = toNs(changeAt);
-      std::future<CameraLabFormatChange> pending = probes_.changeFormatInPlace(camera, to);
+      std::future<CameraLabFormatChange> pending =
+          probes_.changeFormatInPlace(opened.camera, to);
       // The whole window, and longer while the call runs or a gap is still
       // open, up to the first-frame limit.
       recordFrames(frames, lastNs, changeAt + kFirstFrameTimeout, [&] {
@@ -463,7 +464,7 @@ void CameraLab::probeSecondReaders(const std::vector<CameraInfo> &cameras) {
     const std::map<std::string, CameraSessionCounts> sessionsBefore = camera_.cameraSessions();
     const TimePoint openAt = io_.now();
     std::future<CameraLabSecondReader> pending =
-        probes_.openSecondReader(camera, kSecondReaderTimeout);
+        probes_.openSecondReader(opened.camera, kSecondReaderTimeout);
     recordFrames(frames, lastNs, openAt + 2 * kSecondReaderTimeout,
                  [&pending] { return isReady(pending); });
     const CameraLabSecondReader second = pending.get();
@@ -650,9 +651,9 @@ CameraLab::Opened CameraLab::open(const CameraInfo &camera) {
     result.error = "not listed";
     return result;
   }
+  result.camera = listed[static_cast<size_t>(position)];
   const TimePoint openAt = io_.now();
-  result.opened = camera_.start(listed[static_cast<size_t>(position)].cameraIndex, mode_.width,
-                                mode_.height, mode_.fps);
+  result.opened = camera_.start(result.camera.cameraIndex, mode_.width, mode_.height, mode_.fps);
   result.openMs = msBetween(openAt, io_.now());
   if (!result.opened) {
     result.error = camera_.lastError();
