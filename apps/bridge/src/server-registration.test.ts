@@ -2,6 +2,10 @@ import {
   registerServerPlugins,
   registerServerRoutes,
 } from "./server-registration.js";
+import {
+  currentMeetingHost,
+  isMeetingUhdHost,
+} from "./services/meeting/meeting-capabilities.js";
 
 describe("registerServerPlugins", () => {
   it("registers cors and websocket plugin with expected options", async () => {
@@ -124,6 +128,9 @@ describe("registerServerRoutes", () => {
     // needs no probe and reports an empty list.
     const hasRecorder =
       process.platform === "darwin" || process.platform === "win32";
+    // 4K (ADR-0010 addendum, released 2026-12-09): on an Apple Silicon Mac
+    // with at least 16 GB, so it depends on the machine running the test.
+    const uhdHost = process.platform === "darwin" && isMeetingUhdHost(currentMeetingHost());
     expect(capabilities.meeting).toEqual({
       program_portrait: process.platform === "darwin",
       layer_canvas: true,
@@ -134,6 +141,7 @@ describe("registerServerRoutes", () => {
         fps: process.platform === "darwin" ? [25, 30, 50, 60] : [25, 30],
         keyer_max_fps: 30,
         keyer_max_height: 1080,
+        ...(uhdHost ? { uhd: { width: 3840, height: 2160, fps: [25, 30] } } : {}),
       },
       ...(hasRecorder
         ? { recording_probe: "pending" }
@@ -144,9 +152,10 @@ describe("registerServerRoutes", () => {
       // No bridge context here: no platform address, no upload.
       recording_upload: false,
       // ADR-0010 addendum 2026-11-26: the format guard everywhere, camera
-      // rotation on macOS; no 4K portrait capture without BRIDGE_MEETING_UHD=1.
+      // rotation on macOS; the 4K portrait capture has the gate of the 4K program.
       graphics_format_guard: true,
       ...(process.platform === "darwin" ? { camera_rotation: true } : {}),
+      ...(uhdHost ? { camera_uhd_portrait: { fps: [25, 30] } } : {}),
     });
   });
 

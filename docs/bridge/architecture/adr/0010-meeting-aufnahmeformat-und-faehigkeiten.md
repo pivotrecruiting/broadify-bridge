@@ -3,8 +3,9 @@
 - Status: akzeptiert (Fähigkeitsmodell, Probe, Neustart-Regel, die Codecs des macOS-Recorders und 50/60 fps unter
   macOS umgesetzt; HEVC unter Windows, 4K und 50/60 fps unter Windows folgen in eigenen Schritten; der Windows-Teil
   von Probe und Recorder ist nicht auf Windows-Hardware geprüft, 50/60 fps sind am Gerät noch nicht gemessen; 4K ohne
-  Keying unter macOS ist umgesetzt, aber nur mit `BRIDGE_MEETING_UHD=1` gemeldet und am Gerät nicht gemessen, siehe
-  Nachtrag vom 2026-11-24; Grafik-Formatwächter umgesetzt, siehe Nachtrag „Grafik-Formatwächter" vom 2026-11-26;
+  Keying unter macOS ist umgesetzt und seit 2026-12-09 ohne Schalter freigegeben, am Gerät nicht gemessen, siehe
+  Nachtrag vom 2026-11-24 und Nachtrag „Freigabe des 4K-Programms" vom 2026-12-09; Grafik-Formatwächter umgesetzt,
+  siehe Nachtrag „Grafik-Formatwächter" vom 2026-11-26;
   4K-Kamerabild im Hochformat und Kameradrehung sind Entwurf, siehe Nachtrag vom 2026-11-26)
 - Datum: 2026-11-22
 - Nachtrag: Conference removed 2026-12 – den unten erwähnten Conference-Modus gibt es nicht mehr.
@@ -235,8 +236,8 @@ Nicht gemessen: der Keyer mit einer echten 50/60-fps-Kamera, die Encoder unter v
 schwarz), die virtuelle Kamera in Teams und Zoom.
 
 ## Nachtrag: 4K nur ohne Keying, macOS (Entwurf, 2026-11-24)
-Status: **umgesetzt (Bridge, 2026-11-24), am Gerät nicht gemessen;** `uhd` wird bis zum Gerätetest nur mit
-`BRIDGE_MEETING_UHD=1` gemeldet. Pipeline, Datenraten, Dateiliste, Testplan und die Abweichungen der Umsetzung stehen
+Status: **umgesetzt (Bridge, 2026-11-24), am Gerät nicht gemessen; freigegeben am 2026-12-09 ohne Schalter** (Nachtrag
+„Freigabe des 4K-Programms"). Pipeline, Datenraten, Dateiliste, Testplan und die Abweichungen der Umsetzung stehen
 in `docs/bridge/architecture/meeting-4k-program-design.md` (Abschnitt 11); offene Fragen an den Auftraggeber stehen
 dort in Abschnitt 10.
 
@@ -297,8 +298,9 @@ Keying bleibt das Programm bei höchstens 1080p (und wie bisher bei höchstens 3
   PGM-Aufnahme (ohnehin auf 1080 Zeilen begrenzt). HEVC bleibt bei 60 %. ProRes bleibt linear in Pixeln und Bildrate:
   Apples Tabelle für 3840 x 2160 bei 30p (410/589/884 Mbit/s für LT/422/HQ) bestätigt die Regel (408/588/880); die
   im Entwurf zunächst genannten Werte 328/471/707 sind die 24p-Zeile.
-- **Freischaltung nach Messung.** Bis der Gerätetest trägt, meldet die Bridge `uhd` nur mit `BRIDGE_MEETING_UHD=1`;
-  danach unter macOS ohne Schalter.
+- **Freischaltung.** Zunächst meldete die Bridge `uhd` nur mit dem Schalter `BRIDGE_MEETING_UHD=1`, der nach dem
+  Gerätetest entfallen sollte. Seit 2026-12-09 ist er entfallen, ohne Gerätetest (Nachtrag „Freigabe des
+  4K-Programms"); `uhd` steht unter macOS auf jedem Rechner, der das Host-Tor passiert.
 - **Nur auf dem Rechner, für den es gedacht ist.** `uhd` je Rechner, nicht je Plattform: nur Apple Silicon (`arm64`)
   mit mindestens 16 GB Arbeitsspeicher (`isMeetingUhdHost`). Ein Intel-Mac (`dist:mac:x64`) und ein 8-GB-Mac bekommen
   kein 4K, bis eines davon gemessen ist: 4K30 kopiert je Sekunde rund 15 GB Bilddaten, und die Probe sagt nur, dass
@@ -341,7 +343,7 @@ auch immer" beheben; für 9:16 das 4K-Bild nehmen, wenn es kommt, und eine hochk
 - **Kamera im Hochformat: 4K, wenn es geht.** Ein 9:16-Programm fordert bei Drehung 0°/180° 3840×2160 an, wenn die
   Kamera das in der Programm-Bildrate liefert (`uhd_fps`), Keying aus ist und `capabilities.meeting.camera_uhd_portrait`
   die Bildrate freigibt; sonst 1920×1080 wie heute. Nie 4K mit halber Rate für ein 50/60-fps-Programm. Freigabe wie das
-  4K-Programm: macOS, Apple Silicon mit mindestens 16 GB, bis zum Gerätetest nur mit `BRIDGE_MEETING_UHD=1`, v1 bis
+  4K-Programm: macOS, Apple Silicon mit mindestens 16 GB (seit 2026-12-09 ohne Schalter), v1 bis
   30 fps. Keying einschalten senkt das Kamerabild vorher auf 1080p (kurzes Stehenbild); Ausschalten hebt nichts an,
   `meeting_camera_start` mit `recapture: true` holt das 4K-Bild zurück.
 - **Kameradrehung je Kamera, gespeichert in der Bridge.** `capabilities.meeting.camera_rotation`, Befehl
@@ -442,3 +444,20 @@ Presets, die für das alte Programmformat berechnet waren; die Bridge warnte nur
 Verworfen: **Das Layout in der Bridge korrigieren** – nicht umkehrbar. **Immer ablehnen, auch ohne Flag** – eine ältere
 Web-App bekäme Fehler, die sie nicht beheben kann. **Format-Prüfung nur in der Web-App** – das Stream Deck lässt einen
 beliebigen Tab ausführen, und ein Socket kann still sterben.
+
+## Nachtrag: Freigabe des 4K-Programms ohne Gerätetest (2026-12-09)
+
+Status: **freigegeben (Entscheidung des Auftraggebers, 2026-12-09), am Gerät nicht gemessen.**
+
+Der Nachtrag vom 2026-11-24 sah vor, `program_formats.uhd` bis zum Gerätetest nur mit dem Schalter
+`BRIDGE_MEETING_UHD=1` zu melden und den Schalter nach bestandenem Test zu entfernen. Der Auftraggeber hat das
+4K-Programm am 2026-12-09 ohne den geplanten Gerätetest freigegeben. Damit:
+
+- **Der Schalter entfällt.** `isMeetingUhdReleased` und jede Lesung von `BRIDGE_MEETING_UHD` sind aus Bridge, Tests und
+  Doku entfernt. `program_formats.uhd` und `capabilities.meeting.camera_uhd_portrait` hängen nur noch am Host-Tor
+  (`isMeetingUhdHost`: Apple Silicon, mindestens 16 GB) und an der Plattform (macOS); die Aufnahmehöhen je Codec
+  weiter an der Encoder-Probe (`encoder.uhd`).
+- **Das Host-Tor bleibt.** Ein Intel-Mac und ein 8-GB-Mac bekommen weiter kein 4K, bis eines davon gemessen ist.
+- **Der Gerätetest bleibt der Abnahmetest.** Der Plan in `docs/bridge/architecture/meeting-4k-program-design.md`,
+  Abschnitt 8, ist unverändert der Test, der noch zu fahren ist; sein Ergebnis gehört in diesen Status und in
+  `meeting-recording.md`. Bis dahin gilt: 4K ist auf keinem Gerät gemessen, das Risiko trägt die Freigabe.
