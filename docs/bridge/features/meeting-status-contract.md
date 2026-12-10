@@ -516,6 +516,11 @@ Kontrakt:
   wartet nie darauf).
 - `engine.pip_camera_stalled` (macOS): die PiP-Kamera liefert keine Bilder;
   der Helper oeffnet sie mit Backoff neu.
+- `engine.camera_stalled` und `engine.pip_camera_stalled` setzt seit Dez 2026
+  nur die Programmschleife. Kein Kamera-Befehl loescht sie; sie bleiben, bis
+  die Kamera wieder ein Bild liefert oder keine Kamera laeuft. Unter Windows
+  wird ein Stillstand standardmaessig nur gemeldet, nicht neu geoeffnet
+  (`BROADIFY_MEETING_STALL_RECOVERY`, siehe `meeting-camera-lifecycle.md`).
 - `engine.helper_events` ist der Transportweg der Helper-Events unter macOS
   (stdout nicht verbunden); die Bridge verarbeitet sie beim Poll und reicht
   sie nicht an Clients weiter. Clients lesen die daraus folgenden
@@ -566,7 +571,7 @@ steht in jedem Snapshot, auch ohne laufenden Helper:
   weil der Steuerkanal weg war. `start_failed`: vor "laeuft" beendet.
 
 Lokale Diagnose: `GET /meeting/continuity` (nur lokal oder mit Token, wie
-`/meeting/camera/reopen`) antwortet mit dem Bridge-Objekt und `helper`: einem
+`/meeting/camera/wake`) antwortet mit dem Bridge-Objekt und `helper`: einem
 frischen `state.get`-Wert von `engine.continuity`. `helper` ist `null` ohne
 laufenden Helper, bei einem aelteren Helper und bei einem Lesefehler; dann steht
 der Grund in `helper_error`. Ein Lesefehler zaehlt nicht gegen den Steuerkanal.

@@ -1,6 +1,6 @@
 # Meeting-Kamera: Lebenszyklus, warmer Wechsel und Wiederherstellung
 
-Stand 2026-12-09 (Branch `feature/camera-warm-switch`, ADR-0012). Beschreibt, wie der
+Stand 2026-12-10 (Branch `fix/camera-stall-recovery`, ADR-0012). Beschreibt, wie der
 Meeting-Helper Kameras oeffnet, zwischen ihnen wechselt und sie nach einem Ausfall
 zurueckholt. Die Windows-Aufnahme (MediaFoundation) ist in
 `docs/bridge/subsystems/output-helper.md` beschrieben und hier unveraendert.
@@ -70,25 +70,18 @@ Mikrofon, `state.get.microphone_permission_status` ist `prompt_requested`. Bei `
 oder `restricted` antwortet `camera.auto_director { enabled: true }` mit
 `auto_director_microphone_denied`; der Director laeuft dann nicht.
 
-## Wiederherstellung (macOS)
+## Wiederherstellung
 
-Drei Ausloeser fuehren in denselben Pfad (Reopen derselben Kamera ueber ihren stable key,
-Backoff 0,5 s / 1 s / 2 s / danach 5 s, unbegrenzt solange die Kamera laufen soll, durch
-`camera.stop` sofort abgebrochen):
+Unter macOS fuehren drei Ausloeser in denselben Pfad: ein Reopen-Auftrag je Geraet ueber
+seinen stable key, Backoff 0,5 s / 1 s / 2 s / danach 5 s, unbegrenzt solange die Kamera
+laufen soll, durch `camera.stop` sofort beendet.
 
 1. `AVCaptureSessionRuntimeErrorNotification` → Event `camera_runtime_error`.
 2. `AVCaptureDeviceWasDisconnectedNotification` einer offenen Kamera → Event
    `camera_disconnected`. `AVCaptureDeviceWasConnectedNotification` (`camera_connected`,
    `reopen_pending`) weckt einen wartenden Reopen sofort.
-3. Bildstand: die Programmschleife (`isCameraFrameStalled`, 1,5-s-Fenster, zweites Fenster
-   loest aus, `shouldReopenStalledCamera`) ruft `recoverCamera` fuer die Programmkamera;
-   die PiP-Kamera hat unter macOS ihren eigenen Watchdog (`camera_stalled` mit
-   `role: "pip"`, `state.get.pip_camera_stalled`, `camera_recovered` mit `role: "pip"`).
-   **Heute greift das nicht** (Audit MAC-4): die Schleife fragt das Tor bei jedem
-   Takt, jeder Takt ohne neues Fenster setzt den Zaehler zurueck, das zweite Fenster
-   wird nie erreicht. Es kommt nur `camera_stalled`, kein `recoverCamera`, auch nicht
-   fuer die PiP-Kamera. Festgehalten in `frame_pipeline_stall_test` und
-   `frame_pipeline_loop_test` (Abschnitt "Test-Kamera").
+3. Bildstand: die Ueberwachung der Programmschleife ruft `recoverCamera` (naechster
+   Abschnitt).
 
 Jeder Versuch schliesst zuerst die tote Session desselben Geraets, oeffnet eine neue,
 wartet auf das erste Bild und uebernimmt sie dann; eine Programmkamera folgt dem
@@ -97,8 +90,79 @@ Events wie unter Windows: `camera_reopen_scheduled`, `camera_reopen_attempt`,
 `camera_reopen_success`, `camera_reopen_failure`. Der Fehler steht bis zum Erfolg oder zum
 Stopp sticky in `state.get.camera_last_error` / `camera_last_error_at`.
 
+### Bildstand-Ueberwachung (`pipeline/camera_stall_watch.h`)
+
+Die Programmschleife fuehrt jede offene Kamera einmal je Takt durch eine eigene
+Ueberwachung: Programm-, PiP- und Standby-Kamera, je Geraet. Ob ein neues Bild kam, steht in
+`openCameraStatus` (Zeit des neuesten Bilds, nicht im JSON). Backends ohne diese Angabe
+(Windows, Stub) liefern nur die Programmkamera, ueber das Bild, das die Schleife liest.
+
+- Nur ein echtes Bild beendet einen Stillstand. Ein Takt ohne Bild setzt nie zurueck
+  (der alte Fehler, Audit MAC-4).
+- Gezaehlt wird nur Zeit, in der die Schleife taktet. Zwischen zwei Takten zaehlen
+  hoechstens 250 ms. Schlaf oder ein blockierter Bild-Thread sind kein Stillstand.
+- Nach 1,5 s ohne Bild: einmal `camera_stalled`, dazu `state.get.camera_stalled` bzw.
+  `pip_camera_stalled`. Eine Standby-Kamera meldet `camera_stalled` mit
+  `camera_index` und `role: "standby"`, ohne eigenes Statusfeld.
+- Nach zwei Fenstern (3 s) ist der Reopen faellig: `camera_stalled` mit
+  `event: "reopen"`, dann `recoverCamera`. Der naechste kommt fruehestens 5 s spaeter,
+  dann 10, 20 und 30 s, jeweils wieder nach zwei Fenstern. Der Backoff gilt je Kamera,
+  solange sie offen ist.
+- Liest ein Client die virtuelle Kamera und lieferte die Programmkamera im letzten
+  Ratenfenster mindestens 10 Bilder/s, zaehlt ein beginnendes Fenster nicht. Praktisch
+  kommt der Reopen dann nach 4,5 statt 3 s.
+- Kein Zaehlen, solange fuer die Kamera ein Oeffnen ansteht (`pendingCameraOpens`: ein
+  Reopen-Auftrag wartet oder laeuft, ein Steuerbefehl oeffnet sie) und waehrend der
+  Aufwach-Schonfrist.
+- Die Schleife ist der einzige Schreiber von `camera_stalled` und `pip_camera_stalled`.
+  Kein Steuerbefehl loescht sie mehr. Das naechste Bild der Kamera (`camera_recovered`)
+  oder "keine Kamera laeuft" loescht sie. Ein `camera.start` auf die stehende
+  Programmkamera bleibt der Neustart durch den Nutzer; die Flagge bleibt, bis ein Bild
+  kommt.
+- Waehrend der Wiederherstellung haelt die Schleife das letzte Bild. Die Kamera bleibt
+  `camera_running`, die Kamera-Ebene verschwindet nicht
+  (`continuity.ticks_without_camera_layer` bleibt 0), nur
+  `continuity.program_camera.current_ms` waechst.
+
+Schalter: `--stall-recovery 0|1`, von der Bridge aus `BROADIFY_MEETING_STALL_RECOVERY`
+gesetzt. Standard: an unter macOS, aus unter Windows. Aus heisst: der Stillstand wird
+gemeldet, aber nie neu geoeffnet. Unter Windows ist das das bisherige Verhalten; das
+Windows-Backend wird erst nach einer Messung am Geraet umgebaut.
+
+### Reopen-Auftraege und Steuerbefehle (macOS, `capture/camera_reopen_policy.h`)
+
+- Hoechstens ein Auftrag je Geraet.
+- Ein Steuerbefehl, der Kameras oeffnet (`start`, `startSet`), laesst keinen neuen Versuch
+  mehr beginnen und wartet einen laufenden ab. So bekommt ein Geraet nie eine zweite
+  Session neben einem Reopen. Das Warten dauert hoechstens einen Versuch (Start der
+  Session plus bis zu 4 s auf das erste Bild).
+- Uebernimmt ein Steuerbefehl eine Session fuer das Geraet, endet dessen Auftrag. Ein
+  Kamerasatz beendet die Auftraege aller Geraete, die er nicht anfordert.
+- Ein gescheiterter Versuch hinterlaesst immer den Auftrag mit dem naechsten Backoff. Die
+  Kamera bleibt laufend gemeldet, ihr letztes Bild bleibt im Programm.
+- Hat die Kamera seit dem Auftrag wieder ein Bild geliefert, endet der Auftrag ohne
+  Versuch. Eine frische Session wird nie von einer Wiederherstellung geschlossen.
+- `recoverCamera` der Programmkamera legt auch dann einen Auftrag an, wenn ihre Session
+  fehlt (gescheiterter Versuch oder Wechsel). Ein Laufzeitfehler einer nie uebernommenen
+  Session (gescheiterter warmer Wechsel) legt keinen an.
+
 Unter Windows bleibt `recoverCamera` auf dem bestehenden `reopen()` der
-Capture-Verwaltung; der Pfad ist dort unveraendert.
+Capture-Verwaltung; dieser Pfad ist unveraendert, und mit dem Standard-Schalter ruft die
+Schleife ihn nicht.
+
+### Aufwachen und Entsperren
+
+Der Electron-Haken (`powerMonitor` `resume` und `unlock-screen`) sendet
+`POST /meeting/camera/wake` (nur lokal), die Bridge ruft `camera.wake`. Der Helper oeffnet
+und plant nichts neu. Er setzt nur eine Schonfrist von 3 s, in der die Ueberwachung nicht
+zaehlt. Eine Kamera, die das System selbst fortsetzt, bleibt unberuehrt. Eine, die tot
+bleibt, meldet die Ueberwachung nach 4,5 s und oeffnet sie nach 6 s neu, gerechnet ab dem
+Aufwachen. `camera.reopen` und `/meeting/camera/reopen` gibt es nicht mehr; der Haken war
+ihr einziger Aufrufer.
+
+Unter Windows oeffnet das Entsperren damit die Programmkamera nicht mehr neu. Eine Kamera,
+die nach dem Aufwachen still tot bleibt, steht dort, bis der Nutzer sie neu startet oder
+der Reader einen Fehler meldet (Wiederherstellung aus, siehe Schalter).
 
 ## Events erreichen die Bridge auch unter macOS
 
@@ -155,20 +219,24 @@ Sie zaehlt Aufrufe und geoeffnete/geschlossene Sessions je Kamera und meldet je
 Session Bildzahl und Bildalter.
 
 Nicht nachgebildet: Wiederoeffnen im Hintergrund mit Backoff (`recoverCamera` oeffnet
-sofort neu), noch startende Sessions (`pending`), das 20-s-Limit, Mikrofone und jede
-Media-Foundation-Regel (Windows schliesst heute bei jedem Start alle Kameras). Der
-Code in `camera_avfoundation.mm` und `camera_mediafoundation.cpp` laeuft in keinem
-Test; die CI kompiliert ihn nur.
+sofort neu) und damit die Auftragsregeln von `camera_reopen_policy.h` (die prueft der
+reine Test `camera_reopen_policy_test`), noch startende Sessions (`pending`), das
+20-s-Limit, Mikrofone und jede Media-Foundation-Regel (Windows schliesst heute bei jedem
+Start alle Kameras). Der Code in `camera_avfoundation.mm` und
+`camera_mediafoundation.cpp` laeuft in keinem Test; die CI kompiliert ihn nur.
 
 `frame_pipeline_loop_test` faehrt die echte Programmschleife (`runFramePipeline`) auf
 einem Thread mit der Test-Kamera, der Stub-Bildschirmquelle und dem Stub-Recorder,
-gesteuert ueber `handleRpc`, ohne Port und ohne Geraet, CPU-Compositor, etwa 5 s.
+gesteuert ueber `handleRpc`, ohne Port und ohne Geraet, CPU-Compositor, etwa 15 s.
 Geprueft: Programmbild nach `open_set` und nach einem Schnitt, die Speicher-Regel ohne
 Leser, ein Formatwechsel der Programmkamera mitten im Strom (andere Bildgroesse, das
-Programm zeigt die neuen Bilder), der Haenger von Programm- und PiP-Kamera und die
-Kontinuitaets-Zaehler von `state.get` (Bildalter ueber Haenger, Neuoeffnen und Schnitt,
-Takte ohne Kamerabild, keine Takte waehrend eines blockierenden `camera.stop`; siehe
-`meeting-status-contract.md`).
+Programm zeigt die neuen Bilder), die Bildstand-Wiederherstellung (Programm- und
+PiP-Kamera genau einmal nach 3 s und wieder nach 5 s, eine Standby-Kamera erst nach dem
+Ende ihres anstehenden Oeffnens, das letzte Bild bleibt), die ausgeschaltete
+Wiederherstellung, die Aufwach-Schonfrist, ein `camera.start`, das die Flagge einer
+stehenden Kamera nicht loescht, und die Kontinuitaets-Zaehler von `state.get`
+(Bildalter ueber Haenger, Neuoeffnen und Schnitt, Takte ohne Kamerabild, keine Takte
+waehrend eines blockierenden `camera.stop`; siehe `meeting-status-contract.md`).
 
 ### Festgehaltene Fehler (heutiges Verhalten)
 
@@ -183,12 +251,15 @@ gruen.
 
 | Befund | Heute | Test | Beleg |
 |---|---|---|---|
-| MAC-4, WIN-V1, CTRL-3, PIPE-1, OUT-V1, S-MULTI-8 | Haengende Kamera wird nie neu geoeffnet (25/30/50/60 Bilder/s; Programm- und PiP-Kamera, PiP nur macOS) | `frame_pipeline_stall_test`, `frame_pipeline_loop_test` | echter Code (Tor `shouldReopenStalledCamera`, Programmschleife) |
 | MAC-V6, CTRL-V2, S-MULTI-4 | Wiederholtes `open_set` nach einem Schnitt schneidet zur ersten Kamera zurueck | `control_server_test` | echter Code (Steuerserver, `camera_set_plan.h`) |
 | CTRL-10, MAC-V3 | Gescheitertes `open_set` schliesst die laufende Kamera bzw. meldet sie als aus | `control_server_test` | "als aus gemeldet": echter Code (Steuerserver); Schliessen bzw. Behalten der laufenden Kamera: Nachbildung |
 | CTRL-12, MAC-2 | Nach Umsortieren der Liste trifft ein Schnitt per stable key die andere Kamera | `control_server_test` | Schluessel auf den neuen Index: echter Code (Steuerserver); Session unter dem alten Index: Nachbildung |
 | S-KEYER-2, S-KEYER-5, CTRL-5 | `keyer.configure` und `camera.rotation.set` oeffnen die Kamera neu | `control_server_test` | echter Code (Steuerserver, `camera_warm_switch.h`, `camera_set_plan.h`) |
-| CTRL-V1, MGR-2, MAC-V4, CTRL-4 | `camera.reopen` erreicht das Backend trotz frischer Bilder und oeffnet bei geaendertem Plan neu | `control_server_test` | echter Code (Steuerserver, `camera_set_plan.h`) |
+
+Behoben und umgedreht in `fix/camera-stall-recovery`: die haengende Kamera wird
+wiederhergestellt (MAC-4, WIN-V1, CTRL-3, PIPE-1, OUT-V1, S-MULTI-8;
+`frame_pipeline_stall_test`, `frame_pipeline_loop_test`), und Aufwachen oder Entsperren
+oeffnet nichts mehr neu (CTRL-V1, MGR-2, MAC-V4, CTRL-4; `control_server_test`).
 
 ## Grenzen
 
@@ -197,3 +268,10 @@ gruen.
   mit interner und externer USB-Kamera steht aus.
 - Ein Reopen unter verschobenem Index laesst `pip_camera_index` auf dem alten Index; die
   Web-App setzt PiP dann neu (wie unter Windows).
+- Bildstand-Wiederherstellung, Aufwach-Schonfrist und die Auftragsregeln im
+  macOS-Backend wurden nicht am Geraet geprueft. In ctest laufen die echte
+  Programmschleife mit der Test-Kamera und die reinen Regeln; `camera_avfoundation.mm`
+  wird nur gebaut.
+- Ein Steuerbefehl wartet einen laufenden Reopen-Versuch ab. Haengt dort
+  `startRunning` (Grenze 20 s), kann ein `camera.start` sein Zeitlimit von 20 s
+  ueberschreiten.

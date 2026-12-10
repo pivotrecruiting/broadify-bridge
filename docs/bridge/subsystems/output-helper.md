@@ -117,25 +117,24 @@ Capture-Management-Seite. Die Backoff-Stufen sind 500 ms, 1 s, 2 s und danach
 5 s; die Versuche laufen unbegrenzt, solange die Kamera laufen soll. Reopen
 nutzt wieder dieselbe stabile Device Identity.
 
-Zusaetzlich beobachtet die Programmschleife das Alter des letzten Kameraframes.
-Wenn bei laufender Kamera laenger als ca. 1500 ms kein neuer Frame ankommt,
-setzt sie `camera_stalled:true` in `state.get`, emittiert einmal
-`camera_stalled` mit `age_ms` und triggert denselben Reopen-Pfad. Der naechste
-Kameraframe loescht den Zustand und emittiert `camera_recovered`.
-**Heute loest der Bildstand keinen Reopen aus** (Audit MAC-4, WIN-V1), weder unter
-Windows noch unter macOS (`recoverCamera`, auch nicht fuer die PiP-Kamera): es kommt
-nur `camera_stalled`. Festgehalten in `frame_pipeline_stall_test` und
-`frame_pipeline_loop_test`; siehe Abschnitt "Test-Kamera" in
-`docs/bridge/features/meeting-camera-lifecycle.md`.
+Zusaetzlich beobachtet die Programmschleife jede offene Kamera
+(`pipeline/camera_stall_watch.h`). Kommt bei laufender Kamera 1,5 s lang kein
+neuer Frame (gezaehlt nur, solange die Schleife taktet), setzt sie
+`camera_stalled:true` in `state.get` und emittiert einmal `camera_stalled` mit
+`age_ms`. Der naechste Kameraframe loescht den Zustand und emittiert
+`camera_recovered`; nur die Schleife schreibt diese Flagge. Unter Windows ist
+die Wiederherstellung aus diesem Bildstand standardmaessig aus
+(`BROADIFY_MEETING_STALL_RECOVERY=1` schaltet sie ein): die Schleife meldet den
+Stillstand nur, wie bisher. Unter Windows sieht sie nur die Programmkamera.
 
-Unter macOS (ADR-0012) laeuft derselbe Bildstand-Reopen ueber `recoverCamera`:
-die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
-mit denselben Backoff-Stufen neu, ebenso nach
+Unter macOS (ADR-0012) ist die Wiederherstellung an: nach zwei Fenstern ohne
+Bild (3 s) ruft die Schleife `recoverCamera`, danach mit Backoff 5/10/20/30 s.
+Die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
+mit denselben Backoff-Stufen wie unter Windows neu, ebenso nach
 `AVCaptureSessionRuntimeErrorNotification` (`camera_runtime_error`) und nach
 dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
-wartenden Reopen). Die PiP-Kamera hat dort ihren eigenen Watchdog
-(`camera_stalled` mit `role:"pip"`, `pip_camera_stalled`). `camera.open_set`
-ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
+wartenden Reopen). PiP- und Standby-Kameras melden sich mit `role:"pip"` bzw.
+`role:"standby"` (`pip_camera_stalled`). `camera.open_set` ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
 Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung); Details in
 `docs/bridge/features/meeting-camera-lifecycle.md`.
 

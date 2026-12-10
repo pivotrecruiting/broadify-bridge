@@ -30,9 +30,10 @@ Helper-Events erreichten die Bridge unter macOS nie (Start ueber `/usr/bin/open`
    bei laufender Kamera abzulehnen – haette den Ablauf „select, dann start“ der Web-App gebrochen; die Alternative, den
    Zeiger weiter blind zu setzen, war der Fehler.
 4. **Wiederherstellung unter macOS ueber den stable key mit Backoff** (0,5/1/2/5 s, unbegrenzt bis `camera.stop`) nach
-   Laufzeitfehler, Geraeteabzug oder Bildstand; der Geraete-Connect weckt den Reopen sofort. Die PiP-Kamera wird
-   ebenso ueberwacht. Der Fehler steht sticky in `state.get`, bis der Reopen gelingt. Der Windows-Pfad bleibt, wie er ist
-   (`recoverCamera` leitet dort auf das bestehende `reopen()`).
+   Laufzeitfehler, Geraeteabzug oder Bildstand; der Geraete-Connect weckt den Reopen sofort. Jede offene Kamera wird
+   ueberwacht (Programm, PiP, Standby; Nachtrag 2026-12-10). Der Fehler steht sticky in `state.get`, bis der Reopen
+   gelingt. Der Windows-Pfad bleibt, wie er ist (`recoverCamera` leitet dort auf das bestehende `reopen()`; die
+   Bildstand-Wiederherstellung ist dort standardmaessig aus).
 5. **Helper-Events erreichen die Bridge auch ohne stdout.** Der Helper haelt einen Ring der letzten Event-Zeilen und
    liefert sie in `state.get` (`events_after_seq` → `helper_events`); die Bridge liest ihn nur, wenn stdout nicht
    verbunden ist, und behandelt die Zeilen wie stdout-Zeilen.
@@ -42,6 +43,25 @@ Helper-Events erreichten die Bridge unter macOS nie (Start ueber `/usr/bin/open`
    `cameraProgramSelect`, ein `cameraOpenSet` zusaetzlich `cameraStart`; `select` und `program_select` ersetzen einander.
 8. **Kontrakt bleibt additiv**: `state.get` bekommt `active_camera_stable_key`, `cameras_open`, `pip_camera_stalled`,
    `microphone_permission_status`, `helper_events`; `camera.select` bekommt `opened`. Nichts Bestehendes aendert Form.
+
+## Nachtrag 2026-12-10: Bildstand-Wiederherstellung, Auftraege, Aufwachen
+Das Audit zeigte: der Bildstand-Reopen aus Punkt 4 griff nie. Die Schleife setzte den Fensterzaehler bei jedem Takt
+ohne neues Fenster zurueck (Audit MAC-4). Steuerbefehle loeschten `camera_stalled`, waehrend das Bild stand, und der
+Reopen-Worker oeffnete Geraete ohne Absprache mit den Steuerbefehlen.
+
+- **Eine Ueberwachung je offener Kamera** (`pipeline/camera_stall_watch.h`). Nur ein echtes Bild beendet einen
+  Stillstand. Gezaehlt wird nur Zeit, in der die Schleife taktet. Schwellen wie zuvor: 1,5 s gemeldet, Reopen nach zwei
+  Fenstern, dann 5/10/20/30 s. Kein Zaehlen, solange fuer die Kamera ein Oeffnen ansteht.
+- **Die Schleife ist der einzige Schreiber** von `camera_stalled` und `pip_camera_stalled`.
+- **Eine Regel fuer Auftraege** (`capture/camera_reopen_policy.h`, macOS): ein Auftrag je Geraet; Steuerbefehle warten
+  einen laufenden Versuch ab und oeffnen dann allein; eine uebernommene Session beendet den Auftrag; ein Fehlschlag
+  hinterlaesst immer den naechsten Versuch.
+- **Aufwachen und Entsperren** oeffnen nichts mehr neu (`camera.wake` statt `camera.reopen`): nur eine Schonfrist von
+  3 s fuer die Ueberwachung.
+- **Schalter fuer das erste Release**: `BROADIFY_MEETING_STALL_RECOVERY` (`--stall-recovery`), an unter macOS, aus
+  unter Windows bis zum Umbau des Windows-Backends nach einer Messung am Geraet.
+
+Details: `docs/bridge/features/meeting-camera-lifecycle.md`, Abschnitt "Wiederherstellung". Nicht am Geraet gemessen.
 
 ## Alternativen
 - `camera.select` bei laufender Kamera ablehnen (`camera_select_not_open`): klar, aber bricht den bestehenden
