@@ -109,7 +109,9 @@ struct ContinuityCounters {
   // counted.
   std::atomic<uint64_t> vcamRawConnects{0u};
   // Program ticks without a camera picture while a camera is wanted
-  // (MeetingState::cameraWanted) and the program's camera layer is on.
+  // (MeetingState::cameraWanted) and the program's camera layer is on. A tick
+  // is one pass of the program loop: one per frame while a source runs, else
+  // at most every 100 ms (every second without a consumer).
   std::atomic<uint64_t> ticksWithoutCameraLayer{0u};
 };
 

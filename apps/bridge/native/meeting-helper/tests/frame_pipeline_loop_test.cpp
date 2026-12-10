@@ -1,7 +1,7 @@
 // The real program loop (runFramePipeline) on its own thread with the
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
-// port: the frame store the outputs read is checked directly. Runs about four
+// port: the frame store the outputs read is checked directly. Runs about five
 // seconds of wall time, most of it in the stall check.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"

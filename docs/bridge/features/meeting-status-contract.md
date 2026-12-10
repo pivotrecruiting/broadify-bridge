@@ -549,7 +549,10 @@ sie nicht.
   Windows-Shared-Memory auch nicht.
 - `ticks_without_camera_layer`: Programm-Takte ohne Kamerabild, solange eine
   Kamera gewuenscht und die Kamera-Ebene an ist. Gewuenscht ist eine Kamera ab
-  dem ersten Takt, in dem eine lief, bis `camera.stop`.
+  dem ersten Takt, in dem eine lief, bis `camera.stop`. Ein Takt ist ein Durchlauf
+  der Bildschleife: einer je Bild, solange eine Quelle laeuft, sonst hoechstens
+  alle 100 ms (ohne Abnehmer jede Sekunde). Die Zahl zeigt also, dass eine Luecke
+  war, nicht wie lang sie war.
 
 Top-level `continuity` kommt von der Bridge und zaehlt ab dem Bridge-Start. Es
 steht in jedem Snapshot, auch ohne laufenden Helper:
