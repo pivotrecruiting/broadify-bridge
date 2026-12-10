@@ -86,6 +86,9 @@ Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
     "preview_running": true, // boolean, required, seit Bestand
     "active_camera_index": 0, // number|null, required, seit Bestand
     "pip_camera_index": null, // number|null, required, seit Bestand
+    "pip_camera_stalled": false, // boolean, optional fuer aeltere Clients, seit ADR-0012 (macOS-PiP-Watchdog)
+    "active_camera_stable_key": "0x1420000046d0825", // string|null, optional fuer aeltere Clients, seit ADR-0012
+    "cameras_open": [ { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false } ], // array, optional fuer aeltere Clients, seit ADR-0012 ([] unter Windows)
     "auto_director_enabled": false, // boolean, required, seit Bestand
     "keyer_enabled": true, // boolean, required, seit Bestand
     "pipeline_mode": "live", // string, required, seit Bestand
@@ -170,6 +173,8 @@ Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
     },
     "camera_last_error": null, // string|null, required, seit Bestand
     "camera_last_error_at": null, // number|null, required, seit Bestand
+    "microphone_permission_status": "not_determined", // string, optional fuer aeltere Clients, seit ADR-0012
+    "helper_events": { "seq": 12, "events": [] }, // object, optional, seit ADR-0012; nur intern (Bridge-Poll), volatil
     "last_error": null // string|null, required, seit Bestand
   },
   "framebus": { // object, optional, seit Bestand
@@ -481,6 +486,38 @@ Payload strikt `{ "stable_key": string (1..1024), "rotation": 0|90|180|270 }`
   Seiteneffekt auf der Kamera-Spur (`meeting.camera`), Budget wie
   `meeting_camera_start`, invalidiert `meeting.state` und `meeting.camera`;
   Status-Push `camera_rotation_set`.
+
+#### Kamerawechsel, `camera.select` und Wiederherstellung (ADR-0012)
+
+Verhalten in `docs/bridge/features/meeting-camera-lifecycle.md`. Fuer den
+Kontrakt:
+
+- `meeting_camera_select` bei laufender Kamera oeffnet eine nicht offene
+  Kamera auf Verlangen (Ergebnis zusaetzlich `opened: boolean`); der
+  Programmzeiger zeigt nie auf eine Kamera ohne Session. Scheitert das Oeffnen,
+  antwortet die Bridge `camera_select_failed` mit dem Grund, und die bisherige
+  Kamera bleibt auf Sendung.
+- `meeting_camera_start` auf eine andere Kamera wechselt unter macOS warm: die
+  laufende Kamera bleibt bis zum ersten Bild der neuen auf Sendung (hoechstens
+  4 s). Scheitert das, antwortet `camera_start_failed` mit dem Grund,
+  `engine.camera_running` bleibt `true` und `engine.active_camera_index` auf
+  der alten Kamera. `engine.active_camera_stable_key` und `engine.cameras_open`
+  (je offene Kamera `frames`, `last_frame_age_ms`, `pending`) zeigen, welche
+  Kamera wirklich liefert.
+- `meeting_camera_open_set` ist additiv: laufende Kameras im Satz bleiben
+  unberuehrt; nur fehlende werden geoeffnet, nur nicht mehr angeforderte
+  geschlossen.
+- `meeting_camera_auto_director` mit `enabled: true` antwortet
+  `auto_director_microphone_denied`, wenn das Mikrofon verweigert oder
+  eingeschraenkt ist; `engine.microphone_permission_status` nennt den Stand
+  (`prompt_requested`, solange der Dialog offen ist – das Oeffnen der Kamera
+  wartet nie darauf).
+- `engine.pip_camera_stalled` (macOS): die PiP-Kamera liefert keine Bilder;
+  der Helper oeffnet sie mit Backoff neu.
+- `engine.helper_events` ist der Transportweg der Helper-Events unter macOS
+  (stdout nicht verbunden); die Bridge verarbeitet sie beim Poll und reicht
+  sie nicht an Clients weiter. Clients lesen die daraus folgenden
+  Status-Pushes und `meeting_error`-Events.
 
 #### Programmformate und Aufnahme-Faehigkeiten (ADR-0010)
 
@@ -834,9 +871,15 @@ Belegte Forced-/Edge-Reasons:
   `engine_restarted`.
 - Camera-Health: `camera_stalled`, `camera_recovered`,
   `camera_reopen_scheduled`, `camera_reopen_success`,
-  `camera_reopen_failure`, `camera_capture_error`, `camera_open_failure`.
+  `camera_reopen_failure`, `camera_capture_error`, `camera_open_failure`,
+  `camera_runtime_error`, `camera_disconnected`, `camera_connected`,
+  `camera_interrupted`, `camera_resumed`, `camera_program_switched`,
+  `camera_first_frame_timeout` (ADR-0012; unter macOS ueber
+  `engine.helper_events` statt stdout). `camera_runtime_error`,
+  `camera_disconnected` und `camera_first_frame_timeout` loesen zusaetzlich je
+  einen `meeting_error` mit demselben Code aus.
 - Kamera-Kommandos: `camera_select`, `camera_start`, `camera_stop`,
-  `camera_program_select`.
+  `camera_program_select`, `camera_open_set`, `camera_pip_set`.
 - Kamera-Permission: `camera_permission_preflight`,
   `camera_permission_completed`.
 - Screen: `screen_start`, `screen_stop`, `screen_pick`,

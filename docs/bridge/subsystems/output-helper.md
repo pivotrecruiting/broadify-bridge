@@ -123,6 +123,17 @@ setzt sie `camera_stalled:true` in `state.get`, emittiert einmal
 `camera_stalled` mit `age_ms` und triggert denselben Reopen-Pfad. Der naechste
 Kameraframe loescht den Zustand und emittiert `camera_recovered`.
 
+Unter macOS (ADR-0012) laeuft derselbe Bildstand-Reopen ueber `recoverCamera`:
+die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
+mit denselben Backoff-Stufen neu, ebenso nach
+`AVCaptureSessionRuntimeErrorNotification` (`camera_runtime_error`) und nach
+dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
+wartenden Reopen). Die PiP-Kamera hat dort ihren eigenen Watchdog
+(`camera_stalled` mit `role:"pip"`, `pip_camera_stalled`). `camera.open_set`
+ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
+Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung); Details in
+`docs/bridge/features/meeting-camera-lifecycle.md`.
+
 ## Security‑Hinweise
 - Helper‑Binary wird per Pfad‑Check validiert (`X_OK` auf POSIX, `F_OK` auf Windows).
 - Keine Shell‑Execution; feste Argumente.

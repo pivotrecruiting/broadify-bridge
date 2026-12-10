@@ -9,6 +9,7 @@ namespace broadify::meeting {
 using broadify::helper::emitHelperEvent;
 using broadify::helper::helperExitReason;
 using broadify::helper::noteHelperExitReason;
+using broadify::helper::recentHelperEventsJson;
 using broadify::helper::setHelperEventLogPath;
 
 }  // namespace broadify::meeting

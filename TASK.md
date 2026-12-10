@@ -1,103 +1,122 @@
-# Task: Program stream heartbeat and encoder recovery (`feature/program-stream-heartbeat`)
+# Task: Warm camera switch and camera recovery on macOS (`feature/camera-warm-switch`)
 
 ## Raw request
-The live program preview in the web app (WebRTC, `meeting_program_offer` / `pgm_webrtc_offer`) sometimes freezes.
-The web side gets a stall watchdog that restarts the session when no frames arrive for ~5 s and asks for
-keyframes (PLI). For that to work the bridge must keep delivering frames while a viewer is connected and must
-recover a broken encoder. Make the counters needed to diagnose a freeze visible in `meeting_program_status`.
-Local commits only; nothing is pushed, no bridge/helper/renderer instance is started.
+Product owner click test (2026-12-09, MacBook M1 Pro, internal + external USB camera):
+1. Turning on picture-in-picture and switching between cameras is very slow; the program freezes for seconds.
+2. The external webcam "crashed" once; a banner on the connections page promised a reconnect that never came.
+
+Read-only analysis (verified in this task): on macOS `startSet` tears down every session including the live
+program camera and opens the whole set again, one camera after another, with a device enumeration per camera and
+a microphone attached even when the auto-director is off; `camera.start` does the same for one camera;
+`camera.select` moves the program pointer to a camera that is not open; the control loop serves one request at a
+time, so `pip_set`/`state.get` wait for the whole open; AVFoundation runtime errors and interruptions only log,
+`reopen()` is not implemented, the stall reopen runs only on Windows, the PiP camera is not stall-watched, and
+on macOS the helper's stdout events never reach the bridge (launched via `/usr/bin/open`).
+
+Local commits only; nothing is pushed; no bridge, meeting helper, renderer or app is started.
 
 ## Context
-- Customer / project: broadify bridge
-- Worktree / branch: ~/broadify-bridge-worktrees/program-stream-heartbeat, `feature/program-stream-heartbeat`
-- Base branch: dev (8ff330a7 = rc.29)
-- Another agent changes the camera code (`camera_avfoundation.mm`, camera/stall parts of `frame_pipeline.cpp`) in
-  parallel: changes in `frame_pipeline.cpp` stay minimal and local to the preview publish path.
-- Findings (verified in code):
-  - Meeting: the compositor publishes to `PreviewFrameStore` only when the program re-renders
-    (`PreviewPublishGate::shouldPublish(programRendered, ...)`); the 1 s static heartbeat
-    (`kStaticHeartbeatInterval`) feeds the framebus only. A still program (camera off, static slide) sends no
-    frame, so a PLI goes unanswered until something changes. `lastStaticHeartbeatAt` is only advanced by the
-    framebus write.
-  - Encoder: `VideoEncoder::encode()` returns false on any error (VideoToolbox: any `OSStatus`, including
-    `kVTInvalidSessionErr`; Media Foundation: after 30 consecutive MFT errors the session is `failed_` and
-    refuses every frame for good). Neither `ProgramStream` (meeting) nor `PgmEngine` rebuilds the encoder:
-    `ensureEncoder*` keeps it because it is still "configured". Failures only bump `dropped_frames`, and the
-    meeting worker consumes the keyframe-request flag even when the encode fails (the MF encoder keeps its own
-    `forceNext_` internally; VideoToolbox does not).
-  - PGM: UVC/DeckLink/synthetic sources deliver frames continuously, so a still picture is still a stream of
-    frames; the only gap is the broken encoder. No heartbeat needed there.
-  - Status: the bridge passes the helper's `program.stream.status` object through unchanged
-    (`client.programStreamStatus()` → `...helper`), so new helper fields reach the web without a schema change.
-  - Profile: `meeting_program_offer` always sends `profile: "auto"` (= LAN tier); the helper lets the first viewer
-    pick the ladder profile. `PgmWebrtcOfferSchema` is strict and shared with `pgm_webrtc_offer`.
+- Customer / project: broadify bridge (public repo)
+- Worktree / branch: `~/broadify-bridge-worktrees/camera-warm-switch`, `feature/camera-warm-switch`
+- Base branch: dev (8ff330a7 = v0.27.3-rc.29)
+- Zones touched: native meeting helper (`apps/bridge/native/meeting-helper`), bridge meeting services
+  (`apps/bridge/src/services/meeting`), docs (`docs/bridge/features`, ADR).
+- Windows camera backend: behaviour unchanged (additive interface defaults only).
 
 ## Plan
-1. **Heartbeat (meeting helper).** `PipelineRuntimeState` gets `programStreamClients` (from
-   `state.programStreamClientCount`). New pure gate in `frame_pipeline_gating`:
-   `shouldPublishPreviewHeartbeat(programStreamClients, hasProgramFrame, publishedThisTick, heartbeatDue)`.
-   In `frame_pipeline.cpp` the preview publish becomes `gate || heartbeat`, and a heartbeat publish advances
-   `lastStaticHeartbeatAt` (so the heartbeat stays at 1/s also without a framebus). No extra render: the cached
-   `programFrame` (or its downscaled copy) is published again. MJPEG-only consumers are not changed.
-2. **Encoder recovery (both helpers).** Shared header-only policy in the PGM helper's `common` directory (like
-   `encoder_retry_backoff.h`): `EncodeFailurePolicy` with `kMaxConsecutiveEncodeFailures = 5`; `onFailure()`
-   returns true when the encoder is to be rebuilt, `onSuccess()` resets. `VideoEncoder` gets a non-breaking
-   `virtual bool broken() const` (default false): VideoToolbox sets it on `kVTInvalidSessionErr`, Media Foundation
-   when its session failed; a broken encoder is rebuilt on the next failed frame without waiting for N.
-   `ProgramStream::encodeFrame` and `PgmEngine::onFrame`: failed encode → `dropped_frames++`, the keyframe flag is
-   restored if it was consumed, the policy decides; a restart tears the encoder down (fresh object), clears the
-   retry back-off, bumps `encoder_restarts`, emits `meeting_program_stream {event:"encoder_restarted"}` /
-   `pgm_encoder_restarted`, and the next frame reconfigures through the existing `ensureEncoder*` path (which
-   already forces a keyframe).
-3. **Status.** `program.stream.status` (meeting) adds `encoder_restarts`; `encoded_frames`, `dropped_frames`,
-   `viewers` are already there (stub too). `pgm.status` adds `encoded_frames`, `dropped_frames`, `encoder_restarts`.
-4. **Remote profile (small).** `MeetingProgramOfferSchema = PgmWebrtcOfferSchema.extend({ profile: enum(auto|lan|remote).optional() })`
-   for `meeting_program_offer` only; `MeetingProgramStream.offer` passes `payload.profile ?? "auto"`.
-   `pgm_webrtc_offer` keeps its strict schema (the PGM profile belongs to `pgm_source_select`).
-5. **Tests.** ctest: `frame_pipeline_gating_test` (heartbeat gate: viewer + still program → publish once per
-   heartbeat, no viewer → never, never twice in a tick), `encode_failure_policy_test` (PGM helper, pure),
-   `program_stream_nv12_loopback_test` (fake encoder refuses N-1 frames → encoder kept; N frames → one
-   reconfigure, `encoder_restarts` 1, restart event, next frame is a forced keyframe; `broken()` → immediate
-   rebuild). jest: schema (profile accepted for meeting, rejected for pgm), `MeetingProgramStream.offer` passes
-   the profile, status passes the counters through. Docs: `pgm-live-preview.md`, `pgm-live-preview-windows.md`,
-   `relay-protocol.md`.
+E. Speed
+1. **Additive `startSet` (macOS).** A pure plan (`camera_set_plan.h`, unit-tested) splits the request into
+   keep / open / reopen / close: an open stream with the same stable id and the same requested size stays
+   untouched; missing cameras are opened; cameras no longer requested are closed only after the new ones run;
+   a stream whose device id or size changed is closed first and opened again (same device twice with different
+   formats is not safe). The program camera is never stopped while it stays in the set at the same size.
+2. **Parallel session start.** New sessions call `startRunning` on a dispatch group; the request takes as long
+   as the slowest camera, not the sum.
+3. **Warm `camera.start`.** Target already open and delivering frames: only the program pointer moves. Target not
+   open: it is opened as a pending stream while the current program camera keeps running; the pointer moves when
+   the first frame arrives (bounded wait); a failure or timeout keeps the program on the old camera and answers
+   `camera_start_failed` with the reason. The control server no longer marks the camera as stopped when a warm
+   start fails. Other open cameras stay open (warm standby), `camera.stop` closes everything.
+4. **`camera.select` never points at a closed camera.** Decision (ADR-0012): while a camera runs, `camera.select`
+   performs the warm switch of (3) (open on demand); while nothing runs it only records the program camera for
+   the next `camera.start`. Failure is `camera_select_failed` with the backend reason.
+5. **Microphone only for the auto-director.** The paired microphone is attached when `camera.auto_director`
+   enables it (also to already open sessions) and detached when it is disabled.
+6. **Status publishes** after `meeting_camera_pip_set` and `meeting_camera_open_set`.
+7. **Replay list.** `cameraStart` drops stale `cameraSelect`/`cameraProgramSelect`; `cameraOpenSet` drops
+   `cameraStart`/`cameraSelect`/`cameraProgramSelect`; `cameraSelect` and `cameraProgramSelect` drop each other.
+8. **Microphone authorization never blocks.** Undetermined → the prompt is requested asynchronously, the open goes
+   on without the microphone, `microphone_permission_status` reports `prompt_requested`; denied/restricted makes
+   `camera.auto_director {enabled:true}` answer `auto_director_microphone_denied`.
+9. **Verifiable active camera.** `state.get` adds `active_camera_stable_key`, `cameras_open[]` (per open camera:
+   `camera_index`, `stable_key`, `frames`, `last_frame_age_ms`, `pending`), `pip_camera_stalled`,
+   `microphone_permission_status`. All additive.
+
+F. Recovery (macOS)
+10. **Reopen by stable id with backoff.** `AVCaptureSessionRuntimeErrorNotification` and
+    `AVCaptureDeviceWasDisconnectedNotification` set the sticky error, emit `camera_runtime_error` /
+    `camera_disconnected` and schedule a reopen of that camera by its unique id (0.5/1/2/5 s backoff, unbounded
+    while the camera should run, interruptible by stop). `AVCaptureDeviceWasConnectedNotification` wakes a
+    waiting reopen at once. A reopened program camera follows the program slot (`camera_reopen_policy.h`), a
+    reopened PiP camera never hijacks it. Events `camera_reopen_scheduled/attempt/success/failure` as on Windows.
+11. **Stall watchdog on both platforms.** The pipeline's stall reopen (`shouldReopenStalledCamera`) runs on macOS
+    too, through a new `recoverCamera(index, ...)` whose default keeps Windows on its existing `reopen()`.
+    The PiP camera gets its own stall watch (`camera_stalled` with `role:"pip"`, `pip_camera_stalled` in
+    `state.get`, `camera_recovered` on the next frame).
+12. **Events reach the bridge on macOS.** The helper keeps a bounded ring of its recent event lines
+    (`helper_events` in `state.get`, with `seq`; the bridge asks `events_after_seq`). The bridge consumes it on
+    the status poll when stdout is not connected (LaunchServices launch) and routes each line through the same
+    stdout handler, so `camera_runtime_error`, `camera_disconnected`, stalls and reopen outcomes force a status
+    publish and one error event per episode. `camera_runtime_error`, `camera_disconnected`, `camera_connected`,
+    `camera_interrupted`, `camera_resumed` join the bridge's camera status event list.
+
+Docs: `docs/bridge/features/meeting-camera-lifecycle.md` (new, macOS camera behaviour), status contract and
+relay protocol (new fields/reasons), `output-helper.md` (macOS reopen), ADR-0012 (`camera.select` semantics,
+additive set, replay rules).
 
 ## Acceptance criteria
-1. With a program-stream viewer registered and a still program, the frame pipeline publishes the last program
-   frame to `PreviewFrameStore` at least once per second; without a viewer the still program publishes nothing
-   (gating test).
-2. After `kMaxConsecutiveEncodeFailures` consecutive failed `encode()` calls, or one failure of a `broken()`
-   encoder, the meeting worker and the PGM engine tear the encoder down and configure a new one; the keyframe
-   request survives the failed encode; `encoder_restarts` counts it (policy test + nv12 loopback test).
-3. Fewer than N consecutive failures keep the encoder (nv12 loopback test, as today).
-4. `meeting_program_status` exposes `viewers`, `encoded_frames`, `dropped_frames`, `encoder_restarts`
-   (helper status + jest pass-through test); `pgm_status` exposes the same three counters.
-5. `meeting_program_offer` accepts `profile: "remote"` (optional, default `"auto"`) and passes it to the helper;
-   `pgm_webrtc_offer` still rejects unknown keys (jest).
-6. `npm run lint`, touched jest suites, `npm run build:protocol`/`build:bridge` (tsc) pass; meeting-helper ctest
-   (gating, program stream rpc/loopback/nv12 loopback/idle) and PGM helper ctest pass locally (macOS). Windows
-   encoder path is covered by the shared caller-level recovery; noted, not built here.
-7. No helper, bridge or renderer is started as a server; nothing is pushed.
+1. `camera_set_plan_test` (ctest): same id + same size → keep; missing → open; not requested → close; changed
+   size or id → reopen; program index resolution (first requested, else current program, else first open).
+2. `camera_warm_switch_test` (ctest): pointer-only when the target is open and fresh; open-and-swap when the
+   target is not open; close-and-open when the target is the stale program camera; plain open when nothing runs.
+3. `helper_event_ring_test` (ctest): bounded ring, monotonic `seq`, `after_seq` filtering, JSON array output.
+4. `control_server_test` (ctest): `camera.select` while running opens the target (stub `startCalls` grows) and
+   answers `opened:true`; while stopped it only records the pointer; a failing warm `camera.start` keeps
+   `camera_running:true` and the old `active_camera_index`; `state.get` carries `active_camera_stable_key`,
+   `cameras_open`, `pip_camera_stalled`, `microphone_permission_status`, `helper_events` (filtered by
+   `events_after_seq`); `camera.auto_director` toggles the backend's audio levels and refuses with
+   `auto_director_microphone_denied` when the microphone is denied.
+5. `frame_pipeline_stall_test` keeps passing (Windows backoff untouched); the stall reopen call in the pipeline is
+   platform-neutral and goes through `recoverCamera`.
+6. Jest `meeting-helper-manager.test.ts`: replay-list clearing rules (7); `camera_runtime_error` and
+   `camera_disconnected` force a status publish and one error event; `helper_events` from `state.get` are routed
+   through the stdout handler exactly once per `seq` and only when stdout is not connected.
+7. Jest `meeting-command-handler.test.ts`: `meeting_camera_pip_set` → `camera_pip_set`, `meeting_camera_open_set`
+   → `camera_open_set` status publish.
+8. `apps/bridge/native/meeting-helper/src/capture/camera_avfoundation.mm` compiles (meeting helper target
+   builds); the macOS backend implements additive `startSet`, parallel start, warm `start`, `recoverCamera`,
+   `reopen`, `setAudioLevelsEnabled`, `microphonePermissionStatus`, `openCameraStatus`,
+   `activeCameraStableKey`, sticky errors.
+9. Docs updated (new feature doc, status contract, relay protocol, output-helper, ADR-0012 + index).
+10. `npm run lint`, `npx jest apps/bridge/src/services/meeting`, `npm run build:bridge`, native ctest (meeting
+    helper tests, built with cmake, nothing launched) pass.
 
 ## Review
 - Round: 1/3
-- Verdict: PASS (criteria 1-7 met; checks below run by Claude, real output recorded)
+- Verdict: PASS (all criteria met; checks below run by Claude, outputs recorded)
 - Must-fix (open): none
-- Notes (non-blocking): the heartbeat re-publishes the cached frame, so a 4K program pays one half-scale
-  downscale per second while a viewer watches a still picture (~ms); the `remote` profile is picked by the first
-  viewer only (helper rule unchanged); the Windows (Media Foundation) encoder path is covered by the shared
-  caller-level recovery and `broken()` (session `failed_`), compiled only on Windows - not built here.
-- Handoff to human (if any): none
+- Notes (non-blocking): the stub camera of `control_server_test` keeps the Windows "start replaces the set"
+  semantics, so the additive macOS behaviour is covered by the pure-policy tests and the AVFoundation code is
+  compile-checked only (no device, no helper start here). `camera.start` on macOS keeps other open cameras as warm
+  standbys; the webapp can shrink the set with `camera.open_set` if USB bandwidth matters.
+- Handoff to human (if any): device test on the MacBook (internal + external USB camera): PiP on/off, switch,
+  unplug/replug the external camera, keyer on/off while two cameras are open. The parallel start and the
+  first-frame wait were not measured on hardware here.
 
 ## Verification
-- [x] Tests pass: meeting-helper ctest 74/74 (full suite, incl. frame_pipeline_gating_test, program_stream_rpc_test,
-      program_stream_loopback_test, program_stream_nv12_loopback_test, program_stream_idle_test,
-      program_stream_scale_test); pgm-helper ctest 23/23 (binary + tests, WebRTC on, incl.
-      encode_failure_policy_test); jest touched suites 5 suites / 220 tests (meeting-program-stream,
-      pgm-command-schemas, meeting-command-handler, pgm-command-handler, pgm-helper-manager)
-- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:protocol` and `npm run build:bridge` (tsc) clean
-- [ ] Browser-verified (if UI-affecting) - n/a (helper/bridge change; no bridge or helper may be started)
-- [x] Before/after: with the heartbeat gate returning false (old behaviour) frame_pipeline_gating_test fails
-      ("a still program with a stream viewer publishes once per heartbeat"); with the old program_stream.cpp
-      program_stream_nv12_loopback_test fails (no `encoder_restarts` in the status, encoder kept). Both pass with
-      the change.
+- [x] Tests pass: native `ctest` 77/77 (meeting helper build dir, MODNET off, nothing launched); jest
+  `apps/bridge/src/services/meeting` 26 suites / 617 tests passed
+- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:bridge` (tsc) clean
+- [ ] Browser-verified (if UI-affecting) — n/a, no helper/bridge may be started here
+- [x] Before/after: with the dev `control_server.cpp` the extended `control_server_test` fails at
+  "camera.select while running did not open the switched-to camera"; with the change it passes

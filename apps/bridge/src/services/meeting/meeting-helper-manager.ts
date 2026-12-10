@@ -85,7 +85,28 @@ const CAMERA_STATUS_EVENT_TYPES = new Set<string>([
   "camera_reopen_failure",
   "camera_capture_error",
   "camera_open_failure",
+  // macOS session health (AVFoundation): a runtime error or an unplugged
+  // device schedules a reopen; the connect wakes it; interruptions are
+  // state transitions too.
+  "camera_runtime_error",
+  "camera_disconnected",
+  "camera_connected",
+  "camera_interrupted",
+  "camera_resumed",
+  "camera_program_switched",
+  "camera_first_frame_timeout",
 ]);
+// Camera health events that also raise one error event (toast) per episode,
+// with the message the webapp shows. camera_stalled keeps its own rule below
+// (not for the periodic reopen re-trigger).
+const CAMERA_ERROR_EVENT_MESSAGES: Record<string, string> = {
+  camera_runtime_error:
+    "Camera reported a runtime error; attempting automatic recovery.",
+  camera_disconnected:
+    "Camera was disconnected; it is reopened automatically when it comes back.",
+  camera_first_frame_timeout:
+    "The selected camera delivered no picture; the program stays on the current camera.",
+};
 // One-shot camera diagnostics (macOS capture-format selection, Nov 2026):
 // mirrored into the bridge log like meeting_recorder lines so a field log
 // shows which device format/frame rate the helper configured, but no status
@@ -177,7 +198,12 @@ type MeetingHelperStartOptionsT = {
   fps?: number;
 };
 
-/** Camera RPCs replayed after a crash restart, in this order. */
+/**
+ * Camera RPCs replayed after a crash restart, in this order. A later call that
+ * redefines the program makes the earlier program-defining entries stale
+ * (see RESTORABLE_CAMERA_METHODS_CLEARED_BY): replaying them in this fixed
+ * order would otherwise put an older choice back on air.
+ */
 const RESTORABLE_CAMERA_METHOD_ORDER = [
   "cameraOpenSet",
   "cameraStart",
@@ -194,6 +220,25 @@ const RESTORABLE_CAMERA_METHOD_ORDER = [
 
 export type RestorableCameraMethodT =
   (typeof RESTORABLE_CAMERA_METHOD_ORDER)[number];
+
+/**
+ * Which recorded calls a newly recorded call makes stale. `cameraStart`
+ * defines the program, so an older select/program_select is gone;
+ * `cameraOpenSet` redefines the whole open set (the additive set closes
+ * cameras that are not in it) including the program; select and
+ * program_select both move the program, the newer one wins.
+ */
+export const RESTORABLE_CAMERA_METHODS_CLEARED_BY: Record<
+  RestorableCameraMethodT,
+  readonly RestorableCameraMethodT[]
+> = {
+  cameraOpenSet: ["cameraStart", "cameraSelect", "cameraProgramSelect"],
+  cameraStart: ["cameraSelect", "cameraProgramSelect"],
+  cameraSelect: ["cameraProgramSelect"],
+  cameraProgramSelect: ["cameraSelect"],
+  cameraPipSet: [],
+  cameraAutoDirector: [],
+};
 
 export type MeetingHelperManagerStatusT = {
   state: MeetingHelperLifecycleStateT;
@@ -825,6 +870,14 @@ export class MeetingHelperManager {
   private skippedStatusPolls = 0;
   private startPromise: Promise<MeetingHelperManagerStatusT> | null = null;
   private stdoutBuffer = "";
+  /**
+   * False while the helper runs behind /usr/bin/open (macOS LaunchServices
+   * launch): its stdout is not ours, so its events arrive through
+   * `state.get.helper_events` on every status snapshot instead.
+   */
+  private stdoutConnected = true;
+  /** Last helper event seq consumed from `state.get.helper_events`. */
+  private lastHelperEventSeq = 0;
   private readyResolver: ((event: ReadyEventT) => void) | null = null;
   private readyRejecter: ((error: Error) => void) | null = null;
   private helperIdentity: MeetingHelperIdentityT | null = null;
@@ -969,12 +1022,25 @@ export class MeetingHelperManager {
     return this.recordingProbe ? "done" : "failed";
   }
 
-  /** Record a successful camera call for replay after a crash restart. */
+  /**
+   * Record a successful camera call for replay after a crash restart; the
+   * calls it makes stale are dropped (RESTORABLE_CAMERA_METHODS_CLEARED_BY).
+   */
   noteCameraCall(
     method: RestorableCameraMethodT,
     options: Record<string, unknown>,
   ): void {
+    for (const stale of RESTORABLE_CAMERA_METHODS_CLEARED_BY[method]) {
+      this.restorableCameraCalls.delete(stale);
+    }
     this.restorableCameraCalls.set(method, options);
+  }
+
+  /** The recorded replay calls, in replay order (for tests and diagnostics). */
+  restorableCameraCallMethods(): RestorableCameraMethodT[] {
+    return RESTORABLE_CAMERA_METHOD_ORDER.filter((method) =>
+      this.restorableCameraCalls.has(method),
+    );
   }
 
   noteCameraStopped(): void {
@@ -1236,7 +1302,11 @@ export class MeetingHelperManager {
     try {
       const [engineState, framebus, keyer, recordingResult, virtualCamera] =
         await Promise.all([
-          this.client.getState(),
+          this.client.getState(
+            this.stdoutConnected
+              ? undefined
+              : { events_after_seq: this.lastHelperEventSeq },
+          ),
           this.client.framebusStatus(),
           this.client.keyerGet(),
           // Best effort: a failing recording.status must not take down the whole
@@ -1252,6 +1322,7 @@ export class MeetingHelperManager {
           ? (recordingRaw as Record<string, unknown>)
           : null;
       this.consecutiveControlFailures = 0;
+      this.consumeHelperEvents(engineState);
       this.applyCallDetectorEvents(
         this.callDetector.observeClientCount(
           readVcamClientCount(engineState),
@@ -1492,6 +1563,8 @@ export class MeetingHelperManager {
 
       const useLaunchServices =
         platform() === "darwin" && this.helperIdentity.appPath !== null;
+      this.stdoutConnected = !useLaunchServices;
+      this.lastHelperEventSeq = 0;
       const launchPath = useLaunchServices ? "/usr/bin/open" : helperPath;
       const launchArgs = useLaunchServices
         ? ["-W", "-n", this.helperIdentity.appPath as string, "--args", ...args]
@@ -1609,6 +1682,48 @@ export class MeetingHelperManager {
     });
   }
 
+  /**
+   * Routes the helper's recent event lines from a `state.get` snapshot
+   * through the stdout handler - only while stdout is not connected (macOS
+   * LaunchServices launch), so a Windows/dev helper never sees an event
+   * twice. Each seq is consumed once; a gap in seq (ring overflow) is logged.
+   */
+  private consumeHelperEvents(engineState: Record<string, unknown>): void {
+    if (this.stdoutConnected) {
+      return;
+    }
+    const ring = engineState.helper_events;
+    if (!ring || typeof ring !== "object") {
+      return;
+    }
+    const { seq, events } = ring as { seq?: unknown; events?: unknown };
+    if (!Array.isArray(events)) {
+      return;
+    }
+    const logger = getLogger();
+    for (const entry of events) {
+      if (!entry || typeof entry !== "object") {
+        continue;
+      }
+      const { seq: entrySeq, line } = entry as { seq?: unknown; line?: unknown };
+      if (typeof entrySeq !== "number" || entrySeq <= this.lastHelperEventSeq) {
+        continue;
+      }
+      if (this.lastHelperEventSeq > 0 && entrySeq > this.lastHelperEventSeq + 1) {
+        logger.warn(
+          `[Meeting] Helper events ${this.lastHelperEventSeq + 1}..${entrySeq - 1} were not seen (ring overflow)`,
+        );
+      }
+      this.lastHelperEventSeq = entrySeq;
+      if (line && typeof line === "object") {
+        this.handleStdoutLine(JSON.stringify(line), logger);
+      }
+    }
+    if (typeof seq === "number" && seq > this.lastHelperEventSeq) {
+      this.lastHelperEventSeq = seq;
+    }
+  }
+
   private handleStdoutChunk(chunk: Buffer, logger: LoggerT): void {
     this.stdoutBuffer += chunk.toString("utf8");
     let newlineIndex = this.stdoutBuffer.indexOf("\n");
@@ -1709,10 +1824,14 @@ export class MeetingHelperManager {
             "Camera stopped delivering frames; attempting automatic recovery.",
           );
         }
+        const errorMessage = CAMERA_ERROR_EVENT_MESSAGES[parsed.type ?? ""];
+        if (errorMessage) {
+          publishMeetingErrorEvent(parsed.type as string, errorMessage);
+        }
       }
       // On macOS the helper is launched via /usr/bin/open and stdout is not
-      // connected, so these forced publishes fire only on Windows/dev spawns;
-      // the 2 s status poll carries the projection change on macOS.
+      // connected; its events arrive through state.get.helper_events on the
+      // status poll (consumeHelperEvents) and take the same path here.
       if (SCREEN_CAPTURE_STATUS_EVENT_TYPES.has(parsed.type ?? "")) {
         logger.info(`[MeetingHelper] ${line}`);
         void this.publishStatus(parsed.type ?? "screen_capture_status", true);

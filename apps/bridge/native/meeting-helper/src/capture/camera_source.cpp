@@ -76,4 +76,21 @@ std::string cameraCaptureFormatToJson(
   return out.str();
 }
 
+std::string cameraStreamStatusToJson(const std::vector<CameraStreamStatus> &streams) {
+  std::ostringstream out;
+  out << "[";
+  for (size_t i = 0; i < streams.size(); ++i) {
+    const CameraStreamStatus &stream = streams[i];
+    out << (i > 0 ? "," : "") << "{\"camera_index\":" << stream.cameraIndex
+        << ",\"stable_key\":\"" << jsonEscape(stream.stableKey) << "\""
+        << ",\"frames\":" << stream.frames
+        << ",\"last_frame_age_ms\":"
+        << (stream.lastFrameAgeMs < 0 ? std::string("null")
+                                      : std::to_string(stream.lastFrameAgeMs))
+        << ",\"pending\":" << (stream.pending ? "true" : "false") << "}";
+  }
+  out << "]";
+  return out.str();
+}
+
 }  // namespace broadify::meeting
