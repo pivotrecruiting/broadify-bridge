@@ -1,0 +1,262 @@
+{
+  "description": "Golden file: the payload of every meeting_* relay command as the web app sends it today. web-meeting-command-payloads.test.ts runs each case through the payload validation of the command handler, so a schema of this bridge can never start to reject what a released web app sends. A failing case means exactly that: fix the schema, never the case.",
+  "derivation": {
+    "web_app": "branch dev, commit 99798839 (2026-12-10)",
+    "method": "Read from the web app source, not captured from a running system. Keys, types and enum values are what the code builds; ids, device keys, paths, URLs and the SDP are placeholder values of the right form.",
+    "rules": [
+      "The browser posts { command, payload } to the web app's command route, which forwards `payload || {}` to the relay. A command sent without a payload therefore reaches the bridge as {}.",
+      "For meeting_program_offer and meeting_program_close the command route adds viewer_user_id, for the offer also ice_servers. The browser never sends them.",
+      "A Stream Deck key binding (streamdeck_configure) stores a command with an optional payload; the bridge runs it itself on a key press. A binding without a payload reaches the handler with none: such a case has no `payload` key here."
+    ],
+    "sources": [
+      "lib/bridge-commands.ts (one sender per command)",
+      "app/api/bridges/[bridgeId]/command/route.ts (payload forwarding, viewer_user_id, ice_servers)",
+      "stores/meeting-engine-store.ts (engine, camera, screen, recording, keyer, program, output)",
+      "lib/meeting/meeting-camera-payloads.ts (camera start, recapture, select, open set, program select)",
+      "lib/meeting/meeting-program-format.ts (engine start and graphics plane formats)",
+      "lib/meeting/meeting-program-mapping.ts, hooks/use-meeting-builder-sync.ts (program sections, keyer patch, content video, browser source)",
+      "lib/meeting/meeting-keyer-profile.ts (keyer profile per platform)",
+      "lib/meeting/meeting-media-client.ts (media fetch, get, delete)",
+      "hooks/use-recording-upload-sync.ts (recording upload hint)",
+      "lib/controls/actions/deck-action-mapping.ts, lib/streamdeck/stamp-recording-toggle-codec.ts (Stream Deck key bindings)",
+      "lib/live-program/webrtc-session.ts, hooks/use-live-program-session.ts (program stream offer and close)"
+    ],
+    "update": "When the web app changes what it sends, derive the cases again from its source and update `web_app`. A command the web app starts to send only with a capability flag gets its case when that web app is released; until then it is listed under `not_sent`."
+  },
+  "not_sent": {
+    "meeting_camera_audio_levels": "No sender in the web app.",
+    "meeting_camera_auto_director": "No sender in the web app."
+  },
+  "commands": {
+    "meeting_get_state": [
+      { "case": "state read (store refresh, liveness, confirm loops)", "payload": {} }
+    ],
+    "meeting_engine_start": [
+      { "case": "start without a format", "payload": {} },
+      { "case": "landscape 1080p at 30 fps", "payload": { "width": 1920, "height": 1080, "fps": 30 } },
+      { "case": "portrait 1080p at 30 fps", "payload": { "width": 1080, "height": 1920, "fps": 30 } },
+      { "case": "landscape 1080p at 60 fps", "payload": { "width": 1920, "height": 1080, "fps": 60 } },
+      { "case": "4K at 25 fps", "payload": { "width": 3840, "height": 2160, "fps": 25 } }
+    ],
+    "meeting_engine_stop": [
+      { "case": "disconnect, format switch", "payload": {} }
+    ],
+    "meeting_camera_list": [
+      { "case": "camera list", "payload": {} }
+    ],
+    "meeting_camera_select": [
+      {
+        "case": "getCameraSelectPayload (the sender has no caller at this commit)",
+        "payload": { "camera_index": 1, "stable_key": "0x1420000046d0825", "selection_source": "user", "lock_mode": "manual_index" }
+      }
+    ],
+    "meeting_camera_start": [
+      {
+        "case": "getCameraStartPayload, macOS device key",
+        "payload": { "camera_index": 0, "stable_key": "0x8020000005ac8514", "width": 1920, "height": 1080, "fps": 30, "selection_source": "user", "lock_mode": "manual_index" }
+      },
+      {
+        "case": "getCameraStartPayload, Windows device key, 25 fps program",
+        "payload": { "camera_index": 1, "stable_key": "\\\\?\\usb#vid_046d&pid_0825&mi_00#6&1a2b3c4d&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\\global", "width": 1920, "height": 1080, "fps": 25, "selection_source": "user", "lock_mode": "manual_index" }
+      },
+      {
+        "case": "getCameraRecapturePayload (\"Restart camera\")",
+        "payload": { "camera_index": 0, "stable_key": "0x8020000005ac8514", "width": 1920, "height": 1080, "fps": 30, "selection_source": "user", "lock_mode": "manual_index", "recapture": true }
+      }
+    ],
+    "meeting_camera_stop": [
+      { "case": "camera disconnect", "payload": {} }
+    ],
+    "meeting_camera_rotation_set": [
+      { "case": "camera mounted upright", "payload": { "stable_key": "0x8020000005ac8514", "rotation": 90 } },
+      { "case": "rotation back to none", "payload": { "stable_key": "0x8020000005ac8514", "rotation": 0 } }
+    ],
+    "meeting_camera_open_set": [
+      {
+        "case": "getCameraOpenSetPayload (\"Open all cameras\")",
+        "payload": { "camera_indices": [0, 1], "camera_stable_keys": ["0x8020000005ac8514", "0x1420000046d0825"] }
+      }
+    ],
+    "meeting_camera_program_select": [
+      { "case": "getProgramSelectPayload (multi-camera card)", "payload": { "camera_index": 1, "stable_key": "0x1420000046d0825" } },
+      { "case": "Stream Deck key binding", "payload": { "camera_index": 1 } }
+    ],
+    "meeting_camera_pip_set": [
+      { "case": "picture-in-picture on (card and Stream Deck key binding)", "payload": { "camera_index": 1 } },
+      { "case": "picture-in-picture off", "payload": { "camera_index": -1 } }
+    ],
+    "meeting_screen_list": [
+      { "case": "screen source list", "payload": {} }
+    ],
+    "meeting_screen_start": [
+      { "case": "share a listed source", "payload": { "source_id": "display:1" } }
+    ],
+    "meeting_screen_pick": [
+      { "case": "native picker", "payload": {} }
+    ],
+    "meeting_screen_stop": [
+      { "case": "stop sharing", "payload": {} }
+    ],
+    "meeting_recording_microphones": [
+      { "case": "microphone list", "payload": {} }
+    ],
+    "meeting_recording_pick_path": [
+      { "case": "save panel, default codec", "payload": { "default_name": "broadify-20261210-101500.mp4", "locale": "de" } },
+      { "case": "save panel, saved codec", "payload": { "default_name": "broadify-20261210-101500.mov", "locale": "en", "codec": "prores_422" } },
+      { "case": "save panel without a locale", "payload": { "default_name": "broadify-20261210-101500.mp4" } }
+    ],
+    "meeting_recording_start": [
+      { "case": "default codec", "payload": { "file_path": "/recordings/broadify-20261210-101500.mp4", "mic_device_id": "BuiltInMicrophoneDevice" } },
+      { "case": "saved codec, same container", "payload": { "file_path": "/recordings/broadify-20261210-101500.mp4", "mic_device_id": "BuiltInMicrophoneDevice", "codec": "hevc" } },
+      { "case": "saved ProRes codec", "payload": { "file_path": "/recordings/broadify-20261210-101500.mov", "mic_device_id": "BuiltInMicrophoneDevice", "codec": "prores_422_hq" } },
+      { "case": "Windows path, no microphone chosen", "payload": { "file_path": "C:\\Recordings\\broadify-20261210-101500.mp4", "mic_device_id": "" } }
+    ],
+    "meeting_recording_stop": [
+      { "case": "stop and finalize", "payload": {} }
+    ],
+    "meeting_recording_toggle": [
+      { "case": "on-screen deck button, default codec", "payload": {} },
+      { "case": "on-screen deck button, saved codec", "payload": { "codec": "hevc" } },
+      { "case": "Stream Deck key binding, default codec (no payload stored)" },
+      { "case": "Stream Deck key binding, stamped codec", "payload": { "codec": "prores_422" } }
+    ],
+    "meeting_recording_status": [
+      { "case": "recording status read", "payload": {} }
+    ],
+    "meeting_recording_upload_configure": [
+      { "case": "automatic upload on", "payload": { "enabled": true } },
+      { "case": "automatic upload off", "payload": { "enabled": false } }
+    ],
+    "meeting_keyer_get": [
+      { "case": "keyer read", "payload": {} }
+    ],
+    "meeting_keyer_configure": [
+      {
+        "case": "live start on the scene page, macOS profile",
+        "payload": { "enabled": true, "performance_mode": "balanced", "mask_erode_px": 0, "mask_feather_px": 1, "temporal_blend_enabled": false, "edge_stabilization_enabled": true, "edge_stabilization_strength": 0.5, "background_type": "mode", "background_mode": "transparent" }
+      },
+      {
+        "case": "builder sync, keying on, Windows profile, background template and image",
+        "payload": { "enabled": true, "performance_mode": "balanced", "mask_erode_px": 0.25, "mask_feather_px": 1, "temporal_blend_enabled": false, "edge_stabilization_enabled": true, "edge_stabilization_strength": 0.25, "background_type": "mode", "background_mode": "transparent", "background_template_id": "template-1", "background_template_name": "Studio", "background_image_path": "/bridge-data/meeting-backgrounds/background-1.png", "background_asset_id": "asset-1" }
+      },
+      {
+        "case": "builder sync, keying on, bridge without a platform (fallback profile), no background",
+        "payload": { "enabled": true, "performance_mode": "balanced", "mask_erode_px": 0, "mask_feather_px": 1, "temporal_blend_enabled": false, "edge_stabilization_enabled": true, "edge_stabilization_strength": 0.2, "background_type": "mode", "background_mode": "transparent", "background_template_id": null, "background_template_name": null, "background_image_path": "", "background_asset_id": null }
+      },
+      {
+        "case": "builder sync, keying off",
+        "payload": { "enabled": false, "background_type": "mode", "background_mode": "transparent", "background_template_id": null, "background_template_name": null, "background_image_path": "", "background_asset_id": null }
+      }
+    ],
+    "meeting_keyer_reset": [
+      { "case": "keyer reset (the sender has no caller at this commit)", "payload": {} }
+    ],
+    "meeting_program_get": [
+      { "case": "hydration: camera", "payload": { "section": "camera" } },
+      { "case": "hydration: media layer", "payload": { "section": "media_layer" } },
+      { "case": "hydration: speaker layout", "payload": { "section": "speaker_layout" } },
+      { "case": "hydration: cornerbug", "payload": { "section": "cornerbug" } }
+    ],
+    "meeting_program_update": [
+      { "case": "camera", "payload": { "section": "camera", "values": { "enabled": true } } },
+      {
+        "case": "speaker layout",
+        "payload": { "section": "speaker_layout", "values": { "enabled": true, "camera_enabled": true, "layout": "right", "scale": 1 } }
+      },
+      {
+        "case": "cornerbug with a library logo",
+        "payload": { "section": "cornerbug", "values": { "enabled": true, "x": 0.86, "y": 0.12, "size": 0.18, "logo_asset_id": "logo-1", "logo_name": "Logo", "logo_source": "library", "image_url": "https://storage.example.com/logos/logo-1.png?token=example", "image_data_url": "data:image/png;base64,iVBORw0KGgo=" } }
+      },
+      {
+        "case": "cornerbug off, no logo",
+        "payload": { "section": "cornerbug", "values": { "enabled": false, "x": 0.86, "y": 0.12, "size": 0.18, "logo_asset_id": null, "logo_name": null, "logo_source": null, "image_url": null, "image_data_url": null } }
+      },
+      {
+        "case": "media layer: presentation page",
+        "payload": { "section": "media_layer", "values": { "enabled": true, "mode": "pip", "template_id": null, "template_name": null, "asset_id": "1765100000000-ab12cd34ef", "filename": "deck.pdf", "page": 0, "page_count": 12, "render_status": "ready", "rendered_page_path": "/bridge-data/meeting-media/1765100000000-ab12cd34ef/page-1.png", "x": 0.08, "y": 0.16, "width": 0.48, "height": 0.52, "rotation": 0, "rotation_x": 0, "rotation_y": 0 } }
+      },
+      {
+        "case": "media layer: screen share, fullscreen",
+        "payload": { "section": "media_layer", "values": { "enabled": true, "mode": "fullscreen", "template_id": null, "template_name": null, "asset_id": null, "filename": null, "page": 0, "page_count": 0, "render_status": null, "rendered_page_path": null, "x": 0.08, "y": 0.16, "width": 0.48, "height": 0.52, "rotation": 0, "rotation_x": 0, "rotation_y": 0, "source": "screen" } }
+      },
+      {
+        "case": "graphics (always hidden: graphics run on the graphics planes)",
+        "payload": { "section": "graphics", "values": { "enabled": false, "graphic_id": "hidden", "template": "headline", "payload": {}, "source": "builder", "handoff_target": "meeting_compositor" } }
+      }
+    ],
+    "meeting_output_configure": [
+      { "case": "virtual camera on", "payload": { "target": "virtual_camera", "action": "start" } },
+      { "case": "virtual camera off", "payload": { "target": "virtual_camera", "action": "stop" } }
+    ],
+    "meeting_graphics_configure_outputs": [
+      { "case": "landscape planes", "payload": { "width": 1920, "height": 1080, "fps": 30 } },
+      { "case": "portrait planes", "payload": { "width": 1080, "height": 1920, "fps": 30 } },
+      { "case": "4K planes", "payload": { "width": 3840, "height": 2160, "fps": 25 } }
+    ],
+    "meeting_background_image_fetch": [
+      { "case": "signed storage URL of a background image", "payload": { "url": "https://storage.example.com/backgrounds/asset-1.png?token=example" } }
+    ],
+    "meeting_media_fetch": [
+      { "case": "PDF", "payload": { "url": "https://storage.example.com/transfers/deck.pdf?token=example", "name": "deck.pdf" } },
+      { "case": "PowerPoint", "payload": { "url": "https://storage.example.com/transfers/deck.pptx?token=example", "name": "Deck Q4.pptx" } },
+      { "case": "video", "payload": { "url": "https://storage.example.com/transfers/clip.mp4?token=example", "name": "clip.mp4" } }
+    ],
+    "meeting_media_list": [
+      { "case": "media library", "payload": {} }
+    ],
+    "meeting_media_get": [
+      { "case": "one asset", "payload": { "asset_id": "1765100000000-ab12cd34ef" } }
+    ],
+    "meeting_media_delete": [
+      { "case": "delete one asset", "payload": { "asset_id": "1765100000000-ab12cd34ef" } }
+    ],
+    "meeting_media_rendering_status": [
+      { "case": "renderer readiness", "payload": {} }
+    ],
+    "meeting_content_video_set": [
+      { "case": "no video content", "payload": { "asset_id": null } },
+      {
+        "case": "video as picture-in-picture",
+        "payload": { "asset_id": "1765100000000-ab12cd34ef", "mode": "pip", "x": 0.08, "y": 0.16, "width": 0.48, "height": 0.52, "rotation": 0, "rotation_x": 0, "rotation_y": 0 }
+      }
+    ],
+    "meeting_browser_source_set": [
+      { "case": "no browser source", "payload": { "url": null } },
+      {
+        "case": "browser source, fullscreen",
+        "payload": { "url": "https://example.com/dashboard", "mode": "fullscreen", "x": 0.08, "y": 0.16, "width": 0.48, "height": 0.52, "rotation": 0, "rotation_x": 0, "rotation_y": 0 }
+      }
+    ],
+    "meeting_call_control": [
+      { "case": "Teams microphone (deck action and Stream Deck key binding)", "payload": { "platform": "teams", "action": "mic_toggle" } },
+      { "case": "Teams speaker", "payload": { "platform": "teams", "action": "speaker_toggle" } },
+      { "case": "Zoom hang up", "payload": { "platform": "zoom", "action": "hangup" } }
+    ],
+    "meeting_program_status": [
+      { "case": "program stream status (the sender has no caller at this commit)", "payload": {} }
+    ],
+    "meeting_program_sessions": [
+      { "case": "program stream sessions (the sender has no caller at this commit)", "payload": {} }
+    ],
+    "meeting_program_offer": [
+      {
+        "case": "live tile offer: one recvonly video section; viewer_user_id and ice_servers from the command route",
+        "payload": {
+          "session_id": "7b0f6a52-6c0c-4b4e-9a35-2b1d9a4f3c10",
+          "sdp": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\na=rtpmap:96 H264/90000\r\n",
+          "viewer_user_id": "5f0e8f6e-1a52-4c0e-8f1a-6d2b7c9e4a11",
+          "ice_servers": [
+            { "urls": ["stun:stun.example.com:3478"] },
+            { "urls": ["turn:turn.example.com:3478?transport=udp"], "username": "example-user", "credential": "example-credential" }
+          ]
+        }
+      }
+    ],
+    "meeting_program_close": [
+      {
+        "case": "live tile close; viewer_user_id from the command route",
+        "payload": { "session_id": "7b0f6a52-6c0c-4b4e-9a35-2b1d9a4f3c10", "viewer_user_id": "5f0e8f6e-1a52-4c0e-8f1a-6d2b7c9e4a11" }
+      }
+    ]
+  }
+}
