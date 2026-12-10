@@ -11,6 +11,9 @@ instead of one attempt, the client socket closed on the `503` "disarmed" answer,
 `PreviewFrameStore::clear()` calls in `camera.stop` and `output.vcam.raw.stop` replaced by the correct rule. The
 macOS camera extension is not changed (that needs a system-extension update and comes later).
 
+Review round: a test that goes red when the loop's store wiring is reverted, and no busy wait of the stream
+workers on the emptied store (the rule makes it the normal path of every first connect to a live program).
+
 Local commits only; nothing is pushed.
 
 ## Context
@@ -33,8 +36,9 @@ Local commits only; nothing is pushed.
    error still precedes `ready` and the bridge keeps aborting the engine start where it does today (start without
    LaunchServices). The control server answers meanwhile.
 3. **503.** `handleClient` closes the client socket on every way out (scope guard); the disarmed answer leaked it.
-4. **Frame store.** One rule, enforced by the only writer, the program loop (`PreviewPublishGate::decide`): the store
-   holds the program frame as last rendered, or nothing.
+4. **Frame store.** One rule, enforced by the only writer, the program loop (`PreviewPublishGate::decide`, applied
+   per tick by `settlePreviewStore`, both in `frame_pipeline_gating`): the store holds the program frame as last
+   rendered, or nothing.
    - With a consumer: as before (every rendered frame, every second one above 30 fps).
    - Without a consumer, still program (no camera, screen or graphics running): a frame is rendered only on a
      change; it is published.
@@ -44,8 +48,12 @@ Local commits only; nothing is pushed.
      clear there was also racy (the loop published again for the client that was still counted).
    - `camera.stop` keeps its immediate clear: that frame shows the stopped camera, privacy beats continuity. The
      refill is now guaranteed without a consumer: the next tick renders without the camera and publishes.
-   - Above 30 fps the loop no longer sleeps on a frame the gate held back (`hasPendingFrame`); after `camera.stop`
-     that frame is the first one without the camera.
+   - Above 30 fps the loop no longer sleeps on a frame the gate held back (`staticTickMayIdle` asks
+     `hasPendingFrame`); after `camera.stop` that frame is the first one without the camera.
+   - An emptied store is nothing to wait for: `PreviewFrameStore::waitForNewFrame` returns only for a stored frame,
+     and `clear()` wakes nobody. Before, the raw-frame worker went round its loop without a pause until the next
+     publish (audit OUT-8); with the rule above that would be every first connect to a live program nobody was
+     reading. The program stream's 20 ms pause for the same case (`kEmptyStoreWait`) becomes dead and is removed.
 5. **Docs.** `docs/bridge/features/virtual-camera-macos.md` (heartbeat and why, port, store rule),
    `virtual-camera-windows.md`, `pgm-live-preview-windows.md`, `docs/bridge/support/vcam-runbook.md`.
 
@@ -54,15 +62,37 @@ Local commits only; nothing is pushed.
    timeout and gets at least 9 records; the `503` answer is followed by end of stream; a port that is busy at first
    is bound once it is free (`bind_retry` once, no `vcam_raw_bind_failed`); a port that stays busy ends in
    `vcam_raw_bind_failed` before `onBindSettled`; a client that connects after the stored frame was retired gets the
-   newly published frame first. Ephemeral ports only.
+   newly published frame first, and until then the process uses at most 5 % CPU of the wall time (macOS/Linux
+   only: the check reads `getrusage`). Ephemeral ports only.
 2. `frame_pipeline_gating_test`: without a consumer a still program publishes its rendered frame, a live program
-   retires the stored one; a frame held back by the decimation is settled when the last consumer leaves.
+   retires the stored one; a frame held back by the decimation is settled when the last consumer leaves. With a
+   real store (`settlePreviewStore`): a live or keyer_live frame nobody reads empties it, the idle program's frame
+   without the camera is stored, no program frame leaves it alone; a static tick does not idle on a held-back frame
+   (`staticTickMayIdle`).
 3. `control_server_test`: `output.vcam.raw.stop` leaves frame and sequence of the store untouched and marks the
    program dirty; `camera.stop` leaves no frame in the store and marks the program dirty.
-4. `preview_frame_store_test`: a retired frame is never handed out; clearing an empty store changes nothing.
-5. Each of these tests fails when its part of the change is reverted.
+4. `preview_frame_store_test`: a retired frame is never handed out; clearing an empty store changes nothing; a reader
+   waits through an emptied store until its deadline, and a publish wakes it.
+5. Each of these tests fails when its part of the change is reverted, with two exceptions. The "retired frame is
+   not served" half of criterion 1 is a guard: it holds on the base too (the base cleared the store as well); its
+   no-spin half fails on the base. The calls in `frame_pipeline.cpp` (`settlePreviewStore`, `staticTickMayIdle`) and
+   the wait for the bind before `ready` in `main.cpp` are read and compiled only: no test runs the real loop or
+   `main` until the loop harness (stage 0b) exists.
 6. No status field, command, capability or error code changes. One additional diagnostic helper event
    (`meeting_vcam_raw` / `bind_retry`).
+
+## Review
+- Round: 1/3
+- Verdict: two should-fix findings, both acted on.
+- Must-fix (open): none
+- Notes (non-blocking):
+  - Wiring untested: the store step and the idle check moved out of the loop into `settlePreviewStore` and
+    `staticTickMayIdle` and are tested with a real store. Reverting the clear, the live mode mapping or the
+    `hasPendingFrame` check turns `frame_pipeline_gating_test` red. That the loop calls them stays for the 0b
+    harness to pin.
+  - Busy wait on the emptied store: fixed in `waitForNewFrame` (see plan 4). Reverting it turns
+    `preview_frame_store_test`, `raw_frame_server_test` and `program_stream_idle_test` red.
+- Handoff to human (if any): the device measurement (60 s still picture in Teams, before and after).
 
 ## Verification
 - Native: `cmake --build` and `ctest` of `apps/bridge/native/meeting-helper` on macOS (MODNet off).
