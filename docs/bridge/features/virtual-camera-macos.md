@@ -44,14 +44,15 @@ Virtuelle Kamera, Live-Kachel (WebRTC) und MJPEG-Vorschau lesen denselben Bildsp
 
 - **Virtuelle Kamera aus** (`output.vcam.raw.stop`): Der Speicher bleibt unberührt. Die Live-Kachel verliert kein Bild. Vorher wurde er für alle geleert.
 - **Kamera aus** (`camera.stop`): Das Bild mit der Kamera wird sofort aus dem Speicher genommen. Datenschutz geht hier vor Durchgängigkeit. Die Programmschleife rechnet im nächsten Takt das Bild ohne Kamera und legt es ab, auch wenn gerade niemand verbunden ist. Wer sich später verbindet, startet mit diesem Bild. Grenze: Ein Takt, der beim Stopp schon lief, kann sein Bild noch ablegen, wenn gerade jemand mitliest. Der nächste Takt ersetzt es.
-- **Niemand liest mit** (Regel der Programmschleife, `PreviewPublishGate` in `frame_pipeline_gating.h`):
+- **Niemand liest mit** (Regel der Programmschleife, `PreviewPublishGate` und `settlePreviewStore` in `frame_pipeline_gating.h`):
   - Stehendes Programm (weder Kamera noch Bildschirm noch Grafik laufen): Gerechnet wird nur bei einer Änderung. Dieses Bild wird abgelegt.
   - Laufendes Programm: Es wird nichts kopiert. Das gespeicherte Bild wäre nach einem Takt veraltet, also wird der Speicher geleert. Der nächste Client bekommt sein erstes Bild binnen eines Takts.
 - Vorher blieb das letzte Bild liegen, sobald niemand mehr mitlas. Schaltete jemand die virtuelle Kamera Minuten später wieder ein, bekam Teams zuerst dieses alte Bild mit der Person.
 - Preis dafür: Bei laufendem Programm kommt das erste Bild eines neuen Clients mit dem nächsten Takt statt sofort. Hängt die Programmschleife in diesem Moment, wartet der Client auf sie; ein altes Bild als Ersatz gibt es nicht mehr. Die MJPEG-Vorschau zeigt bis dahin ihr Platzhalterbild.
+- Ein leerer Speicher ist nichts, worauf ein Leser wartet (`PreviewFrameStore::waitForNewFrame`). Der Sende-Thread des Rohbild-Stroms und der Live-Kachel schläft bis zum nächsten abgelegten Bild. Vorher kehrte das Warten bei geleertem Speicher sofort zurück: Der Sende-Thread drehte in einer engen Schleife, bis das nächste Bild kam (Audit OUT-8). Mit der Regel oben wäre das bei jeder ersten Verbindung zu einem laufenden Programm passiert.
 - Bei 50 und 60 fps wird jedes zweite Bild abgelegt. Ein zurückgehaltenes Bild geht jetzt im nächsten Takt raus, auch wenn das Programm inzwischen steht. Vorher konnte das Bild ohne Kamera nach `camera.stop` bis zu 1 s auf sich warten lassen (nur mit offener Live-Kachel oder FrameBus-Ausgang).
 
-Tests: `raw_frame_server_test` (Client mit 1 s Lese-Wartezeit über 3 s stehendes Bild, `503` mit geschlossener Verbindung, belegter Port, kein altes Bild für einen späteren Client), `frame_pipeline_gating_test` (Regel der Programmschleife), `control_server_test` (beide Stopp-Wege), `preview_frame_store_test`.
+Tests: `raw_frame_server_test` (Client mit 1 s Lese-Wartezeit über 3 s stehendes Bild, `503` mit geschlossener Verbindung, belegter Port, kein altes Bild für einen späteren Client und kein Drehen bis zum nächsten Bild), `frame_pipeline_gating_test` (Regel der Programmschleife, ihr Schritt mit einem echten Speicher, kein Schlafen auf einem zurückgehaltenen Bild), `control_server_test` (beide Stopp-Wege), `preview_frame_store_test` (Leeren, Warten auf einem leeren Speicher). Die Programmschleife selbst läuft in keinem Test: Dass sie `settlePreviewStore` und `staticTickMayIdle` aufruft, ist nur gelesen und kompiliert.
 
 ## Fehlercodes (Bridge-Status `meeting_output_configure` → `data.code`)
 
