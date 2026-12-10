@@ -317,11 +317,20 @@ YAML-Alias); ein reiner Doku-PR startet also nichts. Für Pull Requests gilt:
 - Es laufen alle Jobs. Keiner liest ein Secret, signiert oder braucht einen eigenen Runner oder einen
   Hardware-Encoder. Das gilt auch für einen PR aus einem Fork (keine Secrets, Token nur lesend).
 - Geprüft wird der Merge-Stand des PR (`refs/pull/<nr>/merge`), nicht der Kopf des Zweigs.
+- Hat der PR einen Merge-Konflikt, startet GitHub keinen Lauf. Es erscheint kein Check, genau wie bei einem PR ohne
+  passende Pfade. Dann `dev` einmergen oder den Workflow von Hand auf dem Zweig starten
+  (`gh workflow run pgm-windows-native.yml --ref <zweig>`). Der Handstart prüft den Kopf des Zweigs.
 - Ein neuer Push auf den PR bricht den laufenden Lauf ab.
 - `pgm-helper.exe` wird für PRs nicht als Artefakt hochgeladen.
 - Caches gelten je PR und für den Zielzweig. Der erste Lauf eines PR baut OpenSSL neu und lädt OpenVINO, solange kein
   Lauf auf `dev` sie gefüllt hat. Ein Lauf von Hand auf `dev` füllt sie für alle PRs.
-- `scripts/pgm-helper-windows-contract.test.cjs` hält Auslöser, Pfadliste und „keine Secrets“ fest.
+- Nicht jeder Nativcode wird gebaut. Kein Job baut die Windows-Kamera-DLL (`vcam-helper/windows`: `media_source.cpp`,
+  `media_stream.cpp`, `raw_frame_client.cpp`, `dllmain.cpp`; nur `shm_frame_reader.cpp` und `vcam_log.cpp` kompiliert
+  ein Test des Meeting-Helpers mit), den Display-Helper, den ATEM-USB-Helper, den DeckLink-Helper, das FrameBus-Addon,
+  die macOS-Kamera-Erweiterung oder den PGM-Helper unter macOS. Das kompiliert erst der Release-Build (`dist:win`,
+  `dist:mac:arm64`). Ein PR, der nur dort etwas bricht, bleibt grün, auch wenn sein Pfad den Lauf startet.
+- `scripts/pgm-helper-windows-contract.test.cjs` hält Auslöser, Pfadliste und „keine Secrets“ fest. Dazu: Außer dem
+  Upload fragt kein Job und kein Schritt nach dem Ereignis. Wer einen Job für PRs ausnimmt, muss ihn dort eintragen.
 
 Start aus einem Dev-Build:
 
