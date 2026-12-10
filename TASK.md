@@ -1,122 +1,101 @@
-# Task: Warm camera switch and camera recovery on macOS (`feature/camera-warm-switch`)
+# Task: Engine status "unknown", guarded engine stop, camera_set capability, web payload net (`feature/engine-status-stale-stop-guard`)
 
 ## Raw request
-Product owner click test (2026-12-09, MacBook M1 Pro, internal + external USB camera):
-1. Turning on picture-in-picture and switching between cameras is very slow; the program freezes for seconds.
-2. The external webcam "crashed" once; a banner on the connections page promised a reconnect that never came.
+Bridge part of stage 2 of the approved cleanup plan "a connected camera stays connected" (stages 2d and 2e,
+plus the bridge half of the compatibility net 0d):
 
-Read-only analysis (verified in this task): on macOS `startSet` tears down every session including the live
-program camera and opens the whole set again, one camera after another, with a device enumeration per camera and
-a microphone attached even when the auto-director is off; `camera.start` does the same for one camera;
-`camera.select` moves the program pointer to a camera that is not open; the control loop serves one request at a
-time, so `pip_set`/`state.get` wait for the whole open; AVFoundation runtime errors and interruptions only log,
-`reopen()` is not implemented, the stall reopen runs only on Windows, the PiP camera is not stall-watched, and
-on macOS the helper's stdout events never reach the bridge (launched via `/usr/bin/open`).
+1. The web app must be able to tell "engine state unknown for a moment" from "no camera". Today a status read
+   that fails while the engine runs publishes `engine: null`, which every client reads as "no camera".
+2. The web app must be able to stop the engine safely while a recording may run. Today `meeting_engine_stop`
+   always finalizes a running recording and stops; the only protection is a separate recording read in the web
+   app, one command before the stop.
+3. The web app must see whether the multi-camera set is additive. Windows closes every camera on each set
+   change, macOS does not, and nothing in the capabilities says so.
+4. A safety net: the payloads the web app sends today for the meeting commands, checked against the bridge
+   schemas, so a strict schema can never start to reject a released web app.
 
-Local commits only; nothing is pushed; no bridge, meeting helper, renderer or app is started.
+Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: `~/broadify-bridge-worktrees/camera-warm-switch`, `feature/camera-warm-switch`
-- Base branch: dev (8ff330a7 = v0.27.3-rc.29)
-- Zones touched: native meeting helper (`apps/bridge/native/meeting-helper`), bridge meeting services
-  (`apps/bridge/src/services/meeting`), docs (`docs/bridge/features`, ADR).
-- Windows camera backend: behaviour unchanged (additive interface defaults only).
+- Worktree / branch: worktree `continuity-ts`, `feature/engine-status-stale-stop-guard`
+- Base branch: dev (197bc036 = v0.27.3-rc.30)
+- Zones touched: bridge meeting services (`apps/bridge/src/services/meeting`), shared protocol
+  (`packages/protocol`), docs (`docs/bridge/features`). TypeScript only: no native code, no Windows-only line.
+- Web app read for reference only (its dev branch at commit 99798839): how it parses the status, which
+  payloads it sends, which error codes it already knows.
 
 ## Plan
-E. Speed
-1. **Additive `startSet` (macOS).** A pure plan (`camera_set_plan.h`, unit-tested) splits the request into
-   keep / open / reopen / close: an open stream with the same stable id and the same requested size stays
-   untouched; missing cameras are opened; cameras no longer requested are closed only after the new ones run;
-   a stream whose device id or size changed is closed first and opened again (same device twice with different
-   formats is not safe). The program camera is never stopped while it stays in the set at the same size.
-2. **Parallel session start.** New sessions call `startRunning` on a dispatch group; the request takes as long
-   as the slowest camera, not the sum.
-3. **Warm `camera.start`.** Target already open and delivering frames: only the program pointer moves. Target not
-   open: it is opened as a pending stream while the current program camera keeps running; the pointer moves when
-   the first frame arrives (bounded wait); a failure or timeout keeps the program on the old camera and answers
-   `camera_start_failed` with the reason. The control server no longer marks the camera as stopped when a warm
-   start fails. Other open cameras stay open (warm standby), `camera.stop` closes everything.
-4. **`camera.select` never points at a closed camera.** Decision (ADR-0012): while a camera runs, `camera.select`
-   performs the warm switch of (3) (open on demand); while nothing runs it only records the program camera for
-   the next `camera.start`. Failure is `camera_select_failed` with the backend reason.
-5. **Microphone only for the auto-director.** The paired microphone is attached when `camera.auto_director`
-   enables it (also to already open sessions) and detached when it is disabled.
-6. **Status publishes** after `meeting_camera_pip_set` and `meeting_camera_open_set`.
-7. **Replay list.** `cameraStart` drops stale `cameraSelect`/`cameraProgramSelect`; `cameraOpenSet` drops
-   `cameraStart`/`cameraSelect`/`cameraProgramSelect`; `cameraSelect` and `cameraProgramSelect` drop each other.
-8. **Microphone authorization never blocks.** Undetermined → the prompt is requested asynchronously, the open goes
-   on without the microphone, `microphone_permission_status` reports `prompt_requested`; denied/restricted makes
-   `camera.auto_director {enabled:true}` answer `auto_director_microphone_denied`.
-9. **Verifiable active camera.** `state.get` adds `active_camera_stable_key`, `cameras_open[]` (per open camera:
-   `camera_index`, `stable_key`, `frames`, `last_frame_age_ms`, `pending`), `pip_camera_stalled`,
-   `microphone_permission_status`. All additive.
-
-F. Recovery (macOS)
-10. **Reopen by stable id with backoff.** `AVCaptureSessionRuntimeErrorNotification` and
-    `AVCaptureDeviceWasDisconnectedNotification` set the sticky error, emit `camera_runtime_error` /
-    `camera_disconnected` and schedule a reopen of that camera by its unique id (0.5/1/2/5 s backoff, unbounded
-    while the camera should run, interruptible by stop). `AVCaptureDeviceWasConnectedNotification` wakes a
-    waiting reopen at once. A reopened program camera follows the program slot (`camera_reopen_policy.h`), a
-    reopened PiP camera never hijacks it. Events `camera_reopen_scheduled/attempt/success/failure` as on Windows.
-11. **Stall watchdog on both platforms.** The pipeline's stall reopen (`shouldReopenStalledCamera`) runs on macOS
-    too, through a new `recoverCamera(index, ...)` whose default keeps Windows on its existing `reopen()`.
-    The PiP camera gets its own stall watch (`camera_stalled` with `role:"pip"`, `pip_camera_stalled` in
-    `state.get`, `camera_recovered` on the next frame).
-12. **Events reach the bridge on macOS.** The helper keeps a bounded ring of its recent event lines
-    (`helper_events` in `state.get`, with `seq`; the bridge asks `events_after_seq`). The bridge consumes it on
-    the status poll when stdout is not connected (LaunchServices launch) and routes each line through the same
-    stdout handler, so `camera_runtime_error`, `camera_disconnected`, stalls and reopen outcomes force a status
-    publish and one error event per episode. `camera_runtime_error`, `camera_disconnected`, `camera_connected`,
-    `camera_interrupted`, `camera_resumed` join the bridge's camera status event list.
-
-Docs: `docs/bridge/features/meeting-camera-lifecycle.md` (new, macOS camera behaviour), status contract and
-relay protocol (new fields/reasons), `output-helper.md` (macOS reopen), ADR-0012 (`camera.select` semantics,
-additive set, replay rules).
+1. **`engine_stale` (status).** `getFullStatus` keeps the helper sections of the last good read (`engine`,
+   `framebus`, `keyer`, `recording`, `virtualCamera`, `camera_permission_status`). When a read fails while the
+   engine runs, the snapshot carries them with `engine_stale: true` and `engineError` instead of
+   `engine: null`. They are kept for 15 s and only for the helper client they were read through, so they never
+   outlive their engine run; after that the snapshot has `engine: null` again, still with `engine_stale: true`.
+   `engine_stale` is set on every snapshot (`false` when read, `false` when no engine runs), so a stopped
+   engine stays distinguishable from an unknown one and a client that merges snapshots key by key never keeps
+   an old `true`. No sequence number: the web app already orders by bridge time.
+2. **No "running" after the lifecycle event.** A read that spans a stop, an exit or a restart is discarded and
+   the snapshot is taken again from the current state; the manager status is read after the helper answered,
+   not before.
+3. **Guarded stop.** `meeting_engine_stop` takes the optional boolean `refuse_if_recording` (payload stays
+   strict). With `true` the bridge asks the helper (`recording.status`) and refuses with
+   `meeting_recording_active` while it records, or `meeting_recording_unknown` when the helper cannot say -
+   the two codes the web app already uses for its own check. Without the field, or with `false`, the command
+   behaves exactly as before. Capability `engine_stop_guard: true` on every platform, also in
+   `packages/protocol`.
+4. **Capability `camera_set: "additive"`** on macOS only, behind one platform list (Windows is one line once
+   its backend follows and has been checked on a device). No new platform field: `get_status.data.platform`
+   (since v0.27.2) and `platform` of the meeting status already carry it; both are pinned by existing tests.
+5. **Golden file** `fixtures/web-meeting-command-payloads.json`: the payload of every `meeting_*` command as
+   the web app builds it, derivation in the file header. The Jest test runs each case through the command
+   handler and stops right after the handler's own schema accepted it, so the schema that really guards a
+   command is the one tested.
+6. **Docs:** `meeting-status-contract.md` and `relay-protocol.md`.
 
 ## Acceptance criteria
-1. `camera_set_plan_test` (ctest): same id + same size → keep; missing → open; not requested → close; changed
-   size or id → reopen; program index resolution (first requested, else current program, else first open).
-2. `camera_warm_switch_test` (ctest): pointer-only when the target is open and fresh; open-and-swap when the
-   target is not open; close-and-open when the target is the stale program camera; plain open when nothing runs.
-3. `helper_event_ring_test` (ctest): bounded ring, monotonic `seq`, `after_seq` filtering, JSON array output.
-4. `control_server_test` (ctest): `camera.select` while running opens the target (stub `startCalls` grows) and
-   answers `opened:true`; while stopped it only records the pointer; a failing warm `camera.start` keeps
-   `camera_running:true` and the old `active_camera_index`; `state.get` carries `active_camera_stable_key`,
-   `cameras_open`, `pip_camera_stalled`, `microphone_permission_status`, `helper_events` (filtered by
-   `events_after_seq`); `camera.auto_director` toggles the backend's audio levels and refuses with
-   `auto_director_microphone_denied` when the microphone is denied.
-5. `frame_pipeline_stall_test` keeps passing (Windows backoff untouched); the stall reopen call in the pipeline is
-   platform-neutral and goes through `recoverCamera`.
-6. Jest `meeting-helper-manager.test.ts`: replay-list clearing rules (7); `camera_runtime_error` and
-   `camera_disconnected` force a status publish and one error event; `helper_events` from `state.get` are routed
-   through the stdout handler exactly once per `seq` and only when stdout is not connected.
-7. Jest `meeting-command-handler.test.ts`: `meeting_camera_pip_set` → `camera_pip_set`, `meeting_camera_open_set`
-   → `camera_open_set` status publish.
-8. `apps/bridge/native/meeting-helper/src/capture/camera_avfoundation.mm` compiles (meeting helper target
-   builds); the macOS backend implements additive `startSet`, parallel start, warm `start`, `recoverCamera`,
-   `reopen`, `setAudioLevelsEnabled`, `microphonePermissionStatus`, `openCameraStatus`,
-   `activeCameraStableKey`, sticky errors.
-9. Docs updated (new feature doc, status contract, relay protocol, output-helper, ADR-0012 + index).
-10. `npm run lint`, `npx jest apps/bridge/src/services/meeting`, `npm run build:bridge`, native ctest (meeting
-    helper tests, built with cmake, nothing launched) pass.
+1. A failed status read of a running engine reports the last good helper sections with `engine_stale: true`
+   and `engineError`; the next good read reports `engine_stale: false` without `engineError`
+   (`meeting-helper-manager.test.ts`, "engine_stale").
+2. The kept sections are dropped after 15 s and are never those of an earlier engine run (same file).
+3. A stopped engine reports `engine: null`, `engine_stale: false`, no `engineError` (same file).
+4. A read that the helper's exit interrupts reports the exited engine (`manager.state: "error"`), in the
+   failing and in the succeeding flavour; the last published status after `engine_exited` is never "running"
+   (same file).
+5. A stale snapshot is published at once and keeps the Stream Deck REC mirror on (same file).
+6. `meeting_engine_stop` without the field, with `{}` and with `refuse_if_recording: false` stops without
+   asking the recorder; any other key is an invalid payload (`meeting-command-handler.test.ts`).
+7. With `refuse_if_recording: true`: refused with `meeting_recording_active` while the helper records, with
+   `meeting_recording_unknown` when the helper does not answer, both without calling `stop()`; stops after
+   the helper reported no recording; stops without asking when no engine runs (same file).
+8. `engine_stop_guard: true` on darwin, win32 and linux; `camera_set: "additive"` on darwin only
+   (`meeting-capabilities.test.ts`, `command-router.test.ts`, `server-registration.test.ts`).
+9. Every golden payload passes the handler's validation; every meeting command of the relay allowlist has a
+   case or is listed as not sent; a tightened schema makes the test fail
+   (`web-meeting-command-payloads.test.ts`).
+10. `npm run lint`, `npm run build:protocol`, `npm run build:bridge`, `npm run test:jest` and
+    `npm run test:release-contracts` pass.
 
 ## Review
 - Round: 1/3
-- Verdict: PASS (all criteria met; checks below run by Claude, outputs recorded)
+- Verdict: PASS (self-review; no second reviewer in this run)
 - Must-fix (open): none
-- Notes (non-blocking): the stub camera of `control_server_test` keeps the Windows "start replaces the set"
-  semantics, so the additive macOS behaviour is covered by the pure-policy tests and the AVFoundation code is
-  compile-checked only (no device, no helper start here). `camera.start` on macOS keeps other open cameras as warm
-  standbys; the webapp can shrink the set with `camera.open_set` if USB bandwidth matters.
-- Handoff to human (if any): device test on the MacBook (internal + external USB camera): PiP on/off, switch,
-  unplug/replug the external camera, keyer on/off while two cameras are open. The parallel start and the
-  first-frame wait were not measured on hardware here.
+- Notes (non-blocking):
+  - The guarded stop is not atomic in the helper: check and stop are two helper requests. A recording start
+    that reaches the helper in between is still finalized by the stop. Closing that needs a helper-side check
+    (native code, not part of this TypeScript-only branch).
+  - `engine_stale` snapshots show the state of the last good read. A command that ran since then is not in
+    them yet; the 15 s bound and the next good read limit how long.
+  - An older web app does not read `engine_stale`: for at most 15 s it shows the last known engine state
+    where it used to show "no camera".
+- Handoff to human (if any): the web app has to adopt the three additions (treat `engine_stale: true` as
+  unknown; send `refuse_if_recording` only with `engine_stop_guard`; read `camera_set` with the platform).
 
 ## Verification
-- [x] Tests pass: native `ctest` 77/77 (meeting helper build dir, MODNET off, nothing launched); jest
-  `apps/bridge/src/services/meeting` 26 suites / 617 tests passed
-- [x] Lint / type-check pass: `npm run lint` clean; `npm run build:bridge` (tsc) clean
-- [ ] Browser-verified (if UI-affecting) — n/a, no helper/bridge may be started here
-- [x] Before/after: with the dev `control_server.cpp` the extended `control_server_test` fails at
-  "camera.select while running did not open the switched-to camera"; with the change it passes
+- [x] Tests pass: `npm run test:jest` - 250 suites, 3446 tests, 0 failures. `npm run test:release-contracts`
+      - 142 tests, 142 pass, 0 fail.
+- [x] Lint / type-check pass: `npm run lint` (exit 0), `npm run build:protocol`, `npm run build:bridge`.
+- [ ] Browser-verified (if UI-affecting): not applicable, no UI in this branch.
+- [x] Bug reproduced before the fix, gone after: with the production files of the base commit the new
+      `engine_stale` tests fail (7 of 7; the two exit tests show `manager.state: "running"` after the exit)
+      and 5 of the 6 new stop tests fail (the sixth pins the strict payload, which already held).
+- [ ] Device test: none. Nothing here was run against a helper, a camera or a recorder.
