@@ -37,6 +37,10 @@ struct Options {
   // 4K for a portrait program (upscale_reason "host"). The bridge passes it
   // only where `camera_uhd_portrait` is released.
   uint32_t cameraUhdPortraitMaxFps = 0;
+  // --synthetic-cameras: scripted test cameras instead of the platform
+  // backend (capture/camera_synthetic.h), plus the camera.synthetic.fault
+  // RPC. Tests and soak runs only; never set by the bridge.
+  bool syntheticCameras = false;
 };
 
 // Size requested from the capture backends (camera modes, screen capture

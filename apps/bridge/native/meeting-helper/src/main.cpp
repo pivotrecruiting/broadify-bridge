@@ -1,4 +1,5 @@
 #include "capture/camera_source.h"
+#include "capture/camera_synthetic.h"
 #include "capture/screen_capture_source.h"
 #include "common/options.h"
 #include "common/output_rate.h"
@@ -754,7 +755,11 @@ int main(int argc, char **argv) {
 #endif
 
   MeetingState state;
-  std::unique_ptr<CameraSource> camera = createCameraSource();
+  // --synthetic-cameras: scripted cameras, no device is ever opened.
+  std::unique_ptr<CameraSource> camera =
+      options.syntheticCameras
+          ? std::unique_ptr<CameraSource>(std::make_unique<SyntheticCameraSource>())
+          : createCameraSource();
   std::unique_ptr<ScreenCaptureSource> screen =
       createScreenCaptureSource(options.parentPid);
   PreviewFrameStore previewFrames;

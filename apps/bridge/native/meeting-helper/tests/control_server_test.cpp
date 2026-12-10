@@ -106,6 +106,27 @@ void setDelivering(SyntheticCameraSource &camera, const std::string &stableKey,
   }
 }
 
+// handleRpc on a state of its own with the given test camera, no socket.
+class DirectRpc {
+ public:
+  DirectRpc(SyntheticCameraSource &camera, const Options &options)
+      : camera_(camera), options_(options) {}
+
+  std::string operator()(const std::string &request) {
+    return handleRpc(request, state_, camera_, screen_, frames_, recorder_, nullptr, options_,
+                     running_);
+  }
+
+ private:
+  SyntheticCameraSource &camera_;
+  Options options_;
+  StubScreenCaptureSource screen_;
+  MeetingState state_;
+  PreviewFrameStore frames_;
+  MeetingRecorder recorder_;
+  std::atomic<bool> running_{true};
+};
+
 #if defined(_WIN32)
 bool canBindControlEndpoint(const std::string &) {
   return true;
@@ -1446,6 +1467,38 @@ int main() {
     }
     if (!takeProgramDirty()) {
       fail("camera.stop did not ask the pipeline for a frame without the camera");
+    }
+  }
+
+  // camera.synthetic.fault exists only in a helper started with
+  // --synthetic-cameras; everywhere else it is an unknown method and changes
+  // nothing.
+  {
+    SyntheticCameraSource faultCamera(twoCameras());
+    Options plain;
+    Options synthetic;
+    synthetic.syntheticCameras = true;
+    DirectRpc plainRpc(faultCamera, plain);
+    DirectRpc syntheticRpc(faultCamera, synthetic);
+    const std::string stall =
+        "{\"id\":\"x1\",\"method\":\"camera.synthetic.fault\","
+        "\"stable_key\":\"camera-b-key\",\"delivering\":false}";
+    if (!contains(plainRpc(stall), "\"code\":\"unknown_method\"")) {
+      fail("camera.synthetic.fault answered without --synthetic-cameras");
+    }
+    if (!contains(syntheticRpc("{\"id\":\"x2\",\"method\":\"camera.synthetic.fault\"}"),
+                  "{\"stable_key\":\"camera-b-key\",\"camera_index\":1,\"delivering\":true,")) {
+      fail("camera.synthetic.fault without the flag changed the script");
+    }
+    if (!contains(syntheticRpc(stall),
+                  "{\"stable_key\":\"camera-b-key\",\"camera_index\":1,\"delivering\":false,"
+                  "\"open_delay_ms\":0,\"open_fails\":false,\"opens\":0,\"closes\":0}")) {
+      fail("camera.synthetic.fault did not stall camera B");
+    }
+    if (!contains(syntheticRpc("{\"id\":\"x3\",\"method\":\"camera.synthetic.fault\","
+                               "\"stable_key\":\"nope\",\"open_fails\":true}"),
+                  "\"code\":\"invalid_params\"")) {
+      fail("camera.synthetic.fault accepted an unknown camera");
     }
   }
 
