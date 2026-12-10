@@ -25,7 +25,8 @@ Local commits only; nothing is pushed.
 - Worktree / branch: `continuity` worktree, `feature/continuity-test-camera`, stacked on `fix/vcam-heartbeat-frame-store`
 - Base branch: dev (197bc036 = v0.27.3-rc.30)
 - Zones touched: `apps/bridge/native/meeting-helper` (`src/capture`, `src/common`, `src/control`, `src/main.cpp`,
-  `CMakeLists.txt`, tests), `docs/bridge/features/meeting-camera-lifecycle.md`, `docs/bridge/dev/meeting-helper-dev-setup.md`.
+  `CMakeLists.txt`, tests), `docs/bridge/features/meeting-camera-lifecycle.md`, `docs/bridge/dev/meeting-helper-dev-setup.md`,
+  `docs/bridge/subsystems/output-helper.md`.
 - Audit ids: MAC-18, WIN-17, CTRL-15, PIPE-13 (test gaps) and the cluster "Stall reopen gate never fires".
 
 ## Plan
@@ -82,6 +83,9 @@ Local commits only; nothing is pushed.
 - Notes (non-blocking): defects that live only in `camera_avfoundation.mm` / `camera_mediafoundation.cpp` stay
   unpinned on real code; the copy-based pins need the fix PR to change `camera_synthetic.cpp` together with the
   backend.
+- Round 2 (nits only): the macOS paragraph of `output-helper.md` now says the stall reopen is intended and not
+  triggered today, so no sentence there states it as current fact; `output-helper.md` added to the zones touched.
+  Accepted as disclosed: the copy-only assertions in pins (3a) and (4) of `control_server_test.cpp` stay.
 - Handoff to human (if any):
 
 ## Verification
