@@ -38,9 +38,12 @@ Local commits only; nothing is pushed.
    during the wake grace (a pending camera whose session is gone keeps its watch); report events, call
    `recoverCamera` when due; write the flags. Delete the old gate.
 3. Control server: no writes of `cameraStalled`/`pipCameraStalled`; `camera.reopen` replaced by `camera.wake`
-   (arms `MeetingState::cameraStallGraceUntil`, 3 s).
-4. `camera_reopen_policy.h`: `CameraReopenJobs` (schedule, takeDue, finishAttempt, control hold and join, end on
-   commit, keepOnly for a set, pending opens) and `cameraReopenJobObsolete`. macOS backend uses it.
+   (arms `MeetingState::cameraStallGraceUntil`, 3 s). `camera.start` judges the stall flag only for a program
+   camera a control call opened at least one stall window ago (`MeetingState::programCameraOpenedAt`).
+4. `camera_reopen_policy.h`: `CameraReopenJobs` (schedule, takeDue, finishAttempt, control holds per device or
+   for the whole set and join, end on commit, `endUnrequested` for a camera set, pending opens) and
+   `cameraReopenJobObsolete`. macOS backend uses it: `start` holds its device, `startSet` and `reopen` hold
+   every device; `reopen` reads the open set after the join and ends no job.
 5. Options `--stall-recovery 0|1` (default on, off on Windows); bridge `resolveMeetingHelperStallRecoveryArgs`.
 6. Bridge route `POST /meeting/camera/wake`, client `cameraWake`, Electron hook; route and RPC `camera.reopen`
    removed (the hook was the only caller).
@@ -57,20 +60,29 @@ Local commits only; nothing is pushed.
    `ticks_without_camera_layer` 0; recovery off: no reopen; `camera.wake` delays the stall report by 3 s; a
    `camera.start` that leaves the camera frozen keeps the flag.
 3. `control_server_test`: `camera.wake` touches no backend call or session and arms the grace;
-   `camera.reopen` answers `unknown_method`.
+   `camera.reopen` answers `unknown_method`; a `camera.start` right after the restart of a stalled camera does
+   not restart it again, one stall window later it does.
 4. `camera_reopen_policy_test`: one job per device, backoff 0.5/1/2/5/5 s with the job kept after every failure,
-   one attempt at a time, no attempt during a control call, join, end on commit, keepOnly, wake, obsolete job.
+   one attempt at a time, no attempt during a camera set, a call on one device neither waits for nor stops
+   another device's attempt, a call on the attempting device and a set join it, a held device's job waits, end
+   on commit, a set ends the jobs of present unrequested devices and keeps an unplugged device's job, wake,
+   obsolete job.
 5. `options_test`: platform default and 0|1 override. Jest: env forwarding, the wake route (no reopen route), the
    Electron hook posts `/meeting/camera/wake`.
 6. Each behaviour change fails its test without the change (mutation checks: control writer back, switch
-   ignored, pending ignored, grace ignored). Full ctest, Jest, lint, builds and release contracts pass.
+   ignored, pending ignored, grace ignored; round 2: join of any device, hold ignored, set ends unplugged jobs,
+   restart reader without the open window, open time not stamped). Full ctest, Jest, lint, builds and release
+   contracts pass.
 7. No status field removed, no relay command, capability or error code changed.
 
 ## Review
-- Round: 1/3
-- Verdict: (pending)
+- Round: 2/3
+- Verdict: round 1 had one must-fix, found by both reviewers (a re-plan and a set during an unplug ended reopen
+  jobs; a re-plan read the set before the join), and two should-fix (the backend-wide join, found by both; a
+  camera.start re-restart before the first frame). All fixed in round 2.
 - Must-fix (open):
 - Notes (non-blocking):
+  - `reopen()` reading the set after the join is compiled only (backend ordering, no test camera model).
   - macOS backend changes (`camera_avfoundation.mm`) are compiled only; no device run.
   - Windows: the wake hook no longer reopens the program camera; with stall recovery off by default there, a
     camera that stays silently dead after wake is not reopened until the user restarts it or the reader errors.
