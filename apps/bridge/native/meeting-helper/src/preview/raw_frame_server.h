@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace broadify::meeting {
@@ -23,12 +24,18 @@ namespace broadify::meeting {
  * unchanged. The 4K program reaches PreviewFrameStore already downscaled to
  * 1920x1080 (previewOutputGeometry), and main.cpp passes that geometry; a
  * larger geometry or frame arriving anyway is fitted into 1920x1080 here.
+ *
+ * A port that is still in use is tried again for a few seconds before the
+ * server gives up with `vcam_raw_bind_failed`. `onBindSettled` is called once,
+ * when the port is bound or given up: the bridge aborts an engine start on
+ * that error only if it arrives before the helper's `ready` line.
  */
 void runRawFrameServer(uint16_t port,
                        RawFrameStreamGeometry geometry,
                        PreviewFrameStore &previewFrames,
                        MeetingState &state,
-                       std::atomic<bool> &running);
+                       std::atomic<bool> &running,
+                       const std::function<void()> &onBindSettled = nullptr);
 
 std::vector<bool> reapCompletedRawFrameWorkers(
     const std::vector<bool> &workerCompleted);

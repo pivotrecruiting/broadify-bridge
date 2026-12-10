@@ -1,5 +1,7 @@
 #include "preview/raw_frame_server.h"
 
+#include "helper_common/helper_event_log.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -94,7 +96,9 @@ bool recvExact(int socketHandle, uint8_t *data, size_t size) {
   return true;
 }
 
-uint16_t reservePort() {
+// Binds an ephemeral loopback port and returns the socket; `port` is the port
+// it holds until the socket is closed.
+int bindEphemeralPort(uint16_t &port) {
   const int socketHandle = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
   if (socketHandle < 0) {
     fail("socket");
@@ -117,9 +121,24 @@ uint16_t reservePort() {
       0) {
     fail("getsockname");
   }
-  const uint16_t port = ntohs(actual.sin_port);
-  closeSocketHandle(socketHandle);
+  port = ntohs(actual.sin_port);
+  return socketHandle;
+}
+
+uint16_t reservePort() {
+  uint16_t port = 0;
+  closeSocketHandle(bindEphemeralPort(port));
   return port;
+}
+
+// A listening socket that keeps `port` busy, like a helper that is not gone
+// yet.
+int occupyEphemeralPort(uint16_t &port) {
+  const int socketHandle = bindEphemeralPort(port);
+  if (listen(socketHandle, 1) != 0) {
+    fail("listen on the occupied port");
+  }
+  return socketHandle;
 }
 
 int connectClient(uint16_t port, bool acceptsKeepAliveV2,
@@ -575,6 +594,104 @@ void assertStillProgramKeepsShortTimeoutClient() {
             << " bytes/s" << std::endl;
 }
 
+// How many of the helper events kept so far contain `needle`.
+size_t helperEventCount(const std::string &needle) {
+  size_t count = 0;
+  for (const broadify::helper::RecentHelperEvent &event :
+       broadify::helper::recentHelperEvents(0)) {
+    if (event.line.find(needle) != std::string::npos) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// A restarted helper can find the raw-frame port still held for a moment (its
+// predecessor is on its way out). The server keeps trying instead of leaving
+// the virtual camera without a stream for the whole run.
+void assertBusyPortIsRetried() {
+  broadify::helper::resetRecentHelperEventsForTesting();
+  uint16_t port = 0;
+  const int blocker = occupyEphemeralPort(port);
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    // Not armed: a client gets the short 503 answer.
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  std::atomic<bool> running{true};
+  std::atomic<int> settled{0};
+  std::thread server([&] {
+    runRawFrameServer(port, RawFrameStreamGeometry{2, 2, 30}, previewFrames,
+                      state, running, [&] { ++settled; });
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  if (settled.load() != 0) {
+    fail("a busy raw-frame port must be retried, not given up at once");
+  }
+
+  closeSocketHandle(blocker);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (settled.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (settled.load() != 1) {
+    fail("the raw-frame server must bind once the port is free");
+  }
+  // It serves now.
+  const int client = connectClient(port, true);
+  const std::string header = readHttpHeader(client);
+  closeSocketHandle(client);
+  if (header.find("HTTP/1.1 503 Service Unavailable\r\n") ==
+      std::string::npos) {
+    fail("the raw-frame server must answer after a retried bind");
+  }
+  running.store(false);
+  server.join();
+  if (helperEventCount("\"event\":\"bind_retry\"") != 1u ||
+      helperEventCount("vcam_raw_bind_failed") != 0u) {
+    fail("a retried bind is reported once and is no bind failure");
+  }
+}
+
+// The port stays busy for the whole retry window (three seconds): the server
+// gives up with vcam_raw_bind_failed and only then calls onBindSettled. The
+// helper prints "ready" after that call, and the bridge aborts an engine
+// start on the error only when it precedes "ready". `meanwhile` runs while
+// the server retries, so the test does not just wait.
+template <typename Meanwhile>
+void assertBusyPortIsGivenUp(Meanwhile meanwhile) {
+  broadify::helper::resetRecentHelperEventsForTesting();
+  uint16_t port = 0;
+  const int blocker = occupyEphemeralPort(port);
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  std::atomic<bool> running{true};
+  std::atomic<int> settled{0};
+  std::atomic<bool> failureReportedFirst{false};
+  std::thread server([&] {
+    runRawFrameServer(
+        port, RawFrameStreamGeometry{2, 2, 30}, previewFrames, state, running,
+        [&] {
+          // Both lines of the failure: the "error" event and the
+          // meeting_vcam_raw event the bridge reacts to.
+          failureReportedFirst.store(
+              helperEventCount("\"code\":\"vcam_raw_bind_failed\"") == 2u);
+          ++settled;
+        });
+  });
+  meanwhile();
+  // Returns by itself: `running` is still set.
+  server.join();
+  closeSocketHandle(blocker);
+  if (settled.load() != 1 || !failureReportedFirst.load()) {
+    fail("a port that stays busy must be reported as vcam_raw_bind_failed "
+         "before the bind is settled");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -722,7 +839,8 @@ int main() {
 
   assertPortraitProgramIsPillarboxed();
   assertUhdProgramIsFitted();
-  assertStillProgramKeepsShortTimeoutClient();
+  assertBusyPortIsRetried();
+  assertBusyPortIsGivenUp(assertStillProgramKeepsShortTimeoutClient);
 
 #if defined(_WIN32)
   WSACleanup();

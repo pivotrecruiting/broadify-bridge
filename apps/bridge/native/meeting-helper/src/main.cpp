@@ -846,7 +846,10 @@ int main(int argc, char **argv) {
   // advertises and delivers the 16:9 virtual-camera geometry derived from it
   // (vcamOutputGeometry).
   const RawFrameStreamGeometry vcamGeometry{previewGeometry.width, previewGeometry.height, previewFps};
-  std::thread vcamRaw(runRawFrameServer, options.vcamFramePort, vcamGeometry, std::ref(previewFrames), std::ref(state), std::ref(g_running));
+  std::promise<void> vcamRawBindSettled;
+  std::future<void> vcamRawBindSettledFuture = vcamRawBindSettled.get_future();
+  std::thread vcamRaw(runRawFrameServer, options.vcamFramePort, vcamGeometry, std::ref(previewFrames), std::ref(state), std::ref(g_running),
+                      [&vcamRawBindSettled]() { vcamRawBindSettled.set_value(); });
   std::thread vcamShmLifecycle([&options, &state, &vcamShm
 #if defined(_WIN32)
                                 , &vcamShmPublisher
@@ -995,6 +998,11 @@ int main(int argc, char **argv) {
       &programStream);
 
   controlListeningFuture.wait();
+  // "ready" comes after the raw-frame port is bound or given up (a busy port
+  // is retried for a few seconds): the bridge aborts the engine start on
+  // vcam_raw_bind_failed only when that event precedes "ready". The control
+  // server answers meanwhile.
+  vcamRawBindSettledFuture.wait();
 
   std::ostringstream ready;
   ready << "{\"type\":\"ready\",\"framebus\":\"" << jsonEscape(options.framebusName)
