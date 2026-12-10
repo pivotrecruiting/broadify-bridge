@@ -16,7 +16,7 @@ const {
 } = require("./measure-meeting-continuity.cjs");
 
 const repoRoot = path.join(__dirname, "..");
-const KEY_A = "0x1420000046d0825";
+const KEY_A = "usb-camera-key";
 const KEY_B = "builtin-camera-key";
 
 const exits = (overrides = {}) => ({
