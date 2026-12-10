@@ -84,6 +84,10 @@ Backoff 0,5 s / 1 s / 2 s / danach 5 s, unbegrenzt solange die Kamera laufen sol
    loest aus, `shouldReopenStalledCamera`) ruft `recoverCamera` fuer die Programmkamera;
    die PiP-Kamera hat unter macOS ihren eigenen Watchdog (`camera_stalled` mit
    `role: "pip"`, `state.get.pip_camera_stalled`, `camera_recovered` mit `role: "pip"`).
+   **Heute greift das nicht** (Audit MAC-4): die Schleife fragt das Tor bei jedem
+   Takt, jeder Takt ohne neues Fenster setzt den Zaehler zurueck, das zweite Fenster
+   wird nie erreicht. Es kommt nur `camera_stalled`, kein `recoverCamera`. Festgehalten
+   in `frame_pipeline_stall_test` und `frame_pipeline_loop_test` (Abschnitt "Test-Kamera").
 
 Jeder Versuch schliesst zuerst die tote Session desselben Geraets, oeffnet eine neue,
 wartet auf das erste Bild und uebernimmt sie dann; eine Programmkamera folgt dem
@@ -132,6 +136,46 @@ Ein neuer Aufruf macht aeltere Programm-Entscheidungen ungueltig
 (`RESTORABLE_CAMERA_METHODS_CLEARED_BY`): `cameraStart` loescht `cameraSelect` und
 `cameraProgramSelect`; `cameraOpenSet` loescht zusaetzlich `cameraStart`; `cameraSelect` und
 `cameraProgramSelect` ersetzen einander; `camera.stop` loescht alles.
+
+## Test-Kamera (ctest und `--synthetic-cameras`)
+
+Eine einzige skriptbare `CameraSource` ohne Geraet: `capture/camera_synthetic.h`.
+ctest nutzt sie (`control_server_test`, `program_stream_rpc_test`,
+`frame_pipeline_loop_test`, eigener Test `camera_synthetic_test`); der Helper nimmt
+sie mit `--synthetic-cameras` (siehe `docs/bridge/dev/meeting-helper-dev-setup.md`).
+
+Sie folgt den macOS-Regeln ueber dieselben reinen Planer: Sessions unter dem Index,
+unter dem sie geoeffnet wurden; additiver Satz (`planCameraSet`); warmer Wechsel
+(`decideWarmStart`); `reopen()` als Satz in der neuen Groesse; ein gescheiterter Satz
+schliesst die Kameras, die er loslassen soll. Skriptbar je Kamera: Bilder ja/nein
+(Haenger), langsames Oeffnen, Fehlschlag beim Oeffnen (immer oder nur bei einer
+Breite), gemeldetes Format, Listenreihenfolge (Umsortieren, Abziehen, Anstecken).
+Sie zaehlt Aufrufe und geoeffnete/geschlossene Sessions je Kamera und meldet je
+Session Bildzahl und Bildalter.
+
+Nicht nachgebildet: Wiederoeffnen im Hintergrund mit Backoff (`recoverCamera` oeffnet
+sofort neu), noch startende Sessions (`pending`), das 20-s-Limit, Mikrofone und jede
+Media-Foundation-Regel (Windows schliesst heute bei jedem Start alle Kameras). Der
+Code in `camera_avfoundation.mm` und `camera_mediafoundation.cpp` laeuft in keinem
+Test; die CI kompiliert ihn nur.
+
+`frame_pipeline_loop_test` faehrt die echte Programmschleife (`runFramePipeline`) auf
+einem Thread mit der Test-Kamera, der Stub-Bildschirmquelle und dem Stub-Recorder,
+gesteuert ueber `handleRpc`, ohne Port und ohne Geraet, CPU-Compositor, etwa 4 s.
+
+### Festgehaltene Fehler (heutiges Verhalten)
+
+Diese Tests pruefen das heutige, falsche Verhalten ausdruecklich. Das Fix-Paket dreht
+den jeweiligen Test um.
+
+| Befund | Heute | Test |
+|---|---|---|
+| MAC-4, WIN-V1, CTRL-3, PIPE-1 | Haengende Kamera wird nie neu geoeffnet (25/30/50/60 Bilder/s) | `frame_pipeline_stall_test`, `frame_pipeline_loop_test` |
+| MAC-V6, CTRL-V2, S-MULTI-4 | Wiederholtes `open_set` nach einem Schnitt schneidet zur ersten Kamera zurueck | `control_server_test` |
+| CTRL-10, MAC-V3 | Gescheitertes `open_set` schliesst die laufende Kamera bzw. meldet sie als aus | `control_server_test` |
+| CTRL-12, MAC-2 | Nach Umsortieren der Liste trifft ein Schnitt per stable key die andere Kamera | `control_server_test` |
+| S-KEYER-2, S-KEYER-5, CTRL-5 | `keyer.configure` und `camera.rotation.set` oeffnen die Kamera neu | `control_server_test` |
+| CTRL-V1, MGR-2, MAC-V4, CTRL-4 | `camera.reopen` erreicht das Backend trotz frischer Bilder und oeffnet bei geaendertem Plan neu | `control_server_test` |
 
 ## Grenzen
 
