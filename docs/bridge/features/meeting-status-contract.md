@@ -88,7 +88,8 @@ Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
     "pip_camera_index": null, // number|null, required, seit Bestand
     "pip_camera_stalled": false, // boolean, optional fuer aeltere Clients, seit ADR-0012 (macOS-PiP-Watchdog)
     "active_camera_stable_key": "0x1420000046d0825", // string|null, optional fuer aeltere Clients, seit ADR-0012
-    "cameras_open": [ { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false } ], // array, optional fuer aeltere Clients, seit ADR-0012 ([] unter Windows)
+    "cameras_open": [ { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false } ], // array, optional fuer aeltere Clients, seit ADR-0012 ([] unter Windows); frames und last_frame_age_ms volatil
+    "continuity": { "camera_sessions": { "0x1420000046d0825": { "session_token": "9f2c41ab-3", "opens": 2, "closes": 1 } }, "program_camera": { "current_ms": 31, "max_ms": 1820, "max_10s_ms": 40, "stale_total_ms": 1570 }, "vcam_raw_connects": 1, "ticks_without_camera_layer": 0 }, // object, optional fuer aeltere Clients, seit Dez 2026, volatil; siehe Kontinuitaets-Zaehler
     "auto_director_enabled": false, // boolean, required, seit Bestand
     "keyer_enabled": true, // boolean, required, seit Bestand
     "pipeline_mode": "live", // string, required, seit Bestand
@@ -295,7 +296,8 @@ Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
     "width": 1080, // number, required wenn vorhanden
     "height": 1920, // number, required wenn vorhanden
     "fps": 30 // number, required wenn vorhanden
-  }
+  },
+  "continuity": { "helper_process": { "starts": 1, "exits": { "stopped": 0, "crashed": 0, "control_channel_lost": 0, "start_failed": 0 } } } // object, optional fuer aeltere Clients, seit Dez 2026, volatil; siehe Kontinuitaets-Zaehler
 }
 ```
 
@@ -518,6 +520,53 @@ Kontrakt:
   (stdout nicht verbunden); die Bridge verarbeitet sie beim Poll und reicht
   sie nicht an Clients weiter. Clients lesen die daraus folgenden
   Status-Pushes und `meeting_error`-Events.
+
+#### Kontinuitaets-Zaehler (`engine.continuity`, `continuity`)
+
+Diese Zahlen zeigen, ob Kameras offen blieben und das Programm ein frisches
+Kamerabild hatte. Alle Zaehler steigen nur. Lesen setzt nichts zurueck, beliebig
+viele Leser sehen dieselben Werte. Beide Objekte sind volatil: allein loesen sie
+keinen Status-Push aus (siehe Publish-Kadenz). Aeltere Helper und Bridges liefern
+sie nicht.
+
+`engine.continuity` kommt vom Helper (`state.get`) und zaehlt ab dessen Start:
+
+- `camera_sessions`: je Kamera (stable key) `session_token`, `opens` und
+  `closes`. Eine Sitzung zaehlt, solange das Backend sie haelt; `opens - closes`
+  ist die Zahl der gehaltenen Sitzungen. `session_token` wechselt mit jeder neuen
+  Sitzung, auch ueber einen Helper-Neustart hinweg. Der Eintrag bleibt nach dem
+  Schliessen. macOS zaehlt jede registrierte Sitzung, auch eine, die noch startet;
+  Windows jede, die es in seinen Satz uebernimmt. Die Test-Kamera zaehlt wie macOS.
+- `program_camera`: Alter des Kamerabilds, das das Programm zeigt. `current_ms`
+  gilt beim Lesen und ist `null` ohne Kamerabild. `max_ms` (seit Helper-Start),
+  `max_10s_ms` (letzte 10 s) und `stale_total_ms` (Summe der Zeit, in der das
+  gezeigte Bild aelter als 250 ms war) gelten zum letzten Programm-Takt. Die Werte
+  folgen dem Bild auf Sendung: ein Neuoeffnen oder ein Schnitt setzt nichts
+  zurueck. Ohne Kamerabild waechst `stale_total_ms` nicht; dann zaehlt
+  `ticks_without_camera_layer`.
+- `vcam_raw_connects`: Clients der virtuellen Kamera, die den Rohbild-Strom
+  bekommen haben (nach dem Strom-Kopf). Eine 503-Antwort zaehlt nicht, Leser des
+  Windows-Shared-Memory auch nicht.
+- `ticks_without_camera_layer`: Programm-Takte ohne Kamerabild, solange eine
+  Kamera gewuenscht und die Kamera-Ebene an ist. Gewuenscht ist eine Kamera ab
+  dem ersten Takt, in dem eine lief, bis `camera.stop`.
+
+Top-level `continuity` kommt von der Bridge und zaehlt ab dem Bridge-Start. Es
+steht in jedem Snapshot, auch ohne laufenden Helper:
+
+- `helper_process.starts`: gestartete Helper-Prozesse, Neustarts nach einem
+  Absturz eingeschlossen.
+- `helper_process.exits`: beendete Helper-Prozesse nach Grund. `stopped`: Stopp
+  oder Bridge-Ende, auch wenn das Ende erst nach `stop()` eintrifft. `crashed`:
+  von selbst, waehrend er lief. `control_channel_lost`: von der Bridge beendet,
+  weil der Steuerkanal weg war. `start_failed`: vor "laeuft" beendet.
+
+Lokale Diagnose: `GET /meeting/continuity` (nur lokal oder mit Token, wie
+`/meeting/camera/reopen`) antwortet mit dem Bridge-Objekt und `helper`: einem
+frischen `state.get`-Wert von `engine.continuity`. `helper` ist `null` ohne
+laufenden Helper, bei einem aelteren Helper und bei einem Lesefehler; dann steht
+der Grund in `helper_error`. Ein Lesefehler zaehlt nicht gegen den Steuerkanal.
+Die Route gehoert nicht zum Relay-Vertrag.
 
 #### Programmformate und Aufnahme-Faehigkeiten (ADR-0010)
 
@@ -801,7 +850,8 @@ bleibt die Form gleich, aber Engine-nahe Objekte koennen leer sein:
   "call": { "active": false, "call_id": null }, // object, required
   "content_source": { "video": null, "browser": null }, // object, required in Stage 2
   "camera_permission_status": null, // string|null, required in Stage 2
-  "program_format": null // object|null, wie manager.program_format, seit Hochformat (ADR-0007)
+  "program_format": null, // object|null, wie manager.program_format, seit Hochformat (ADR-0007)
+  "continuity": { "helper_process": { "starts": 1, "exits": { "stopped": 1, "crashed": 0, "control_channel_lost": 0, "start_failed": 0 } } } // object, optional fuer aeltere Clients, seit Dez 2026, volatil; auch ohne laufenden Helper
 }
 ```
 
@@ -856,9 +906,18 @@ Relay-Event wird:
 Volatile Keys auf beliebiger Tiefe sind `rendered_frames`, `reused_frames`,
 `published_preview_frames`, `written_framebus_frames`, `inference_ms`,
 `elapsed_seconds`, `video_frames`, `audio_samples_written`,
-`audio_samples_dropped`, `updated_at`, `captured_frames`, `program_dirty` und
-`graphics_dirty`; zusaetzlich wird `keyer.status.metrics` aus der stabilen
-Projektion entfernt.
+`audio_samples_dropped`, `updated_at`, `captured_frames`, `program_dirty`,
+`graphics_dirty`, `frames` und `last_frame_age_ms` (`engine.cameras_open`),
+`helper_events` und `continuity`; zusaetzlich wird `keyer.status.metrics` aus der
+stabilen Projektion entfernt. Bis Dez 2026 fehlten `frames`, `last_frame_age_ms`
+und `helper_events`: unter macOS mit offener Kamera und unter Windows immer ging
+jeder Poll als Event hinaus.
+
+Die 6000 ms sind ein Vertrag mit der WebApp. `lib/meeting/meeting-status-liveness.ts`
+spiegelt den Wert (`MEETING_STATUS_PUBLISH_INTERVAL_MS`), liest nach 12 s ohne
+Status den Stand neu und baut nach 24 s den Socket neu auf. Ein Test in
+`status-publish-policy.test.ts` haelt den Wert fest. Er darf nur zusammen mit der
+WebApp steigen.
 
 `requestStatusPublish(reason)` sammelt Forced-Reasons in einem festen
 `STATUS_PUBLISH_COALESCE_MS` = 120-ms-Fenster. Reasons werden per `+`
