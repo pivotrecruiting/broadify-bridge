@@ -461,12 +461,21 @@ void streamFrames(int client,
   }
 }
 
+// Closes the client socket on every way out of handleClient. The disarmed
+// (503) answer used to return without closing it: one leaked descriptor per
+// retry of a virtual-camera client while the output is switched off.
+struct ClientSocketCloser {
+  int socketHandle;
+  ~ClientSocketCloser() { closeSocketHandle(socketHandle); }
+};
+
 void handleClient(int client,
                   uint16_t port,
                   RawFrameStreamGeometry geometry,
                   PreviewFrameStore &previewFrames,
                   MeetingState &state,
                   std::atomic<bool> &running) {
+  const ClientSocketCloser closeOnExit{client};
   configureClientSocket(client);
   const std::string request = readRequest(client);
   if (request.find("GET /stream.rgba ") != std::string::npos) {
@@ -498,7 +507,6 @@ void handleClient(int client,
         "Connection: close\r\n\r\n";
     (void)sendAll(client, response.c_str(), response.size());
   }
-  closeSocketHandle(client);
 }
 
 }  // namespace

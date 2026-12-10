@@ -301,6 +301,11 @@ void assertDisarmedHandshake(uint16_t port, MeetingState &state) {
   }
   const int client = connectClient(port, true);
   const std::string header = readHttpHeader(client);
+  // The server has to close its end after the answer: a client retries every
+  // few seconds while the output is off, and each retry would otherwise leak
+  // a descriptor in the helper. A timeout here (-1) is that leak.
+  char byte = 0;
+  const int afterAnswer = recv(client, &byte, 1, 0);
   closeSocketHandle(client);
   if (header.find("HTTP/1.1 503 Service Unavailable\r\n") ==
       std::string::npos) {
@@ -308,6 +313,9 @@ void assertDisarmedHandshake(uint16_t port, MeetingState &state) {
   }
   if (header.find("X-Broadify-Stream: disarmed\r\n") == std::string::npos) {
     fail("disarmed stream must advertise disarmed status");
+  }
+  if (afterAnswer != 0) {
+    fail("disarmed stream must close the connection after the 503 answer");
   }
   {
     std::lock_guard<std::mutex> lock(state.mutex);
