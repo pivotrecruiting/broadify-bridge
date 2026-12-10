@@ -61,13 +61,18 @@ Local commits only; nothing is pushed.
    segment that cannot be created is reported exactly once as a helper error event, `framebus_running` is false
    again, the picture keeps running. Both fail on the previous loop.
 5. `framebus_writer_test`: POSIX takes a held name over, Windows refuses it; a closed writer frees the name.
+   The second open asks for a smaller segment than the held one, so on Windows only the existing-mapping check
+   refuses it (a larger view already failed in `MapViewOfFile` before the change).
 6. All repository checks pass (lint, protocol, bridge build, jest, release contracts, meeting-helper and
    pgm-helper ctest).
 
 ## Review
-- Round: 1/3
-- Verdict: PASS (self-review)
+- Round: 2/3
+- Verdict: PASS (after review round 2)
 - Must-fix (open): none
+- Fixed in round 2: the Windows branch of `framebus_writer_test` also passed on the old writer, because its
+  second open asked for a larger segment and the old code failed in `MapViewOfFile`. It now asks for a smaller
+  one, which the old code silently re-initialised.
 - Notes (non-blocking): a tab that vanishes without a close keeps its slot until the ICE consent expires
   (30 s), as before; the Windows writer branch is compiled only by CI.
 - Handoff to human (if any): device test of the live tile (reload, second device at the cap).
