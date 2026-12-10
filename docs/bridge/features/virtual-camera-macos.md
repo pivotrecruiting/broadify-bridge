@@ -13,6 +13,46 @@ Endnutzer- und Support-Dokumentation für die macOS-Virtual-Camera. Entwickler-D
 - Läuft das Meeting-Programm im Hochformat (z. B. 1080×1920, ADR-0007), bleibt die Kamera bei `1920x1080`: der Meeting-Helper setzt das Hochkant-Bild mittig mit schwarzen Balken links und rechts ein. Die Erweiterung selbst ist unverändert.
 - Läuft das Meeting-Programm in 4K (3840×2160, nur ohne Keying, ADR-0010 Nachtrag „4K nur ohne Keying, macOS"), bleibt die Kamera ebenfalls bei `1920x1080`: die Programmschleife rechnet das Bild einmal exakt 2:1 herunter, bevor es in den Vorschau-Speicher geht, und der Rohbild-Strom meldet im Handshake `1920x1080`. Teams und Zoom sehen also dasselbe wie bei einem 1080p-Programm; die Aufnahme hat die volle Größe. Die Erweiterung ist unverändert.
 
+## Rohbild-Strom: Takt, Port und Bildspeicher
+
+Die Kamera-Erweiterung holt das Programmbild über einen lokalen TCP-Strom vom Meeting-Helper (`GET /stream.rgba` auf dem Frame-Port). Drei Regeln halten das Bild in Teams und Zoom stabil. Die Erweiterung selbst ist dafür unverändert, es ist kein Update der Systemerweiterung nötig.
+
+### Takt bei stehendem Bild: 250 ms
+
+- Die installierte Erweiterung wartet beim Lesen höchstens 1 s. Kommt in dieser Zeit nichts, beendet sie die Verbindung, verwirft ihr Bild und zeigt die graue Karte „kein Signal".
+- Ändert sich das Programm nicht (Kamera aus, stehende Folie, hängende Kamera), schickt der Helper das letzte Bild deshalb erneut. Bisher alle 1000 ms. Das war genau die Wartezeit der Erweiterung: ein Rennen ohne Reserve. Bei stehendem Bild konnte die graue Karte aufblitzen.
+- Jetzt alle 250 ms (`kRawFrameHeartbeatInterval` in `apps/bridge/native/meeting-helper/src/preview/raw_frame_server.cpp`). Das sind vier Sendungen je Wartezeit.
+- Kosten: Die Erweiterung spricht Protokoll v1 und bekommt jedes Mal das ganze Bild. Bei `1920x1080` sind das 8 294 432 Byte je Sendung, also rund 33,2 MB/s über Loopback je verbundenem Client, solange das Bild steht (vorher rund 8,3 MB/s). Läuft das Programm, ändert sich nichts: dann geht ohnehin jedes Bild raus, rund 249 MB/s bei 30 fps.
+- Das Keep-alive ohne Bilddaten (40 Byte, Protokoll v2, Anfrage-Header `X-Broadify-Accepts: keepalive-v2`) bleibt, wie es war: nur für Clients, die es anfragen, und nur solange noch kein Bild da ist. Die macOS-Erweiterung fragt es nicht an.
+- Grenzen:
+  - Ist der Helper beendet (Neustart, Absturz), zeigt die Erweiterung weiter sofort die graue Karte, bis der Strom wieder da ist.
+  - Kann der Helper selbst länger als etwa 750 ms nichts senden (sein Sende-Thread wartet auf eine Sperre), läuft die Wartezeit der Erweiterung trotzdem ab.
+  - Ein v1-Client bekommt nichts, solange es noch gar kein Bild gibt.
+  - Das Halten des letzten Bilds in der Erweiterung kommt erst mit einem Update der Erweiterung.
+
+### Frame-Port: belegt heißt erst einmal warten
+
+- Nach einem Neustart kann der Vorgänger den Port noch einen Moment halten. Bisher gab der Helper nach einem Versuch auf. Die Engine lief dann, die Kamera blieb den ganzen Lauf grau.
+- Jetzt versucht er es 3 s lang alle 100 ms. Der erste Fehlversuch steht einmal als `meeting_vcam_raw` mit `event:"bind_retry"` in den Helper-Events. Erst danach meldet er `vcam_raw_bind_failed`.
+- Die `ready`-Zeile des Helpers kommt erst, wenn der Port gebunden oder aufgegeben ist. Die Bridge bricht einen Engine-Start mit `vcam_raw_bind_failed` nur ab, wenn der Fehler vor `ready` kommt (Start ohne LaunchServices: Windows, Entwicklung). Der Steuerkanal antwortet in dieser Zeit schon.
+- Unverändert: Startet die Bridge den Helper über LaunchServices (ausgelieferte macOS-App), bricht ein endgültig belegter Port den Start nicht ab. Die Engine läuft dann ohne Rohbild-Strom, die Bridge meldet den Fehler `vcam_raw_bind_failed`.
+- Ist die virtuelle Kamera in broadify aus, beantwortet der Helper Verbindungsversuche mit `503` (`X-Broadify-Stream: disarmed`) und schließt die Verbindung. Vorher blieb sie im Helper offen: eine je Versuch, alle paar Sekunden, solange Teams oder Zoom die Kamera offen hatten.
+
+### Bildspeicher: das aktuelle Bild oder keines
+
+Virtuelle Kamera, Live-Kachel (WebRTC) und MJPEG-Vorschau lesen denselben Bildspeicher (`PreviewFrameStore`). Er hält das zuletzt gerechnete Programmbild oder nichts. Ein Client, der sich später verbindet, bekommt nie ein Bild, das das Programm schon hinter sich gelassen hat.
+
+- **Virtuelle Kamera aus** (`output.vcam.raw.stop`): Der Speicher bleibt unberührt. Die Live-Kachel verliert kein Bild. Vorher wurde er für alle geleert.
+- **Kamera aus** (`camera.stop`): Das Bild mit der Kamera wird sofort aus dem Speicher genommen. Datenschutz geht hier vor Durchgängigkeit. Die Programmschleife rechnet im nächsten Takt das Bild ohne Kamera und legt es ab, auch wenn gerade niemand verbunden ist. Wer sich später verbindet, startet mit diesem Bild. Grenze: Ein Takt, der beim Stopp schon lief, kann sein Bild noch ablegen, wenn gerade jemand mitliest. Der nächste Takt ersetzt es.
+- **Niemand liest mit** (Regel der Programmschleife, `PreviewPublishGate` in `frame_pipeline_gating.h`):
+  - Stehendes Programm (weder Kamera noch Bildschirm noch Grafik laufen): Gerechnet wird nur bei einer Änderung. Dieses Bild wird abgelegt.
+  - Laufendes Programm: Es wird nichts kopiert. Das gespeicherte Bild wäre nach einem Takt veraltet, also wird der Speicher geleert. Der nächste Client bekommt sein erstes Bild binnen eines Takts.
+- Vorher blieb das letzte Bild liegen, sobald niemand mehr mitlas. Schaltete jemand die virtuelle Kamera Minuten später wieder ein, bekam Teams zuerst dieses alte Bild mit der Person.
+- Preis dafür: Bei laufendem Programm kommt das erste Bild eines neuen Clients mit dem nächsten Takt statt sofort. Hängt die Programmschleife in diesem Moment, wartet der Client auf sie; ein altes Bild als Ersatz gibt es nicht mehr. Die MJPEG-Vorschau zeigt bis dahin ihr Platzhalterbild.
+- Bei 50 und 60 fps wird jedes zweite Bild abgelegt. Ein zurückgehaltenes Bild geht jetzt im nächsten Takt raus, auch wenn das Programm inzwischen steht. Vorher konnte das Bild ohne Kamera nach `camera.stop` bis zu 1 s auf sich warten lassen (nur mit offener Live-Kachel oder FrameBus-Ausgang).
+
+Tests: `raw_frame_server_test` (Client mit 1 s Lese-Wartezeit über 3 s stehendes Bild, `503` mit geschlossener Verbindung, belegter Port, kein altes Bild für einen späteren Client), `frame_pipeline_gating_test` (Regel der Programmschleife), `control_server_test` (beide Stopp-Wege), `preview_frame_store_test`.
+
 ## Fehlercodes (Bridge-Status `meeting_output_configure` → `data.code`)
 
 | Code | Bedeutung | Lösung |
