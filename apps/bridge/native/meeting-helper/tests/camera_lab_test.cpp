@@ -107,8 +107,8 @@ void reopenSession(SyntheticCameraSource &camera, const std::string &key, Camera
 
 // The synthetic camera with three lab scripts: a first frame that comes a
 // while after each start(), a list that changes between the lab's lookup and
-// the backend's own (a hot-plug at the wrong moment), and a backend without
-// per-camera status.
+// the backend's own (a hot-plug at the wrong moment, at start() or at
+// startSet()), and a backend without per-camera status.
 class ScriptedCamera : public SyntheticCameraSource {
  public:
   ScriptedCamera(std::vector<SyntheticCameraDevice> devices, FakeTime &time)
@@ -117,6 +117,8 @@ class ScriptedCamera : public SyntheticCameraSource {
   std::map<std::string, int64_t> firstFrameDelayMs;
   // Applied as the device order at the next start(), before it opens.
   std::vector<std::string> orderAtNextStart;
+  // The same for the next startSet().
+  std::vector<std::string> orderAtNextStartSet;
   bool hideStreamStatus = false;
 
   bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
@@ -133,6 +135,14 @@ class ScriptedCamera : public SyntheticCameraSource {
       }
     }
     return SyntheticCameraSource::start(cameraIndex, width, height, fps);
+  }
+
+  bool startSet(const std::vector<int> &cameraIndices, uint32_t width, uint32_t height,
+                uint32_t fps) override {
+    if (!orderAtNextStartSet.empty()) {
+      setDeviceOrder(std::exchange(orderAtNextStartSet, {}));
+    }
+    return SyntheticCameraSource::startSet(cameraIndices, width, height, fps);
   }
 
   std::vector<CameraStreamStatus> openCameraStatus() const override {
@@ -677,6 +687,36 @@ void testReopenDuringTheLead() {
   CHECK(contains(changes[1], "\"sessions_opened\":1,\"sessions_closed\":1,"));
 }
 
+// A camera plugged in between the lab's lookup and the backend's own takes
+// the first position: the set opens it and a, not b. The observation says
+// so for both keys.
+void testObserveChecksTheOpenedCameras() {
+  FakeTime time;
+  ScriptedCamera camera({device("a"), device("b")}, time);
+  camera.orderAtNextStartSet = {"c", "a", "b"};
+  CameraLabProbes probes;
+  std::vector<std::string> lines;
+  const auto ask = [&](const std::string &prompt) -> std::future<std::optional<std::string>> {
+    if (contains(prompt, "Press Enter to end the observation")) {
+      auto done = std::make_shared<std::promise<std::optional<std::string>>>();
+      time.at(time.ms() + 500, [done] { done->set_value(std::string()); });
+      return done->get_future();
+    }
+    return ready(std::optional<std::string>(contains(prompt, "list again") ? "n" : ""));
+  };
+  CameraLab lab(camera, probes, labIo(time, lines, ask), CameraLabMode{64, 36, 30});
+  CHECK(lab.run() == 0);
+  CHECK((camera.counters().lastStartSetIndices == std::vector<int>{0, 1}));
+  CHECK(onlyLineWith(lines, "\"error\":\"not opened\"") ==
+        "{\"type\":\"camera_lab\",\"step\":\"observe\",\"stable_key\":\"b\","
+        "\"error\":\"not opened\"}");
+  CHECK(onlyLineWith(lines, "\"error\":\"opened, not requested\"") ==
+        "{\"type\":\"camera_lab\",\"step\":\"observe\",\"stable_key\":\"c\","
+        "\"error\":\"opened, not requested\"}");
+  CHECK(field(observeSummary(lines, "b"), "frames_seen") == 0);
+  CHECK(field(observeSummary(lines, "a"), "frames_seen") > 10);
+}
+
 // A backend without per-camera status and a platform without probes: the
 // probe steps are skipped, the observation reads each camera's frames.
 void testWithoutProbesOrStreamStatus() {
@@ -739,6 +779,7 @@ int main() {
   testFormatChangeGapBeyondTheLimit();
   testFormatCallBeyondTheLimit();
   testReopenDuringTheLead();
+  testObserveChecksTheOpenedCameras();
   testWithoutProbesOrStreamStatus();
   testStartNotConfirmed();
   std::cout << "camera_lab_test passed\n";

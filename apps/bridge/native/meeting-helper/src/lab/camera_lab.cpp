@@ -512,6 +512,31 @@ void CameraLab::observe(const std::vector<CameraInfo> &measured) {
     io_.emit(line.str());
     return;
   }
+  // The devices that stream, where the backend names them (as open() does):
+  // the list can change between the lab's lookup and the backend's own.
+  std::vector<std::string> streaming;
+  for (const CameraStreamStatus &stream : camera_.openCameraStatus()) {
+    if (std::find(streaming.begin(), streaming.end(), stream.stableKey) == streaming.end()) {
+      streaming.push_back(stream.stableKey);
+    }
+  }
+  if (!streaming.empty()) {
+    const auto mismatch = [this](const std::string &stableKey, const char *error) {
+      std::ostringstream line = beginLine("observe");
+      line << ",\"stable_key\":" << quoted(stableKey) << ",\"error\":\"" << error << "\"}";
+      io_.emit(line.str());
+    };
+    for (const CameraInfo &camera : cameras) {
+      if (std::find(streaming.begin(), streaming.end(), camera.stableKey) == streaming.end()) {
+        mismatch(camera.stableKey, "not opened");
+      }
+    }
+    for (const std::string &stableKey : streaming) {
+      if (positionOf(cameras, stableKey) < 0) {
+        mismatch(stableKey, "opened, not requested");
+      }
+    }
+  }
   const TimePoint openedAt = io_.now();
   std::map<std::string, uint64_t> latest = latestFrameTimes(cameras);
   while (latest.size() < cameras.size() && io_.now() < openedAt + kFirstFrameTimeout) {
