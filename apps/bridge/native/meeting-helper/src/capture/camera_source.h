@@ -1,5 +1,7 @@
 #pragma once
 
+#include "capture/camera_session_ledger.h"
+
 #include <cstdint>
 #include <chrono>
 #include <map>
@@ -223,6 +225,25 @@ class CameraSource {
   // microphone, keyed by camera index. Empty when audio capture is unsupported.
   // The auto-director cuts the program to the loudest speaker.
   virtual std::map<int, float> cameraAudioLevels() const { return {}; }
+
+  // --- Continuity (state.get continuity.camera_sessions) --------------------
+  // Capture sessions per device since the helper started.
+  std::map<std::string, CameraSessionCounts> cameraSessions() const {
+    return sessionLedger_.snapshot();
+  }
+
+ protected:
+  // A backend calls these when it takes hold of a capture session for a
+  // device and when it lets the session go (camera_session_ledger.h).
+  void noteCameraSessionOpened(const std::string &stableKey) {
+    sessionLedger_.noteOpened(stableKey);
+  }
+  void noteCameraSessionClosed(const std::string &stableKey) {
+    sessionLedger_.noteClosed(stableKey);
+  }
+
+ private:
+  CameraSessionLedger sessionLedger_;
 };
 
 std::unique_ptr<CameraSource> createCameraSource();

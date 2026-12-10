@@ -1027,6 +1027,9 @@ class MediaFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       sessions_ = std::move(opened);
+      for (const auto &entry : sessions_) {
+        noteCameraSessionOpened(entry.second->cameraId());
+      }
       programIndex_ = sessions_.count(cameraIndices.front())
                           ? cameraIndices.front()
                           : sessions_.begin()->first;
@@ -1093,6 +1096,7 @@ class MediaFoundationCameraSource final : public CameraSource {
     std::cout << "{\"type\":\"camera_close\"}" << std::endl;
     for (auto &entry : sessions) {
       if (entry.second) {
+        noteCameraSessionClosed(entry.second->cameraId());
         entry.second->stop();  // outside the lock: joins the capture thread.
       }
     }
@@ -1322,6 +1326,7 @@ class MediaFoundationCameraSource final : public CameraSource {
               oldSession = std::move(old->second);
             }
             sessions_[cameraIndex] = std::move(session);
+            noteCameraSessionOpened(cameraId);
             programIndex_ = commit.newProgramIndex;
             if (commit.becomesProgram) {
               programCameraId_ = cameraId;
@@ -1330,6 +1335,12 @@ class MediaFoundationCameraSource final : public CameraSource {
             lastError_.clear();
             stickyError_.clear();
             stickyErrorAtMs_ = 0;
+          }
+          if (oldSession) {
+            noteCameraSessionClosed(oldSession->cameraId());
+          }
+          if (staleSession) {
+            noteCameraSessionClosed(staleSession->cameraId());
           }
           oldSession.reset();
           staleSession.reset();
