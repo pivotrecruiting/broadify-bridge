@@ -143,6 +143,7 @@ endif()
 if(APPLE)
   enable_language(OBJCXX)
   list(APPEND MEETING_HELPER_SOURCES
+    src/capture/avfoundation_capture_format.mm
     src/capture/camera_avfoundation.mm
     src/capture/screen_capture_sck.mm
     src/compose/metal_compositor.mm
@@ -169,6 +170,9 @@ if(APPLE)
     COMPILE_FLAGS "-fobjc-arc"
   )
   set_source_files_properties(src/recorder/recorder_video_worker.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+  )
+  set_source_files_properties(src/capture/avfoundation_capture_format.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
   )
   set_source_files_properties(src/capture/camera_avfoundation.mm PROPERTIES
@@ -801,7 +805,7 @@ if(MEETING_HELPER_BUILD_TESTS)
   # forced so the run is the same with and without a GPU.
   set(FRAME_PIPELINE_LOOP_TEST_SOURCES ${MEETING_HELPER_SOURCES})
   list(FILTER FRAME_PIPELINE_LOOP_TEST_SOURCES EXCLUDE REGEX
-    "^src/(main\\.cpp|live/|macos/|recorder/|capture/(camera_(avfoundation|mediafoundation|stub)|screen_capture_(sck|wgc))\\.)"
+    "^src/(main\\.cpp|live/|macos/|recorder/|capture/(avfoundation_capture_format|camera_(avfoundation|mediafoundation|stub)|screen_capture_(sck|wgc))\\.)"
   )
   list(APPEND FRAME_PIPELINE_LOOP_TEST_SOURCES
     tests/frame_pipeline_loop_test.cpp
