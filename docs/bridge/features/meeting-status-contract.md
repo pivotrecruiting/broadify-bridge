@@ -878,7 +878,7 @@ Jetzt gilt:
   "manager": { "state": "running" /* ... */ }, // aktuell, nicht aus dem letzten Snapshot
   "engine_stale": true, // der Helper wurde fuer diesen Snapshot nicht gelesen
   "engineError": "Meeting helper request timed out after 5000ms", // string, camelCase, nur bei engine_stale: true
-  "engine": { "camera_running": true /* ... */ }, // letzter gelesener Stand, hoechstens 15 s alt; sonst null
+  "engine": { "camera_running": true /* ... */ }, // letzter gelesener Stand; sonst null, siehe unten
   "framebus": {}, // letzter gelesener Stand
   "keyer": {}, // letzter gelesener Stand
   "recording": { "active": true /* ... */ }, // letzter gelesener Stand; sonst null
@@ -893,11 +893,24 @@ Jetzt gilt:
   `content_source`, `program_format`) ist Bridge-Zustand und aktuell.
 - Die Abschnitte sind die des letzten gelungenen Lesens dieses Engine-Laufs.
   Zaehler und Alter darin (`rendered_frames`, `last_frame_age_ms`,
-  `elapsed_seconds`) stehen still. Ein Befehl, der seit diesem Lesen lief, ist
-  darin noch nicht zu sehen.
-- Sie werden hoechstens 15 s gehalten (`ENGINE_STALE_MAX_AGE_MS`). Danach, und
-  solange ein Engine-Lauf noch nie gelesen wurde, sind sie leer
-  (`engine: null`, `recording: null`). `engine_stale` bleibt `true`.
+  `elapsed_seconds`) stehen still.
+- Die Bridge haelt sie nur, solange sie von keiner Aenderung weiss. Ein
+  gelungener Befehl mit Status-Push verwirft sie sofort, ein Kamera- oder
+  Bildschirm-Ereignis des Helpers auch. Scheitert das Lesen danach, ist der
+  Snapshot leer (`engine: null`, `recording: null`), `engine_stale` ist
+  `true`. Der Stand von vor einem solchen Befehl gilt so nicht als letzter
+  Stand.
+- Nicht verworfen werden sie von einem Befehl, der fehlschlaegt oder in den
+  Timeout laeuft, und von einem Befehl ohne eigenen Status-Push (z. B.
+  `meeting_camera_auto_director`).
+- Sie werden hoechstens 15 s gehalten (`ENGINE_STALE_HOLD_MS`), gezaehlt ab
+  dem ersten gescheiterten Lesen. Das Lesen wartet in derselben Schlange wie
+  die Befehle. Nach einem langen Befehl (Timeout bis 25 s) scheitert es
+  deshalb erst spaet. Der gemeldete Stand ist dann aelter als 15 s.
+- Nach den 15 s, und solange ein Engine-Lauf noch nie gelesen wurde, sind die
+  Abschnitte leer. `engine_stale` bleibt `true`. Antwortet der Helper gar
+  nicht, liegen zwischen zwei gescheiterten Snapshots rund 25 s (fuenf
+  Anfragen mit je 5 s Timeout). Dann traegt nur der erste die Abschnitte.
 - Die Grenze schuetzt Clients, die `engine_stale` nicht lesen: sie zeigen nie
   lange einen vergangenen Stand als aktuell. Nach fuenf Verbindungsfehlern in
   Folge beendet die Bridge den Helper ohnehin und startet ihn neu
@@ -913,9 +926,14 @@ Jetzt gilt:
   Snapshot den neuen Stand (`manager.state` `stopped` oder `error`,
   `engine: null`, `engine_stale: false`). Nach `engine_exited` publiziert die
   Bridge aus diesem Lauf keinen Snapshot mit `running` mehr.
-- Die REC-Anzeige des Stream Decks und der Aufnahme-Upload folgen demselben
-  Snapshot: ein Lesefehler schaltet die REC-Taste nicht mehr aus, und ein
-  Snapshot mit `engineError` gilt weiter nicht als beendete Aufnahme.
+- Unbekannt ist nicht gestoppt. Bei `engine_stale: true` bleiben die
+  REC-Taste des Stream Decks und das Session-Log, wie sie waren, auch wenn
+  der Snapshot leer ist. Erst ein gelesener Stand oder das Ende der Engine
+  (`engine_stale: false`) aendert sie. Folge: scheitert das Lesen direkt nach
+  einem gelungenen Aufnahme-Stopp, leuchtet die REC-Taste bis zum naechsten
+  gelesenen Stand weiter.
+- Der Aufnahme-Upload wertet einen Snapshot mit `engineError` weiter nicht
+  als beendete Aufnahme.
 
 ## `engine.program` Summary
 
@@ -1205,8 +1223,12 @@ Keyer-Hintergrund-IDs.
 
 - Aeltere Web-App, neue Bridge: die Web-App prueft den Status nicht gegen ein
   Schema, sie uebernimmt das Objekt und liest einzelne Felder. `engine_stale`
-  liest sie nicht. Bei einem Lesefehler sieht sie fuer hoechstens 15 s den
-  letzten Stand statt `engine: null`; danach `engine: null` wie bisher.
+  liest sie nicht. Bei einem Lesefehler sieht sie den letzten Stand statt
+  `engine: null`, hoechstens 15 s ab dem ersten Lesefehler; danach
+  `engine: null` wie bisher. Sie spiegelt `engine.program` in ihre Schalter.
+  Darum meldet die Bridge nach einem gelungenen Befehl mit Status-Push nicht
+  den Stand davor: scheitert das Lesen dann, sieht die Web-App `engine: null`
+  wie bisher.
 - Neue Web-App, aeltere Bridge: das Feld fehlt. `engine: null` bei
   `manager.state: "running"` mit `engineError` ist dort derselbe Fall
   ("unbekannt").

@@ -293,9 +293,11 @@ das Feld. Details und Grenze:
 Jeder Meeting-Status trägt seit Dez 2026 `engine_stale` (boolean, additiv).
 `true` heißt: Die Engine läuft, aber der Helper ließ sich für diesen Snapshot
 nicht lesen. `engine`, `framebus`, `keyer`, `recording` und `virtualCamera`
-sind dann die des letzten gelesenen Stands (höchstens 15 s alt, sonst leer),
-`engineError` nennt den Grund. Vorher meldete die Bridge in diesem Fall
-`engine: null`. `engine: null` mit `engine_stale: false` heißt: keine Engine.
+sind dann die des letzten gelesenen Stands, `engineError` nennt den Grund.
+Sie sind leer, wenn seit dem Lesen ein Befehl oder ein Helper-Ereignis den
+Zustand geändert hat, und nach 15 s ab dem ersten Lesefehler. Vorher meldete
+die Bridge in diesem Fall `engine: null`. `engine: null` mit
+`engine_stale: false` heißt: keine Engine.
 Details: [Meeting Status Contract](./meeting-status-contract.md#stand-unbekannt-engine_stale).
 
 #### meeting_media_delete
