@@ -128,9 +128,9 @@ nur `camera_stalled`. Festgehalten in `frame_pipeline_stall_test` und
 `frame_pipeline_loop_test`; siehe Abschnitt "Test-Kamera" in
 `docs/bridge/features/meeting-camera-lifecycle.md`.
 
-Unter macOS (ADR-0012) laeuft derselbe Bildstand-Reopen ueber `recoverCamera`:
-die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
-mit denselben Backoff-Stufen neu, ebenso nach
+Unter macOS (ADR-0012) soll derselbe Bildstand-Reopen ueber `recoverCamera`
+laufen (heute nicht ausgeloest, s. o.). Die AVFoundation-Aufnahme oeffnet eine
+Kamera ueber ihre `uniqueID` mit denselben Backoff-Stufen neu nach
 `AVCaptureSessionRuntimeErrorNotification` (`camera_runtime_error`) und nach
 dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
 wartenden Reopen). Die PiP-Kamera hat dort ihren eigenen Watchdog
