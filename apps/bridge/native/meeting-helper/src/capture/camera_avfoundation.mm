@@ -589,7 +589,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
   bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
                 uint32_t height, uint32_t fps) override {
-    return openCameraSet(cameraIndices, width, height, fps, /*endUnrequestedJobs=*/true);
+    return openCameraSet(cameraIndices, width, height, fps, CameraSetCall::Set);
   }
 
   // Additive set (camera_set_plan.h): open streams that already run as
@@ -599,9 +599,10 @@ class AvFoundationCameraSource final : public CameraSource {
   // whose size or device changed is closed first and opened again. New
   // sessions start in parallel, so the call takes as long as the slowest
   // camera, not the sum. A camera set (startSet) ends the reopen jobs of the
-  // present devices it does not ask for; a re-plan (reopen) ends none.
+  // present devices it does not ask for; a re-plan (reopen) ends none
+  // (CameraReopenJobs::beginCameraSet).
   bool openCameraSet(const std::vector<int> &cameraIndices, uint32_t width,
-                     uint32_t height, uint32_t fps, bool endUnrequestedJobs) {
+                     uint32_t height, uint32_t fps, CameraSetCall call) {
     @autoreleasepool {
       if (cameraIndices.empty()) {
         setError("No cameras requested.");
@@ -637,13 +638,11 @@ class AvFoundationCameraSource final : public CameraSource {
       int programBefore = -1;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (endUnrequestedJobs) {
-          std::vector<std::string> presentIds;
-          for (const CameraInfo &camera : cameras) {
-            presentIds.push_back(camera.cameraId);
-          }
-          reopenJobs_.endUnrequested(requestedIds, presentIds);
+        std::vector<std::string> presentIds;
+        for (const CameraInfo &camera : cameras) {
+          presentIds.push_back(camera.cameraId);
         }
+        reopenJobs_.beginCameraSet(call, requestedIds, presentIds);
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -764,7 +763,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
       }
     }
-    return openCameraSet(indices, width, height, fps, /*endUnrequestedJobs=*/false);
+    return openCameraSet(indices, width, height, fps, CameraSetCall::Replan);
   }
 
   // Asynchronous recovery of ONE camera by its device id (stall from the

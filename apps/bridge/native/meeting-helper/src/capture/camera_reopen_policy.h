@@ -75,6 +75,12 @@ inline bool cameraReopenJobObsolete(const CameraReopenJob &job,
   return lastFrameAt > job.scheduledAt;
 }
 
+// The two control calls that open a camera set at one size: a camera set
+// (startSet: camera.open_set, a first start) and a re-plan of the open
+// cameras in another size (reopen: keyer.configure, camera.rotation.set,
+// camera.start with recapture).
+enum class CameraSetCall { Set, Replan };
+
 // What a control call holds while it opens cameras: the devices it opens
 // (start), or every device (a camera set or a re-plan, which may close or
 // reopen any open camera).
@@ -200,6 +206,18 @@ class CameraReopenJobs {
 
   // A control call committed a session for the device: its job ends.
   void end(const std::string &cameraId) { jobs_.erase(cameraId); }
+
+  // A camera set or a re-plan (`call`) opens `requested` out of the
+  // `present` devices. A set ends the jobs of the present devices it does
+  // not ask for (endUnrequested). A re-plan ends none: it asks only for the
+  // cameras that have a session, and a camera whose attempt failed has none,
+  // so it would lose its next attempt.
+  void beginCameraSet(CameraSetCall call, const std::vector<std::string> &requested,
+                      const std::vector<std::string> &present) {
+    if (call == CameraSetCall::Set) {
+      endUnrequested(requested, present);
+    }
+  }
 
   // A camera set asks for `requested` out of the `present` devices: the jobs
   // of present devices it does not ask for end, an absent device keeps its
