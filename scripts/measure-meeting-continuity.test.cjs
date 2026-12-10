@@ -243,11 +243,18 @@ test("every step has its row in the continuity contract", () => {
     ),
     "utf8",
   );
+  // Column "Test" of the contract table: | Ausloeser | Erlaubt | Beleg | Test | Stand heute |
+  const testCells = contract
+    .split("\n")
+    .filter((line) => line.startsWith("|"))
+    .map((line) => line.split("|"))
+    .filter((cells) => cells.length === 7)
+    .map((cells) => cells[4]);
   assert.equal(new Set(STEPS.map((step) => step.id)).size, STEPS.length);
   for (const step of STEPS) {
     assert.ok(
-      contract.includes(`\`${step.id}\``),
-      `${step.id} is not in the contract`,
+      testCells.some((cell) => cell.includes(`\`${step.id}\``)),
+      `${step.id} has no row in the contract table`,
     );
   }
 });
