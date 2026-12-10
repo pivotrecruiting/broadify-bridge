@@ -1,4 +1,4 @@
-import type { PgmWebrtcCloseT, PgmWebrtcOfferT } from "../pgm/pgm-command-schemas.js";
+import type { MeetingProgramOfferT, PgmWebrtcCloseT } from "../pgm/pgm-command-schemas.js";
 import { isPgmPlatformSupported, parsePgmEnv } from "../pgm/pgm-env.js";
 import { isDeadViewerState } from "../pgm/pgm-helper-manager.js";
 import { PgmSessionManager } from "../pgm/pgm-session-manager.js";
@@ -93,7 +93,8 @@ export class MeetingProgramStream {
     throw error;
   }
 
-  async offer(payload: PgmWebrtcOfferT): Promise<{ sdp: string; max_viewers: number; active_viewers: number }> {
+  /** `profile` (optional) picks the ladder tier for the viewer's path (`remote` = 720p30); default `auto` = LAN tier. */
+  async offer(payload: MeetingProgramOfferT): Promise<{ sdp: string; max_viewers: number; active_viewers: number }> {
     const env = parsePgmEnv(this.deps.env);
     const client = this.requireClient();
     if (!this.sessions.reserve(payload.session_id, payload.viewer_user_id, payload.label ?? null)) {
@@ -106,7 +107,7 @@ export class MeetingProgramStream {
       const { sdp } = await client.programViewerOffer({
         sessionId: payload.session_id,
         sdp: payload.sdp,
-        profile: "auto",
+        profile: payload.profile ?? "auto",
         iceServers: payload.ice_servers,
       });
       this.startReconcile();

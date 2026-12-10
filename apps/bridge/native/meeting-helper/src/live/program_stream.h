@@ -34,7 +34,10 @@ struct ProgramStreamConfig {
  * copied out of the store, converted to NV12 on the CPU and scaled by the
  * Media Foundation encoder's input stage; no Media Foundation call happens
  * while the store lock is held. A frame the encoder cannot take is dropped,
- * never queued. Viewer state changes are emitted as `meeting_viewer_state`
+ * never queued; an encoder that keeps refusing frames (or reports itself
+ * broken) is torn down and set up again (encode_failure_policy.h, status
+ * `encoder_restarts`, event `encoder_restarted`), with the pending keyframe
+ * request kept. Viewer state changes are emitted as `meeting_viewer_state`
  * helper events. Unsupported (stub) on platforms without the hardware
  * encoder path, i.e. Windows without the build switch: every offer fails
  * with `program_stream_unavailable`.

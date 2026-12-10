@@ -77,6 +77,17 @@ class PreviewPublishGate {
   std::chrono::steady_clock::time_point lastPublishAt_{};
 };
 
+// Heartbeat of the WebRTC program stream: while a viewer is connected the last
+// program frame is published again on the pipeline's static heartbeat (once per
+// second, kStaticHeartbeatInterval) even when the program is still (camera off,
+// static slide), so the viewer keeps receiving frames and a keyframe request
+// (PLI, new viewer) is answered within a second instead of on the next change
+// of the picture. Nothing is rendered for it: the cached frame goes out again.
+// Not for a tick that publishes anyway, never without a frame, and not for
+// MJPEG-only consumers (they poll the store themselves).
+bool shouldPublishPreviewHeartbeat(int programStreamClients, bool hasProgramFrame,
+                                   bool publishedThisTick, bool heartbeatDue);
+
 // keyer.get metrics preview_downscale_ms for this tick: the time of the
 // downscale that ran (downscaleRanMs), otherwise the last value while a
 // preview consumer is active (the gate skips ticks above 30 fps), and -1

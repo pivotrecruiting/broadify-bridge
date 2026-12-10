@@ -2,6 +2,7 @@
 
 // Both from the PGM helper's common directory (CMake target program_stream_encoder_info): one
 // implementation for the two helpers.
+#include "encode_failure_policy.h"
 #include "encoder_info_json.h"
 #include "encoder_retry_backoff.h"
 #include "live/program_frame_converter.h"
@@ -55,6 +56,8 @@ struct ProgramStream::Impl {
   // failed waits, another one (size or frame rate) is tried at once, and a set-up that works clears
   // the wait.
   pgm::EncoderRetryBackoff encoderRetry;
+  // Worker only: decides after a failed encode() whether the encoder is rebuilt (encode_failure_policy.h).
+  pgm::EncodeFailurePolicy encodeFailures;
   // Worker only: the frame taken out of the store for a converter that must not run under the store lock.
   PreviewFrame frameCopy;
 
@@ -69,6 +72,8 @@ struct ProgramStream::Impl {
   std::atomic<uint64_t> encodedFrames{0};
   std::atomic<uint64_t> droppedFrames{0};
   std::atomic<uint64_t> encodedBytes{0};
+  // Encoders torn down because encode() kept failing (status `encoder_restarts`); never reset while the stream runs.
+  std::atomic<uint64_t> encoderRestarts{0};
 
   void setConsumer(bool active) {
     if (active == consumerRegistered) {
@@ -85,6 +90,21 @@ struct ProgramStream::Impl {
   void teardownEncoderLocked() {
     encoder.reset();
     encoderConfigured = false;
+    encodeFailures.reset();
+  }
+
+  // encode() kept failing (encode_failure_policy.h): the encoder is gone for good (invalid VideoToolbox
+  // session, failed Media Foundation session) or at least not coming back by itself. Tear it down; the
+  // next frame configures a new one through ensureEncoderLocked(), which forces a keyframe. The retry
+  // pause is cleared: the failure was in encoding, not in setting up, so the set-up is tried at once.
+  void restartEncoderLocked(bool encoderBroken) {
+    const uint64_t restarts = encoderRestarts.fetch_add(1) + 1;
+    teardownEncoderLocked();
+    encoderRetry.reset();
+    keyframeWanted.store(true);
+    broadify::helper::emitHelperEvent("{\"type\":\"meeting_program_stream\",\"event\":\"encoder_restarted\",\"reason\":\"" +
+                                      std::string(encoderBroken ? "encoder_broken" : "encode_failed") +
+                                      "\",\"encoder_restarts\":" + std::to_string(restarts) + "}");
   }
 
   bool ensureEncoderLocked(uint32_t width, uint32_t height) {
@@ -182,8 +202,21 @@ struct ProgramStream::Impl {
       return;
     }
     captured.captureNs = live::monotonicNowNs();
-    if (!activeEncoder->encode(captured, keyframeWanted.exchange(false))) {
+    const bool keyframe = keyframeWanted.exchange(false);
+    if (activeEncoder->encode(captured, keyframe)) {
+      encodeFailures.onSuccess();
+    } else {
       droppedFrames.fetch_add(1);
+      if (keyframe) {
+        keyframeWanted.store(true);  // the request (PLI, new viewer) outlives the frame that failed
+      }
+      const bool broken = activeEncoder->broken();
+      if (encodeFailures.onFailure(broken)) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (encoder.get() == activeEncoder) {
+          restartEncoderLocked(broken);
+        }
+      }
     }
     converter->release(captured);
   }
@@ -320,8 +353,9 @@ std::string ProgramStream::statusJson() const {
   }
   return "{\"supported\":true,\"active\":" + std::string(viewers > 0 ? "true" : "false") + ",\"viewers\":" + std::to_string(viewers) +
          ",\"encoder\":" + encoderJson + ",\"encoded_frames\":" + std::to_string(impl_->encodedFrames.load()) +
-         ",\"dropped_frames\":" + std::to_string(impl_->droppedFrames.load()) + ",\"encoded_bytes\":" +
-         std::to_string(impl_->encodedBytes.load()) + ",\"last_error\":" + errorJson + "}";
+         ",\"dropped_frames\":" + std::to_string(impl_->droppedFrames.load()) + ",\"encoder_restarts\":" +
+         std::to_string(impl_->encoderRestarts.load()) + ",\"encoded_bytes\":" + std::to_string(impl_->encodedBytes.load()) +
+         ",\"last_error\":" + errorJson + "}";
 }
 
 }  // namespace broadify::meeting

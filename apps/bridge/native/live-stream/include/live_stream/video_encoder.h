@@ -62,6 +62,13 @@ class VideoEncoder {
   virtual void requestKeyframe() = 0;
   virtual void flush() = 0;
   virtual EncoderInfo info() const = 0;
+  /**
+   * The encoder knows it cannot encode any more (VideoToolbox: the session was
+   * invalidated, kVTInvalidSessionErr; Media Foundation: the session failed
+   * after repeated MFT errors). Every encode() fails from then on; the owner
+   * tears it down and configures a new one. False while nothing is known.
+   */
+  virtual bool broken() const { return false; }
   std::function<void(EncodedAccessUnit &&)> onAccessUnit;
 };
 

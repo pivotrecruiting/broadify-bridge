@@ -290,6 +290,26 @@ Ungültige Payload oder eine ID in falscher Form → `success: false` mit
 Command nicht und antworten `error: "Unknown command"`. Ein Rendering, das
 beim Löschen noch läuft, schreibt den Inhalt nicht zurück.
 
+#### meeting_program_offer / meeting_program_status
+Live-Vorschau des Meeting-Programms (WebRTC, Medien nie über den Relay, ADR-0004;
+Details `pgm-live-preview.md`). `meeting_program_offer` nimmt die Payload von
+`pgm_webrtc_offer` plus optional `profile: "auto" | "lan" | "remote"` (additiv,
+Standard `auto` = LAN-Stufe bis 1080p; `remote` = 720p30, ~2,5 Mbit/s für
+TURN-Pfade und dünne Uplinks). Der erste Zuschauer wählt die Stufe des
+Encoders, spätere steigen auf diesen Encoder ein. `pgm_webrtc_offer` bleibt
+strikt ohne `profile` (die Stufe des Mischer-PGM gehört zu `pgm_source_select`).
+
+`meeting_program_status.data` reicht den Helper-Status unverändert durch und
+ergänzt `enabled`, `engine_running`, `bridge_viewers`, `max_viewers`. Zur
+Diagnose eines eingefrorenen Zuschauers aus dem Web: `viewers`,
+`encoded_frames`, `dropped_frames`, `encoder_restarts` (Encoder, die der
+Helper nach fortlaufend fehlgeschlagenem `encode()` abgebaut und neu
+eingerichtet hat), `encoder` (null ohne Encoder) und `last_error`. Dieselben
+drei Zähler stehen in `pgm_status` des Mischer-PGM. Bei verbundenem Zuschauer
+liefert der Meeting-Helper auch ein stehendes Programm mindestens einmal pro
+Sekunde als Bild (Heartbeat), damit der Stall-Watchdog des Web-Viewers (~5 s)
+nicht anspringt und ein Keyframe-Wunsch (PLI) beantwortet wird.
+
 #### Entfernte Commands
 Mit dem Conference-Service wurden 2026-12 seine acht Commands entfernt:
 `conference_display_start`, `conference_display_stop`,

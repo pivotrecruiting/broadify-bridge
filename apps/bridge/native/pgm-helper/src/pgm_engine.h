@@ -4,6 +4,7 @@
 #include "audio/opus_encoder.h"
 #include "capture/frame_holder.h"
 #include "capture/video_source.h"
+#include "common/encode_failure_policy.h"
 #include "common/encoder_retry_backoff.h"
 #include "control/pgm_rpc.h"
 #include "live_stream/video_encoder.h"
@@ -62,6 +63,8 @@ class PgmEngine final : public PgmEngineApi {
   void onRecordingAccessUnit(EncodedAccessUnit &&unit);
   void housekeeping();
   bool ensureEncoderForSignalLocked(std::string &errorCode, std::string &error);
+  /** encode() kept failing: drops the preview encoder so the next frame sets up a new one (counted, event). */
+  void restartEncoderLocked(bool encoderBroken);
   void setErrorLocked(const std::string &code, const std::string &message);
   std::string signalJsonLocked() const;
   std::string stateLocked() const;
@@ -99,6 +102,10 @@ class PgmEngine final : public PgmEngineApi {
   bool encoderConfigured_ = false;
   /** Keeps a failed setup of encoder_ from being repeated on every frame. */
   EncoderRetryBackoff encoderRetry_;
+  /** Capture thread only: decides after a failed encode() of encoder_ whether it is rebuilt. */
+  EncodeFailurePolicy encodeFailures_;
+  /** Preview encoders torn down because encode() kept failing (`pgm.status` encoder_restarts). */
+  std::atomic<uint64_t> encoderRestarts_{0};
   bool audioRunning_ = false;
   std::string lastErrorCode_;
   std::string lastErrorMessage_;
