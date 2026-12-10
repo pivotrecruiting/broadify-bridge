@@ -1,84 +1,82 @@
-# Task: Live-tile viewer grace and a FrameBus that cannot stop the picture (`fix/viewer-grace-framebus`)
+# Task: Camera lab, continuity measurement script and the continuity contract (`feature/continuity-camera-lab`)
 
 ## Raw request
-Stage 1d of the camera connection cleanup ("Kleinkram"):
-- A live-tile viewer that briefly disconnects is not thrown away before the web app's own grace (8 s) ends:
-  the helper closes a disconnected viewer after a grace counted from the disconnect, not from its creation
-  (`apps/bridge/native/live-stream/src/publisher.cpp`, shared with the PGM helper).
-- A new offer from the same client replaces that client's old viewer instead of counting against the viewer
-  limit; without a client identity, the oldest disconnected viewer is replaced first.
-- The program FrameBus writer opens only while that output is on; an open failure is a helper error event and
-  the picture loop keeps running; on Windows an already existing mapping is checked.
-- Tests for both.
+Stage 0e of the camera connection cleanup ("Messwerkzeug"):
+- A standalone helper mode `--camera-lab` that works without the bridge, opens the real cameras and prints JSON
+  lines: the device list with stable keys before and after a prompt, time from open to first frame per camera, on
+  macOS the frame gap when format and frame duration change on a running session, the notifications around
+  sleep/wake, on Windows whether a second reader opens on a streaming device. Device I/O separated from the
+  measuring and reporting, which is unit-tested on the test camera. The mode must not be run here.
+- `scripts/measure-meeting-continuity.cjs`: a guided script (one Enter per step, German prompts) that reads the
+  continuity counters from the bridge's local route before and after each trigger (format switch, static picture
+  for 60 s, camera switch, keying on/off, helper kill, web reload) and writes JSON and a Markdown table into a
+  folder outside the repository. Pure parts tested with node:test.
+- `docs/bridge/features/meeting-continuity-contract.md`: one table (trigger, allowed counter deltas, where proven,
+  test id, status today).
+- `docs/bridge/architecture/adr/0013-kamera-kontinuitaet.md`: rules R1 to R10, proof method, what is deliberately
+  not done.
 
 Local commits only; nothing is pushed.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: `continuity` worktree, `fix/viewer-grace-framebus`, stacked on `fix/camera-stall-recovery`
+- Worktree / branch: `continuity` worktree, `feature/continuity-camera-lab`, stacked on `fix/viewer-grace-framebus`
 - Base branch: dev (197bc036 = v0.27.3-rc.30)
-- Zones touched: `apps/bridge/native/live-stream` (publisher, new `viewer_reap.h`, tests),
-  `apps/bridge/src/services/pgm`, `apps/bridge/src/services/meeting/meeting-program-stream.ts`,
-  `apps/bridge/native/meeting-helper` (`src/pipeline/frame_pipeline.cpp`, `Shared/src/framebus_writer.c`, tests),
-  docs.
-- Audit ids: OUT-V4, PGM-V9 (viewer reaped by age since creation), CTRL-V8, PIPE-11 (pipeline thread exits
-  silently on FrameBus failure); red-team note on the viewer limit.
-
-## Findings that shaped the plan
-- libdatachannel 0.22.6 reports `Disconnected` only when the peer ends the connection (DTLS close) and closes
-  the connection right after (`remoteClose`), so `Disconnected` is terminal and lasts milliseconds. A network
-  blip keeps the helper side `Connected` until libjuice's ICE consent expires (30 s). The old rule therefore
-  never closed a viewer that could still recover; the new rule matters only for a library that reports a
-  recoverable `Disconnected`.
-- Offers carry no tab identity: `session_id` is a fresh UUID per attempt (web ticket route), `viewer_user_id`
-  is the user for every tab. The web app closes its own old session before each new offer and on unload.
-- The viewer cap lives in the bridge (`PgmSessionManager`), not in the helper.
-- Nothing in the product reads the meeting program FrameBus; the output is off unless
-  `meeting_output_configure` (`target: framebus`) switches it on.
+- Zones touched: `apps/bridge/native/meeting-helper` (new `src/lab/`, `src/capture/avfoundation_capture_format.*`,
+  `src/main.cpp`, `src/common/options.*`, CMake, tests), `scripts/`, `package.json`, docs.
+- Audit: `remaining_unknowns` (open timing, in-place format change, device list after replug, sleep/wake
+  notifications, Windows second reader); red-team notes "the camera lab needs the installed app's engine
+  stopped" and "no measurement data, device names or ids in the public repository".
 
 ## Plan
-1. `live_stream/viewer_reap.h`: pure `viewerReapDue(connection, createdNs, connectionSinceNs, nowNs)`; ended at
-   once, connecting 15 s after creation, disconnected 15 s after the disconnect. Publisher stamps
-   `stateSinceNs` in the state callback and uses the rule.
-2. `PgmSessionManager.releaseOldestDisconnected(helperSessions)`: at the cap the oldest session the helper
-   reports as `disconnected` gives up its slot; both managers call it from the offer path (reconcile with
-   `makeRoom`) and close the replaced viewer in the helper.
-3. Pipeline: `followFramebusOutput` opens/closes the writer per tick from `framebus_running`; a failed open
-   emits `{"type":"error","code":"framebus_open_failed"}` through `emitHelperEvent` and clears
-   `framebus_running`.
-4. Windows writer: `ERROR_ALREADY_EXISTS` after `CreateFileMappingA` fails the open.
-5. Docs: `pgm-live-preview.md`, `meeting-helper-dev-setup.md`, `meeting-windows-performance.md`, status contract.
+1. Move the macOS device-format helpers (`captureFormatCandidates`, `readActiveCaptureFormat`,
+   `applyCaptureFormat`, `verifyAppliedCaptureFormat`) unchanged into `capture/avfoundation_capture_format.{h,mm}`,
+   so the lab sets a format exactly the way the backend does.
+2. `lab/camera_lab.{h,cpp}`: `CameraLab` runs the guided session on any `CameraSource`; `CameraLabProbes` holds
+   what `CameraSource` cannot do (format change in place, second reader, notifications), returning futures so the
+   lab keeps reading frames meanwhile; clock, sleep, output and prompts are injected (`CameraLabIo`).
+3. Probes: macOS (`lab/camera_lab_avfoundation.mm`: `applyCaptureFormat` on the device of the running session;
+   workspace, lock, capture session and device notifications), Windows (`lab/camera_lab_mediafoundation.cpp`:
+   second source and async reader), none elsewhere.
+4. `--camera-lab` in `main.cpp` next to the other standalone modes: the platform `CameraSource`, JSON lines via
+   `printEvent`, prompts on stderr, Ctrl+C ends at once; on macOS the lab runs beside the main run loop.
+5. `camera_lab_test` on the synthetic camera with a manual clock and fake probes.
+6. The measurement script with injected I/O, its node:test file and `npm run test:measure-continuity`.
+7. Contract doc, ADR-0013, dev setup sections, a link from the lifecycle doc.
 
 ## Acceptance criteria
-1. `viewer_reap_test`: a disconnected viewer created 60 s ago is kept 1 s and 9 s after the disconnect, closed
-   after 15 s; the grace is longer than 8 s; connecting 15 s; ended at once; stamps after now never wrap.
-   Fails with the old rule (10 s since creation).
-2. `webrtc_loopback_test`: a connected viewer is not reaped; a viewer whose browser closed is reaped at once.
-3. Jest: at the cap an offer replaces the oldest disconnected viewer (meeting and PGM manager) and the helper is
-   asked to close it; connected/connecting viewers never give way; the periodic reconcile replaces nobody.
-   Fails without the change.
-4. `frame_pipeline_loop_test`: no FrameBus segment while the output is off, frames while on, gone after stop; a
-   segment that cannot be created is reported exactly once as a helper error event, `framebus_running` is false
-   again, the picture keeps running. Both fail on the previous loop.
-5. `framebus_writer_test`: POSIX takes a held name over, Windows refuses it; a closed writer frees the name.
-   The second open asks for a smaller segment than the held one, so on Windows only the existing-mapping check
-   refuses it (a larger view already failed in `MapViewOfFile` before the change).
-6. All repository checks pass (lint, protocol, bridge build, jest, release contracts, meeting-helper and
-   pgm-helper ctest).
+1. `camera_lab_test`: device rounds and the comparison after a reorder and hot-plug; three opens per camera with
+   the time to the first frame (400 ms for a delayed camera, an error for one that fails to open); format changes
+   with a 120 ms device pause give a gap of 120 ms plus at most one frame and the new size after 120 ms; a second
+   reader that stalls the first gives a 500 ms gap and the HRESULTs in hex; the observation reports both
+   notifications, the 2.3 s gap of the camera that stopped, 400 ms from the wake to its next frame, no sessions
+   opened or closed; a backend without per-camera status is read per camera; an unconfirmed start opens nothing.
+   Every session the lab opened is closed again.
+2. `options_test`: `--camera-lab` is off by default and takes no value.
+3. The helper builds on macOS with the lab and the moved helpers; `frame_pipeline_loop_test` still leaves device
+   code (now also `src/lab/` and the moved file) out.
+4. Script tests: default folder under the home directory, a folder inside the repository is refused, file names
+   carry time and platform only; deltas within one helper, after a restart (also one seen only in a sample) and
+   without a helper; the table has no device keys; the runner reads before, polls, reads after, and waits the full
+   hold time; a failed read is retried; the route is read over HTTP on an ephemeral port; every step id is in the
+   contract.
+5. The contract has one row per trigger with allowed deltas, proof, test and status today from the pin tests;
+   ADR-0013 has R1 to R10, the proof method and what is not done; no device names or measurement data.
+6. All repository checks pass (lint, protocol, bridge build, Jest, release contracts, the new script tests,
+   meeting-helper ctest).
 
 ## Review
-- Round: 2/3
-- Verdict: PASS (after review round 2)
+- Round: 1/3
+- Verdict: PASS (self-review)
 - Must-fix (open): none
-- Fixed in round 2: the Windows branch of `framebus_writer_test` also passed on the old writer, because its
-  second open asked for a larger segment and the old code failed in `MapViewOfFile`. It now asks for a smaller
-  one, which the old code silently re-initialised.
-- Notes (non-blocking): a tab that vanishes without a close keeps its slot until the ICE consent expires
-  (30 s), as before; the Windows writer branch is compiled only by CI.
-- Handoff to human (if any): device test of the live tile (reload, second device at the cap).
+- Notes (non-blocking): the lab has never run against a device; the Windows probe is compiled only by CI; the
+  macOS format change works on the device of the backend's running session (the device format is process-wide),
+  without touching the session preset; the script's maximum picture age may include up to 10 s before a step.
+- Handoff to human (if any): device sessions with the lab and the script, only after the owner's go.
 
 ## Verification
 - [x] Tests pass
 - [x] Lint / type-check pass
-- [ ] Browser-verified (if UI-affecting): not UI-affecting; no device test
-- [x] Bug reproduced before the fix, gone after (reap rule, Jest replacement, loop FrameBus checks)
+- [ ] Browser-verified (if UI-affecting): not UI-affecting; the lab mode was never run (it opens real cameras)
+- [x] New logic shown red: mutations of the lab (fallback frame path, resume time) and of the script (retry,
+      all-time maximum) turn their tests red
