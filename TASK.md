@@ -74,7 +74,7 @@ Local commits only; nothing is pushed.
    meeting-helper ctest).
 
 ## Review
-- Round: 2/3
+- Round: 3/3
 - Verdict: PASS after fixes (two independent reviewers, round 1)
 - Must-fix (resolved): session deltas in `observe_summary` untested (now a scripted reopen); the second reader's
   reading during the probe untested (the fake answers later on the manual clock); cameras opened by list position
@@ -87,6 +87,20 @@ Local commits only; nothing is pushed.
 - Notes (non-blocking): the lab has never run against a device; the Windows probe is compiled only by CI; the
   macOS format change works on the device of the backend's running session (the device format is process-wide),
   without touching the session preset; the script's maximum picture age may include up to 10 s before a step.
+- Round 3 (four nits on measurement accuracy in `src/lab/camera_lab.cpp`, all acted on, each with a
+  `camera_lab_test` case that fails without its fix):
+  - The 1 s lead before a format change is covered: the session snapshots chain from line to line, so a backend
+    reopen during a lead is counted in the next line (`testReopenDuringTheLead`).
+  - A call still running at the 10 s limit: the window ends where the lab stopped reading frames, before it waits
+    in `get()`; that wait is no `open_gap_ms`, and a frame that came during the wait starts the next change, so
+    no stale frame carries into its `baseline_gap_ms` (`testFormatCallBeyondTheLimit`, a deferred fake call).
+    Without a new frame the camera's own gap still goes on from the last frame (`testFormatChangeGapBeyondTheLimit`
+    unchanged).
+  - `observe()` checks after `startSet` which devices stream (where the backend names them, as `open()` does) and
+    emits `not opened` / `opened, not requested` lines (`testObserveChecksTheOpenedCameras`). Backends without
+    per-camera status (Windows) are not checked.
+  - `open()` keeps the listed `CameraInfo` it opened; the format change probe gets that one (and the second reader
+    probe too, same defect, its Windows code only reads the stable id). Checked in `testFullSession` after a swap.
 - Handoff to human (if any): device sessions with the lab and the script, only after the owner's go.
 
 ## Verification
