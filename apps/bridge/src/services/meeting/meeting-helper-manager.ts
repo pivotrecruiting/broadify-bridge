@@ -50,7 +50,10 @@ import {
   type MeetingRecordingProbeOutcomeT,
   type MeetingRecordingProbeT,
 } from "./meeting-recording-probe.js";
-import type { MeetingStatusT } from "./meeting-status-types.js";
+import type {
+  MeetingHelperSectionsT,
+  MeetingStatusT,
+} from "./meeting-status-types.js";
 import { decideStatusPublish } from "./status-publish-policy.js";
 import {
   CallDetector,
@@ -128,6 +131,11 @@ const HELPER_PING_DELAY_MS = 100;
 // status poll before a still-running helper process is treated as crashed
 // (its control channel is gone for good, e.g. the Windows pipe thread died).
 const HELPER_CONTROL_CHANNEL_LOST_THRESHOLD = 5;
+// How long the helper sections of the last good status read stand in for a
+// failed one (`engine_stale`). Long enough for a read that timed out and the
+// next one; short enough that a client which does not read `engine_stale`
+// never shows a long-gone engine state as current.
+const ENGINE_STALE_MAX_AGE_MS = 15_000;
 const MACOS_LAUNCH_SERVICES_HELPER_PING_ATTEMPTS = 80;
 const CAMERA_PERMISSION_COMPLETION_POLL_ATTEMPTS = 120;
 const CAMERA_PERMISSION_COMPLETION_POLL_DELAY_MS = 500;
@@ -886,6 +894,16 @@ export class MeetingHelperManager {
   private restartAttempts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private consecutiveControlFailures = 0;
+  /**
+   * Helper sections of the last good status read, for `engine_stale`. Tied to
+   * the client they were read through, so they never outlive their engine
+   * run: every start creates a new client.
+   */
+  private lastHelperRead: {
+    client: MeetingHelperClient;
+    at: number;
+    sections: MeetingHelperSectionsT;
+  } | null = null;
   private pendingPublishReasons = new Set<string>();
   private publishCoalesceTimer: NodeJS.Timeout | null = null;
   private lastSessionSummary: MeetingSessionSummaryT | null = null;
@@ -1285,37 +1303,37 @@ export class MeetingHelperManager {
   }
 
   async getFullStatus(): Promise<MeetingStatusT> {
-    const manager = this.getStatus();
-    if (!this.client || this.state !== "running") {
+    const client = this.client;
+    if (!client || this.state !== "running") {
       this.applyCallDetectorEvents(this.callDetector.reset(Date.now()));
-      return {
-        platform: platform(),
-        manager,
-        engine: null,
-        recording: null,
-        call: this.buildCallStatus(),
-        content_source: meetingContentSourceState.snapshot(),
-        camera_permission_status: this.cameraPermissionStatus,
-        program_format: manager.program_format,
-      };
+      return this.composeStatus(this.emptyHelperSections());
     }
+    // The engine can stop, exit or be replaced while it is read. What was
+    // read, or why the read failed, then describes an engine that is gone,
+    // and its lifecycle event is already published: report the engine as it
+    // is now instead.
+    const engineGone = (): boolean =>
+      this.client !== client || this.state !== "running";
     try {
       const [engineState, framebus, keyer, recordingResult, virtualCamera] =
         await Promise.all([
-          this.client.getState(
+          client.getState(
             this.stdoutConnected
               ? undefined
               : { events_after_seq: this.lastHelperEventSeq },
           ),
-          this.client.framebusStatus(),
-          this.client.keyerGet(),
+          client.framebusStatus(),
+          client.keyerGet(),
           // Best effort: a failing recording.status must not take down the whole
           // snapshot (and older helpers may not implement the RPC).
-          this.client.recordingStatus().catch(() => null),
+          client.recordingStatus().catch(() => null),
           // Windows: output.vcam.status (active/supported/last_error);
           // macOS: system-extension status. Best effort like recording.
-          this.client.virtualCameraStatus().catch(() => null),
+          client.virtualCameraStatus().catch(() => null),
         ]);
+      if (engineGone()) {
+        return this.getFullStatus();
+      }
       const recordingRaw = recordingResult?.recording;
       const recording =
         recordingRaw && typeof recordingRaw === "object"
@@ -1333,9 +1351,7 @@ export class MeetingHelperManager {
         typeof engineState.camera_permission_status === "string"
           ? engineState.camera_permission_status
           : this.cameraPermissionStatus;
-      return {
-        platform: platform(),
-        manager,
+      const sections: MeetingHelperSectionsT = {
         engine: {
           ...engineState,
           camera_permission_status: permission ?? undefined,
@@ -1347,12 +1363,14 @@ export class MeetingHelperManager {
           virtualCamera && typeof virtualCamera === "object"
             ? virtualCamera
             : undefined,
-        call: this.buildCallStatus(),
-        content_source: meetingContentSourceState.snapshot(),
         camera_permission_status: permission ?? null,
-        program_format: manager.program_format,
       };
+      this.lastHelperRead = { client, at: Date.now(), sections };
+      return this.composeStatus(sections);
     } catch (error: unknown) {
+      if (engineGone()) {
+        return this.getFullStatus();
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (
         error instanceof MeetingHelperRequestError &&
@@ -1360,20 +1378,50 @@ export class MeetingHelperManager {
       ) {
         this.noteControlChannelFailure(message);
       }
-      // Transient control failure: keep the call state, a helper that comes
-      // back within the falling hysteresis continues the same call.
-      return {
-        platform: platform(),
-        manager,
-        engine: null,
-        engineError: message,
-        recording: null,
-        call: this.buildCallStatus(),
-        content_source: meetingContentSourceState.snapshot(),
-        camera_permission_status: this.cameraPermissionStatus,
-        program_format: manager.program_format,
-      };
+      // Transient control failure: the engine state is unknown, not absent.
+      // Keep what the helper last said and mark it stale (and keep the call
+      // state: a helper that comes back within the falling hysteresis
+      // continues the same call). A failure that outlasts
+      // ENGINE_STALE_MAX_AGE_MS reports no helper sections, as before.
+      const lastRead = this.lastHelperRead;
+      return this.composeStatus(
+        lastRead?.client === client &&
+          Date.now() - lastRead.at <= ENGINE_STALE_MAX_AGE_MS
+          ? lastRead.sections
+          : this.emptyHelperSections(),
+        message,
+      );
     }
+  }
+
+  /** Helper sections of a status without a helper answer. */
+  private emptyHelperSections(): MeetingHelperSectionsT {
+    return {
+      engine: null,
+      recording: null,
+      camera_permission_status: this.cameraPermissionStatus,
+    };
+  }
+
+  /**
+   * The status around its helper sections. `engineError` marks them as not
+   * read for this snapshot (`engine_stale`).
+   */
+  private composeStatus(
+    sections: MeetingHelperSectionsT,
+    engineError?: string,
+  ): MeetingStatusT {
+    const manager = this.getStatus();
+    return {
+      platform: platform(),
+      manager,
+      ...sections,
+      engine_stale: engineError !== undefined,
+      ...(engineError !== undefined ? { engineError } : {}),
+      call: this.buildCallStatus(),
+      content_source: meetingContentSourceState.snapshot(),
+      program_format: manager.program_format,
+    };
   }
 
   /**
