@@ -405,6 +405,16 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/framebus_reader_log_gate_test.cpp
     src/pipeline/framebus_reader_log_gate.cpp
   )
+  add_executable(framebus_writer_test
+    tests/framebus_writer_test.cpp
+    Shared/src/framebus_writer.c
+    ../vcam-helper/Shared/src/framebus_reader.c
+  )
+  target_include_directories(framebus_writer_test PRIVATE
+    Shared/include
+    ../vcam-helper/Shared/include
+    ../framebus/include
+  )
   add_executable(staging_readback_ring_test
     tests/staging_readback_ring_test.cpp
   )
@@ -682,6 +692,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     recording_codec_test
     recording_probe_test
     framebus_reader_log_gate_test
+    framebus_writer_test
     staging_readback_ring_test
     d3d_adapter_select_test
     pixel_swizzle_test

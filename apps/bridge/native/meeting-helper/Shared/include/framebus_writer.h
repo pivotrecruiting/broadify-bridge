@@ -17,6 +17,12 @@ typedef struct framebus_writer_info {
   uint64_t seq;
 } framebus_writer_info_t;
 
+/*
+ * Creates a fresh segment of this name, owned by the writer; NULL on failure.
+ * POSIX: a segment left under the name is unlinked first (whoever maps it
+ * keeps that copy). Windows: a mapping of the name that is still held
+ * (another writer, a reader) cannot be taken over, so the open fails.
+ */
 framebus_writer_t *framebus_writer_open(const char *name,
                                         uint32_t width,
                                         uint32_t height,

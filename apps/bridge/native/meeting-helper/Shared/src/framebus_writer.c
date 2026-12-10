@@ -124,6 +124,15 @@ framebus_writer_t *framebus_writer_open(const char *name,
     free(writer);
     return NULL;
   }
+  if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    /* A mapping of this name is still held (another writer, an older
+     * helper, or a reader that outlived it). Unlike shm_unlink on POSIX the
+     * name cannot be taken over, and its size and writer are not ours:
+     * never write into it. */
+    CloseHandle(writer->mapping);
+    free(writer);
+    return NULL;
+  }
   writer->base = (uint8_t *)MapViewOfFile(writer->mapping, FILE_MAP_ALL_ACCESS, 0, 0, map_size);
   if (writer->base == NULL) {
     CloseHandle(writer->mapping);
