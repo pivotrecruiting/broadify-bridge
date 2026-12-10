@@ -148,12 +148,6 @@ constexpr auto kFirstFrameTimeout = std::chrono::seconds(4);
 // Upper bound for the parallel startRunning of a set; a session that takes
 // longer keeps starting in the background and is reported by the event.
 constexpr auto kSessionStartTimeout = std::chrono::seconds(20);
-// Reopen backoff after a runtime error, a device disconnect or a stall
-// (Windows parity): 0.5 s, 1 s, 2 s, then 5 s for every further attempt.
-constexpr std::chrono::milliseconds kReopenBackoffs[] = {
-    std::chrono::milliseconds(500), std::chrono::milliseconds(1000),
-    std::chrono::milliseconds(2000), std::chrono::milliseconds(5000)};
-
 std::string microphoneAuthorizationStatus() {
   return authorizationStatusToString(
       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);
@@ -537,6 +531,7 @@ class AvFoundationCameraSource final : public CameraSource {
         setError("Requested camera index is not available.");
         return false;
       }
+      const ControlOpen control(*this, {camera->cameraId});
 
       WarmStartTarget target;
       bool running = false;
@@ -624,11 +619,18 @@ class AvFoundationCameraSource final : public CameraSource {
         setError(missing.empty() ? "No requested camera is available." : missing);
         return false;
       }
+      std::vector<std::string> requestedIds;
+      for (const auto &entry : requested) {
+        requestedIds.push_back(entry.second);
+      }
+      const ControlOpen control(*this, requestedIds);
 
       std::map<int, OpenCameraStream> openStreams;
       int programBefore = -1;
       {
         std::lock_guard<std::mutex> lock(mutex_);
+        // The set wants these devices only: other reopen jobs end.
+        reopenJobs_.keepOnly(requestedIds);
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -688,6 +690,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
         for (const auto &stream : opened) {
           streams_[stream->cameraIndex] = stream;
+          reopenJobs_.end(stream->cameraId);
         }
         std::vector<int> openIndices;
         for (const auto &entry : streams_) {
@@ -750,18 +753,24 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Asynchronous recovery of ONE camera by its device id (stall from the
   // pipeline watchdog); the same path the runtime-error and disconnect
-  // notifications take.
+  // notifications take. The program camera counts as open also while its
+  // session is gone (a failed reopen or switch closed it): it gets a job
+  // again, so it is never left without one.
   bool recoverCamera(int cameraIndex, uint32_t width, uint32_t height,
                      uint32_t fps) override {
     std::string cameraId;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = streams_.find(cameraIndex);
-      if (!running_ || it == streams_.end()) {
+      if (running_ && it != streams_.end()) {
+        cameraId = it->second->cameraId;
+      } else if (running_ && cameraIndex == programIndex_) {
+        cameraId = programCameraId_;
+      }
+      if (cameraId.empty()) {
         setErrorLocked("Requested camera is not open.");
         return false;
       }
-      cameraId = it->second->cameraId;
     }
     scheduleReopen(cameraId, cameraIndex, width, height, fps, "stalled");
     return true;
@@ -848,6 +857,11 @@ class AvFoundationCameraSource final : public CameraSource {
                                                       : a.pending < b.pending;
               });
     return result;
+  }
+
+  std::vector<std::string> pendingCameraOpens() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reopenJobs_.pendingOpens();
   }
 
   bool copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
@@ -1182,17 +1196,41 @@ class AvFoundationCameraSource final : public CameraSource {
     std::vector<id> notificationTokens;
   };
 
-  // A pending reopen of one device (keyed by cameraId in reopenJobs_).
-  struct ReopenJob {
-    std::string cameraId;
-    int lastIndex = -1;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t fps = 0;
-    std::string reason;
-    size_t attempt = 0;
-    std::chrono::steady_clock::time_point nextAt{};
+  // A control call that may open `cameraIds` (start, startSet): from its
+  // start no reopen attempt begins, and it waits for a running one to end,
+  // so a device never gets a second session beside a reopen
+  // (camera_reopen_policy.h). Calls nest.
+  class ControlOpen {
+   public:
+    ControlOpen(AvFoundationCameraSource &owner, const std::vector<std::string> &cameraIds)
+        : owner_(owner) {
+      std::unique_lock<std::mutex> lock(owner_.mutex_);
+      owner_.reopenJobs_.beginControl(cameraIds);
+      owner_.reopenCv_.wait(lock, [this] { return !owner_.reopenJobs_.attempting(); });
+    }
+    ~ControlOpen() {
+      std::lock_guard<std::mutex> lock(owner_.mutex_);
+      owner_.reopenJobs_.endControl();
+      owner_.reopenCv_.notify_all();
+    }
+    ControlOpen(const ControlOpen &) = delete;
+    ControlOpen &operator=(const ControlOpen &) = delete;
+
+   private:
+    AvFoundationCameraSource &owner_;
   };
+
+  // The device has a committed stream or is the program camera: a reopen of
+  // it is wanted. A session that was never committed (a failed switch)
+  // belongs to the call that opened it.
+  bool reopenWantedLocked(const std::string &cameraId) const {
+    if (running_ && programCameraId_ == cameraId) {
+      return true;
+    }
+    return std::any_of(streams_.begin(), streams_.end(), [&cameraId](const auto &entry) {
+      return entry.second->cameraId == cameraId;
+    });
+  }
 
   void setErrorLocked(const std::string &error) { lastError_ = error; }
 
@@ -1558,6 +1596,7 @@ class AvFoundationCameraSource final : public CameraSource {
         replaced = it->second;
       }
       streams_[camera.cameraIndex] = stream;
+      reopenJobs_.end(camera.cameraId);
       programIndex_ = camera.cameraIndex;
       programCameraId_ = camera.cameraId;
       running_ = true;
@@ -1761,10 +1800,8 @@ class AvFoundationCameraSource final : public CameraSource {
     bool pending = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const auto job = reopenJobs_.find(cameraId);
-      pending = job != reopenJobs_.end();
+      pending = reopenJobs_.wake(cameraId, std::chrono::steady_clock::now());
       if (pending) {
-        job->second.nextAt = std::chrono::steady_clock::now();
         reopenCv_.notify_all();
       }
     }
@@ -1777,32 +1814,30 @@ class AvFoundationCameraSource final : public CameraSource {
   // Queues a reopen of `cameraId` (one job per device; a repeated failure
   // only refreshes the sticky error) and runs the worker thread when none
   // runs. The error stays sticky until the reopen succeeds or the camera is
-  // stopped.
+  // stopped. Only for a wanted device (reopenWantedLocked).
   void scheduleReopen(const std::string &cameraId, int lastIndex, uint32_t width,
                       uint32_t height, uint32_t fps, const std::string &reason) {
     std::thread finished;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (!running_ || !reopenWantedLocked(cameraId)) {
+        return;
+      }
       setStickyErrorLocked(reason);
-      if (!running_) {
-        return;
-      }
-      if (reopenJobs_.count(cameraId) > 0) {
-        return;
-      }
-      ReopenJob job;
+      CameraReopenJob job;
       job.cameraId = cameraId;
       job.lastIndex = lastIndex;
       job.width = width;
       job.height = height;
       job.fps = fps;
       job.reason = reason;
-      job.nextAt = std::chrono::steady_clock::now() + kReopenBackoffs[0];
-      reopenJobs_[cameraId] = job;
+      if (!reopenJobs_.schedule(std::move(job), std::chrono::steady_clock::now())) {
+        return;
+      }
       std::ostringstream event;
       event << "{\"type\":\"camera_reopen_scheduled\",\"camera_index\":" << lastIndex
             << ",\"reason\":\"" << jsonEscape(reason) << "\",\"backoff_ms\":"
-            << kReopenBackoffs[0].count() << "}";
+            << kCameraReopenBackoffs[0].count() << "}";
       emitHelperEvent(event.str());
       if (reopenThreadRunning_) {
         reopenCv_.notify_all();
@@ -1821,11 +1856,12 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   // One worker for all pending reopens: sleeps until the earliest job is due
-  // (or a device connect, stop or new job wakes it), tries it, and either
-  // commits the new session or re-queues the job with the next backoff.
+  // (or a device connect, stop, new job or the end of a control call wakes
+  // it), tries it, and either commits the new session or leaves the job with
+  // the next backoff.
   void runReopenWorker(uint64_t generation) {
     while (true) {
-      ReopenJob job;
+      CameraReopenJob job;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
@@ -1833,46 +1869,57 @@ class AvFoundationCameraSource final : public CameraSource {
             reopenThreadRunning_ = false;
             return;
           }
-          auto due = reopenJobs_.end();
-          for (auto it = reopenJobs_.begin(); it != reopenJobs_.end(); ++it) {
-            if (due == reopenJobs_.end() || it->second.nextAt < due->second.nextAt) {
-              due = it;
-            }
-          }
           const auto now = std::chrono::steady_clock::now();
-          if (due->second.nextAt <= now) {
-            job = due->second;
+          if (std::optional<CameraReopenJob> due = reopenJobs_.takeDue(now)) {
+            job = std::move(*due);
             break;
           }
-          reopenCv_.wait_until(lock, due->second.nextAt);
+          if (const auto dueAt = reopenJobs_.nextDueAt()) {
+            reopenCv_.wait_until(lock, *dueAt);
+          } else {
+            reopenCv_.wait(lock);
+          }
         }
       }
       attemptReopen(job, generation);
     }
   }
 
-  void requeueReopen(const ReopenJob &job, const std::string &error) {
+  // Ends the running attempt (camera_reopen_policy.h): reopened ends the
+  // job, a failure leaves it with the next backoff and its error.
+  void finishReopenAttempt(bool reopened, const std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = reopenJobs_.find(job.cameraId);
-    if (it == reopenJobs_.end()) {
-      return;
-    }
-    it->second.attempt = job.attempt + 1;
-    const size_t step = std::min(it->second.attempt, std::size(kReopenBackoffs) - 1);
-    it->second.nextAt = std::chrono::steady_clock::now() + kReopenBackoffs[step];
+    reopenJobs_.finishAttempt(reopened, std::chrono::steady_clock::now());
     if (!error.empty()) {
       lastError_ = error;
       setStickyErrorLocked(error);
     }
+    reopenCv_.notify_all();
   }
 
-  void attemptReopen(const ReopenJob &job, uint64_t generation) {
+  void attemptReopen(const CameraReopenJob &job, uint64_t generation) {
     @autoreleasepool {
+      {
+        // Delivering again since the job was scheduled: nothing to reopen.
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto delivering =
+            std::find_if(streams_.begin(), streams_.end(), [&job](const auto &entry) {
+              return entry.second->cameraId == job.cameraId &&
+                     cameraReopenJobObsolete(job, entry.second->lastFrameAt);
+            });
+        if (delivering != streams_.end()) {
+          reopenJobs_.finishAttempt(/*reopened=*/true, std::chrono::steady_clock::now());
+          stickyError_.clear();
+          stickyErrorAtMs_ = 0;
+          reopenCv_.notify_all();
+          return;
+        }
+      }
       const std::vector<CameraInfo> cameras = listCameras();
       const CameraInfo *camera = findCameraById(cameras, job.cameraId);
       if (camera == nullptr) {
         // Unplugged: wait for the connect notification (or the next backoff).
-        requeueReopen(job, "");
+        finishReopenAttempt(/*reopened=*/false, "");
         return;
       }
       std::ostringstream attemptEvent;
@@ -1921,7 +1968,8 @@ class AvFoundationCameraSource final : public CameraSource {
                 << ",\"attempt\":" << (job.attempt + 1) << ",\"error\":\""
                 << jsonEscape(error) << "\"}";
         emitHelperEvent(failure.str());
-        requeueReopen(job, error.empty() ? "Could not reopen the camera." : error);
+        finishReopenAttempt(/*reopened=*/false,
+                            error.empty() ? "Could not reopen the camera." : error);
         return;
       }
 
@@ -1961,8 +2009,9 @@ class AvFoundationCameraSource final : public CameraSource {
           lastError_.clear();
           stickyError_.clear();
           stickyErrorAtMs_ = 0;
-          reopenJobs_.erase(job.cameraId);
         }
+        reopenJobs_.finishAttempt(/*reopened=*/true, std::chrono::steady_clock::now());
+        reopenCv_.notify_all();
       }
       closeStream(old);
       closeStream(stale);
@@ -1995,7 +2044,7 @@ class AvFoundationCameraSource final : public CameraSource {
   uint64_t nextStreamToken_ = 0;
   // Bumped by stop(): a reopen or first-frame wait from before gives up.
   uint64_t sessionGeneration_ = 0;
-  std::map<std::string, ReopenJob> reopenJobs_;
+  CameraReopenJobs reopenJobs_;
   std::condition_variable reopenCv_;
   std::thread reopenThread_;
   bool reopenThreadRunning_ = false;
