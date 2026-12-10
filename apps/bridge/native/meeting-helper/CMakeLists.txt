@@ -487,6 +487,7 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(frame_pipeline_gating_test
     tests/frame_pipeline_gating_test.cpp
     src/pipeline/frame_pipeline_gating.cpp
+    src/preview/preview_frame_store.cpp
   )
   add_executable(retained_mask_selection_test
     tests/retained_mask_selection_test.cpp

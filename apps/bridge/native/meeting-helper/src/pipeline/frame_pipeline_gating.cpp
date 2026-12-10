@@ -1,6 +1,7 @@
 #include "pipeline/frame_pipeline_gating.h"
 
 #include "common/output_rate.h"
+#include "preview/preview_frame_store.h"
 
 #include <algorithm>
 #include <cmath>
@@ -120,6 +121,33 @@ PreviewStoreAction PreviewPublishGate::decide(
   pending_ = false;
   lastPublishAt_ = tickStart;
   return PreviewStoreAction::Publish;
+}
+
+bool settlePreviewStore(PreviewPublishGate &gate, PreviewFrameStore &store,
+                        const std::string &pipelineMode, bool hasProgramFrame,
+                        bool programRendered, bool consumerActive,
+                        std::chrono::steady_clock::time_point tickStart) {
+  if (!hasProgramFrame) {
+    return false;
+  }
+  const bool programLive =
+      pipelineMode == "live" || pipelineMode == "keyer_live";
+  switch (gate.decide(programRendered, consumerActive, programLive, tickStart)) {
+    case PreviewStoreAction::Publish:
+      return true;
+    case PreviewStoreAction::Retire:
+      store.clear();
+      return false;
+    case PreviewStoreAction::Keep:
+      return false;
+  }
+  return false;
+}
+
+bool staticTickMayIdle(const std::string &pipelineMode, bool renderDue,
+                       bool heartbeatDue, const PreviewPublishGate &gate) {
+  return pipelineMode == "static_output" && !renderDue && !heartbeatDue &&
+         !gate.hasPendingFrame();
 }
 
 bool shouldPublishPreviewHeartbeat(int programStreamClients, bool hasProgramFrame,

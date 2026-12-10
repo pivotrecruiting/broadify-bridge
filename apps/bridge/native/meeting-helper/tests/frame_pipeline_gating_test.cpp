@@ -1,14 +1,21 @@
 #include "pipeline/frame_pipeline_gating.h"
 
+#include "preview/preview_frame_store.h"
+
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using broadify::meeting::previewDownscaleMetric;
 using broadify::meeting::PipelineWorkTriggers;
+using broadify::meeting::PreviewFrame;
+using broadify::meeting::PreviewFrameStore;
 using broadify::meeting::PreviewPublishGate;
 using broadify::meeting::PreviewStoreAction;
+using broadify::meeting::settlePreviewStore;
+using broadify::meeting::staticTickMayIdle;
 using broadify::meeting::clampFramePacingDeadline;
 using broadify::meeting::earlyCameraWakeRenderDeadline;
 using broadify::meeting::framePacingDeadlineReached;
@@ -160,6 +167,71 @@ int main() {
                            PreviewStoreAction::Keep,
                    "the held-back frame is settled once");
     }
+  }
+
+  {
+    // The loop's store step with a real store (settlePreviewStore): what a
+    // reader that connects later finds. 60 fps, so the decimation is on.
+    const auto interval = std::chrono::milliseconds(16);
+    const auto start =
+        std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    const std::vector<uint8_t> person(2u * 2u * 4u, 10u);
+    const std::vector<uint8_t> withoutCamera(2u * 2u * 4u, 20u);
+    for (const char *liveMode : {"live", "keyer_live"}) {
+      PreviewPublishGate gate(interval, 2u);
+      PreviewFrameStore store;
+      PreviewFrame stored;
+      // One rendered tick; publishes `picture` where the loop would.
+      const auto tick = [&](const std::string &mode, int index, bool consumer,
+                            const std::vector<uint8_t> &picture) {
+        if (!settlePreviewStore(gate, store, mode, /*hasProgramFrame=*/true,
+                                /*programRendered=*/true, consumer,
+                                start + interval * index)) {
+          return false;
+        }
+        store.publish(2u, 2u, picture.data(), picture.size());
+        return true;
+      };
+      ok &= expect(tick(liveMode, 0, true, person) && store.copyLatest(stored) &&
+                       stored.rgba == person,
+                   "a consumer gets the live frame");
+      // The virtual camera is switched off while the camera runs.
+      ok &= expect(!tick(liveMode, 2, false, person) && !store.copyLatest(stored),
+                   "a live frame nobody reads empties the store");
+      // The camera is stopped and nobody reads: the program is idle and
+      // renders once without the camera.
+      ok &= expect(tick("idle", 4, false, withoutCamera) &&
+                       store.copyLatest(stored) && stored.rgba == withoutCamera,
+                   "the frame without the camera is stored for the next reader");
+      ok &= expect(!settlePreviewStore(gate, store, liveMode,
+                                       /*hasProgramFrame=*/false, true, false,
+                                       start + interval * 6) &&
+                       store.copyLatest(stored) && stored.rgba == withoutCamera,
+                   "without a program frame the store is left as it is");
+    }
+
+    // The camera is stopped above 30 fps while a consumer reads: the frame
+    // without the camera is rendered right after a published one and held
+    // back. The static loop must not idle on it until its next heartbeat.
+    PreviewPublishGate gate(interval, 2u);
+    PreviewFrameStore store;
+    ok &= expect(settlePreviewStore(gate, store, "keyer_live", true, true, true,
+                                    start),
+                 "the live frame is published");
+    ok &= expect(!settlePreviewStore(gate, store, "static_output", true, true,
+                                     true, start + interval),
+                 "the frame right after it is held back");
+    ok &= expect(!staticTickMayIdle("static_output", false, false, gate),
+                 "a static tick does not idle on a held-back frame");
+    ok &= expect(settlePreviewStore(gate, store, "static_output", true, false,
+                                    true, start + interval * 2),
+                 "the held-back frame goes out on the next tick");
+    ok &= expect(staticTickMayIdle("static_output", false, false, gate),
+                 "then the static tick idles");
+    ok &= expect(!staticTickMayIdle("static_output", true, false, gate) &&
+                     !staticTickMayIdle("static_output", false, true, gate) &&
+                     !staticTickMayIdle("live", false, false, gate),
+                 "no idling with a render or a heartbeat due, or outside static_output");
   }
 
   // Program stream heartbeat. A still program publishes nothing through the

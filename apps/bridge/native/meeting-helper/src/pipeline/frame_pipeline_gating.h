@@ -2,8 +2,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace broadify::meeting {
+
+class PreviewFrameStore;
 
 struct PipelineWorkTriggers {
   bool hasNewCameraFrame = false;
@@ -84,9 +87,7 @@ class PreviewPublishGate {
                             bool programLive,
                             std::chrono::steady_clock::time_point tickStart);
 
-  // A rendered frame is held back for the next tick. The loop must not go to
-  // sleep on it: after a camera stop it is the first picture without the
-  // camera.
+  // A rendered frame is held back for the next tick.
   bool hasPendingFrame() const { return pending_; }
 
  private:
@@ -97,6 +98,24 @@ class PreviewPublishGate {
   bool pending_ = false;
   std::chrono::steady_clock::time_point lastPublishAt_{};
 };
+
+// The program loop's PreviewFrameStore step, once per tick: decides with
+// `gate` for the program in `pipelineMode` (determinePipelineMode; live and
+// keyer_live render at frame rate) and empties `store` when the gate retires
+// its frame. Returns whether the program frame is to be published; the loop
+// publishes it itself, downscaled where needed. Without a program frame the
+// store is left as it is.
+bool settlePreviewStore(PreviewPublishGate &gate, PreviewFrameStore &store,
+                        const std::string &pipelineMode, bool hasProgramFrame,
+                        bool programRendered, bool consumerActive,
+                        std::chrono::steady_clock::time_point tickStart);
+
+// Whether a static_output tick may idle for the static poll interval instead
+// of running: nothing to render, no heartbeat due, and no frame the gate holds
+// back for the next tick (after a camera stop that is the first picture
+// without the camera; idling on it would delay it until the next heartbeat).
+bool staticTickMayIdle(const std::string &pipelineMode, bool renderDue,
+                       bool heartbeatDue, const PreviewPublishGate &gate);
 
 // Heartbeat of the WebRTC program stream: while a viewer is connected the last
 // program frame is published again on the pipeline's static heartbeat (once per
