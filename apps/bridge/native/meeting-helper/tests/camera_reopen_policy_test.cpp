@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+using broadify::meeting::CameraControlHold;
 using broadify::meeting::CameraReopenCommit;
 using broadify::meeting::CameraReopenJob;
 using broadify::meeting::CameraReopenJobs;
@@ -34,11 +35,12 @@ bool lists(const std::vector<std::string> &devices, const std::string &cameraId)
 }
 
 // The job table: one job per device, a failure always leaves the job with
-// its next backoff, a control call never opens beside an attempt (it stops
-// new ones and joins the running one) and ends the job of a device it
-// commits.
+// its next backoff, a control call never opens beside an attempt (it holds
+// its devices and joins a running attempt of one of them) and ends the job
+// of a device it commits.
 bool testReopenJobs() {
   using std::chrono::milliseconds;
+  using std::chrono::seconds;
   bool ok = true;
   const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::seconds(100);
 
@@ -78,48 +80,70 @@ bool testReopenJobs() {
                  "a reopened camera's job ends, the next one follows");
   }
 
-  // A control call: no attempt starts while it opens cameras; its devices
+  // A camera set: no attempt starts while it opens cameras; its devices
   // are pending opens; committing a device ends that device's job.
-  jobs.beginControl({"cam-a", "cam-c"});
+  const CameraControlHold setHold{{"cam-a", "cam-c"}, /*wholeSet=*/true};
+  jobs.beginControl(setHold);
   ok &= expect(!jobs.takeDue(now + std::chrono::hours(1)) && !jobs.nextDueAt(),
-               "no attempt while a control call opens cameras");
+               "no attempt while a camera set opens cameras");
   ok &= expect(lists(jobs.pendingOpens(), "cam-c"), "a control call's devices are pending opens");
   jobs.end("cam-a");
-  jobs.endControl();
+  jobs.endControl(setHold);
   ok &= expect(!jobs.has("cam-a") && !lists(jobs.pendingOpens(), "cam-a") &&
                    !lists(jobs.pendingOpens(), "cam-c"),
                "a control call's commit ends the device's job");
 
-  // Join: a control call that begins during an attempt waits for it; the
-  // attempt ends, and still no new attempt starts until the call is done.
+  // Join per device: a call on one device (start) neither waits for nor
+  // stops another device's attempt; a call on the attempting device and a
+  // camera set or re-plan wait for it. A held device's job does not start.
   {
     CameraReopenJobs joined;
     joined.schedule(jobFor("cam-a"), t0);
     joined.schedule(jobFor("cam-b"), t0);
-    const auto running = joined.takeDue(t0 + milliseconds(500));
-    joined.beginControl({"cam-a"});
-    ok &= expect(running.has_value() && joined.attempting(),
-                 "a control call sees the running attempt and waits");
+    const CameraControlHold onA{{"cam-a"}, /*wholeSet=*/false};
+    const CameraControlHold onB{{"cam-b"}, /*wholeSet=*/false};
+    const CameraControlHold wholeSet{{}, /*wholeSet=*/true};
+    joined.beginControl(onA);
+    const auto other = joined.takeDue(t0 + milliseconds(500));
+    ok &= expect(other.has_value() && other->cameraId == "cam-b" && !joined.mustJoin(onA),
+                 "a call on one device neither stops nor waits for another device's attempt");
+    joined.endControl(onA);
+    ok &= expect(joined.mustJoin(onB) && joined.mustJoin(wholeSet),
+                 "a call on the attempting device and a camera set wait for the attempt");
+    joined.beginControl(onB);
     joined.finishAttempt(/*reopened=*/false, t0 + milliseconds(600));
-    ok &= expect(!joined.attempting() && !joined.takeDue(t0 + std::chrono::seconds(10)),
-                 "after the join no attempt starts beside the control call");
-    // Calls nest (start opening through startSet).
-    joined.beginControl({"cam-a"});
-    joined.endControl();
-    ok &= expect(!joined.takeDue(t0 + std::chrono::seconds(10)), "a nested call keeps the hold");
-    joined.endControl();
-    ok &= expect(joined.takeDue(t0 + std::chrono::seconds(10)).has_value(),
+    ok &= expect(!joined.mustJoin(onB) && joined.has("cam-b"),
+                 "the join ends with the attempt; a failed attempt keeps its job");
+    // Holds nest (start opening through startSet): the set stops every
+    // attempt, the device hold stays when the set ends.
+    joined.beginControl(wholeSet);
+    ok &= expect(!joined.takeDue(t0 + seconds(10)) && !joined.nextDueAt(),
+                 "no attempt while a camera set opens cameras");
+    joined.endControl(wholeSet);
+    const auto freeJob = joined.takeDue(t0 + seconds(10));
+    ok &= expect(freeJob.has_value() && freeJob->cameraId == "cam-a",
+                 "the held device's job waits, another device's job goes on");
+    joined.finishAttempt(/*reopened=*/true, t0 + seconds(10));
+    ok &= expect(!joined.takeDue(t0 + seconds(10)) && !joined.nextDueAt(),
+                 "no attempt of a held device");
+    joined.endControl(onB);
+    const auto released = joined.takeDue(t0 + seconds(10));
+    ok &= expect(released.has_value() && released->cameraId == "cam-b",
                  "attempts go on after the control call");
   }
 
-  // A set ends the jobs of the devices it does not ask for; a connect makes
-  // a job due at once; stop ends every job.
+  // A camera set ends the jobs of the present devices it does not ask for;
+  // an absent (unplugged) device keeps its job, since no set can name it. A
+  // connect makes a job due at once; stop ends every job.
   {
     CameraReopenJobs set;
     set.schedule(jobFor("cam-a"), t0);
     set.schedule(jobFor("cam-b"), t0);
-    set.keepOnly({"cam-a"});
-    ok &= expect(set.has("cam-a") && !set.has("cam-b"), "a set ends the jobs it drops");
+    set.schedule(jobFor("cam-unplugged"), t0);
+    set.endUnrequested({"cam-a"}, {"cam-a", "cam-b"});
+    ok &= expect(set.has("cam-a") && !set.has("cam-b"),
+                 "a set ends the jobs of the present devices it drops");
+    ok &= expect(set.has("cam-unplugged"), "an unplugged device keeps its job");
     ok &= expect(set.wake("cam-a", t0 + milliseconds(1)) &&
                      set.takeDue(t0 + milliseconds(1)).has_value(),
                  "a connect makes the job due at once");

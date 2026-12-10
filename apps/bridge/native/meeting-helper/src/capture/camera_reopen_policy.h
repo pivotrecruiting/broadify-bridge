@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -74,17 +75,28 @@ inline bool cameraReopenJobObsolete(const CameraReopenJob &job,
   return lastFrameAt > job.scheduledAt;
 }
 
+// What a control call holds while it opens cameras: the devices it opens
+// (start), or every device (a camera set or a re-plan, which may close or
+// reopen any open camera).
+struct CameraControlHold {
+  std::vector<std::string> cameraIds;
+  bool wholeSet = false;
+};
+
 // The reopen jobs of one camera backend, by device id, and who may open a
 // device: the backend's reopen worker or a control call (start, startSet).
 // The backend keeps it under its lock and waits on its own condition. Audit
 // cluster "macOS reopen worker not coordinated with control calls":
 // - At most one job per device; scheduling it again changes nothing.
-// - The worker attempts one job at a time and none while a control call
-//   opens cameras. A control call first stops new attempts, then waits for a
-//   running one to end (join), so a device never gets a second session
-//   beside a reopen.
-// - A control call that commits a session for a device ends its job; a
-//   camera set ends the jobs of the devices it does not ask for.
+// - The worker attempts one job at a time, never one of a device a control
+//   call holds. A control call first holds its devices, then waits for a
+//   running attempt on one of them to end (join), so a device never gets a
+//   second session beside a reopen. A call on another device neither waits
+//   for nor stops an attempt.
+// - A control call that commits a session for a device ends its job. A
+//   camera set ends the jobs of the present devices it does not ask for; an
+//   absent (unplugged) device keeps its job, since no set can name it. A
+//   re-plan of the open cameras in another size ends no job.
 // - A failed attempt always leaves its job with the next backoff, so a camera
 //   under recovery is never left without a pending job.
 // - While a device has a job or a control call opens it, an open of it is
@@ -116,14 +128,13 @@ class CameraReopenJobs {
     return true;
   }
 
-  // The earliest due job, now attempting; nullopt while a control call opens
-  // cameras, while an attempt runs, or when no job is due.
+  // The earliest due job of a device no control call holds, now attempting;
+  // nullopt while an attempt runs or when no such job is due.
   std::optional<CameraReopenJob> takeDue(Clock::time_point now) {
-    const std::optional<Clock::time_point> due = nextDueAt();
-    if (!due || *due > now) {
+    const auto job = earliestFree();
+    if (job == jobs_.end() || job->second.nextAt > now) {
       return std::nullopt;
     }
-    const auto job = earliest();
     attempting_ = job->first;
     return job->second;
   }
@@ -131,10 +142,11 @@ class CameraReopenJobs {
   // When takeDue can hand out the next job; nullopt: not before a control
   // call or an attempt ends, or no job at all.
   std::optional<Clock::time_point> nextDueAt() const {
-    if (controlDepth_ > 0u || attempting_ || jobs_.empty()) {
+    const auto job = earliestFree();
+    if (job == jobs_.end()) {
       return std::nullopt;
     }
-    return earliest()->second.nextAt;
+    return job->second.nextAt;
   }
 
   bool attempting() const { return attempting_.has_value(); }
@@ -159,32 +171,47 @@ class CameraReopenJobs {
     job->second.nextAt = now + kCameraReopenBackoffs[step];
   }
 
-  // A control call begins to open `cameraIds` (calls nest): no attempt
-  // starts from here on. It must wait until attempting() is false before it
-  // touches a device.
-  void beginControl(const std::vector<std::string> &cameraIds) {
-    ++controlDepth_;
-    controlOpening_.insert(controlOpening_.end(), cameraIds.begin(), cameraIds.end());
+  // A control call begins (holds nest): no attempt of a held device starts
+  // from here on. The call must wait while mustJoin(hold) before it touches
+  // a device.
+  void beginControl(const CameraControlHold &hold) {
+    wholeSetHolds_ += hold.wholeSet ? 1u : 0u;
+    held_.insert(held_.end(), hold.cameraIds.begin(), hold.cameraIds.end());
   }
 
-  void endControl() {
-    if (controlDepth_ > 0u && --controlDepth_ == 0u) {
-      controlOpening_.clear();
+  void endControl(const CameraControlHold &hold) {
+    if (hold.wholeSet && wholeSetHolds_ > 0u) {
+      --wholeSetHolds_;
     }
+    for (const std::string &cameraId : hold.cameraIds) {
+      const auto entry = std::find(held_.begin(), held_.end(), cameraId);
+      if (entry != held_.end()) {
+        held_.erase(entry);
+      }
+    }
+  }
+
+  // An attempt runs on a device the call holds: it waits for that attempt.
+  bool mustJoin(const CameraControlHold &hold) const {
+    return attempting_ &&
+           (hold.wholeSet || std::find(hold.cameraIds.begin(), hold.cameraIds.end(),
+                                       *attempting_) != hold.cameraIds.end());
   }
 
   // A control call committed a session for the device: its job ends.
   void end(const std::string &cameraId) { jobs_.erase(cameraId); }
 
-  // A camera set asks for exactly `wanted`: the jobs of other devices end.
-  void keepOnly(const std::vector<std::string> &wanted) {
+  // A camera set asks for `requested` out of the `present` devices: the jobs
+  // of present devices it does not ask for end, an absent device keeps its
+  // job.
+  void endUnrequested(const std::vector<std::string> &requested,
+                      const std::vector<std::string> &present) {
     for (auto job = jobs_.begin(); job != jobs_.end();) {
-      if (std::find(wanted.begin(), wanted.end(), job->first) == wanted.end() &&
-          attempting_ != job->first) {
-        job = jobs_.erase(job);
-      } else {
-        ++job;
-      }
+      const bool isPresent =
+          std::find(present.begin(), present.end(), job->first) != present.end();
+      const bool isRequested =
+          std::find(requested.begin(), requested.end(), job->first) != requested.end();
+      job = isPresent && !isRequested ? jobs_.erase(job) : std::next(job);
     }
   }
 
@@ -198,7 +225,7 @@ class CameraReopenJobs {
     for (const auto &job : jobs_) {
       devices.push_back(job.first);
     }
-    for (const std::string &cameraId : controlOpening_) {
+    for (const std::string &cameraId : held_) {
       if (std::find(devices.begin(), devices.end(), cameraId) == devices.end()) {
         devices.push_back(cameraId);
       }
@@ -211,16 +238,28 @@ class CameraReopenJobs {
   void clear() { jobs_.clear(); }
 
  private:
-  std::map<std::string, CameraReopenJob>::const_iterator earliest() const {
-    return std::min_element(jobs_.begin(), jobs_.end(), [](const auto &a, const auto &b) {
-      return a.second.nextAt < b.second.nextAt;
-    });
+  // The job takeDue hands out next: none while an attempt runs or a camera
+  // set holds every device, else the earliest of a device no call holds.
+  std::map<std::string, CameraReopenJob>::const_iterator earliestFree() const {
+    auto earliest = jobs_.end();
+    if (attempting_ || wholeSetHolds_ > 0u) {
+      return earliest;
+    }
+    for (auto job = jobs_.begin(); job != jobs_.end(); ++job) {
+      const bool isHeld = std::find(held_.begin(), held_.end(), job->first) != held_.end();
+      if (!isHeld && (earliest == jobs_.end() || job->second.nextAt < earliest->second.nextAt)) {
+        earliest = job;
+      }
+    }
+    return earliest;
   }
 
   std::map<std::string, CameraReopenJob> jobs_;
   std::optional<std::string> attempting_;
-  size_t controlDepth_ = 0u;
-  std::vector<std::string> controlOpening_;
+  // Camera sets in progress, and the devices every control call in progress
+  // opens (one entry per hold).
+  size_t wholeSetHolds_ = 0u;
+  std::vector<std::string> held_;
 };
 
 }  // namespace broadify::meeting

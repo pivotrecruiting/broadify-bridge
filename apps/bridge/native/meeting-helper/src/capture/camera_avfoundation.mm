@@ -531,7 +531,9 @@ class AvFoundationCameraSource final : public CameraSource {
         setError("Requested camera index is not available.");
         return false;
       }
-      const ControlOpen control(*this, {camera->cameraId});
+      // Holds this device only: a reopen attempt of another camera neither
+      // delays this call nor is stopped by it.
+      const ControlOpen control(*this, {{camera->cameraId}, /*wholeSet=*/false});
 
       WarmStartTarget target;
       bool running = false;
@@ -585,15 +587,21 @@ class AvFoundationCameraSource final : public CameraSource {
     }
   }
 
+  bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
+                uint32_t height, uint32_t fps) override {
+    return openCameraSet(cameraIndices, width, height, fps, /*endUnrequestedJobs=*/true);
+  }
+
   // Additive set (camera_set_plan.h): open streams that already run as
   // requested stay untouched (the program camera never stops while it stays
   // in the set), missing cameras are opened beside them, cameras that are
   // no longer requested are closed once the new sessions run, and a stream
   // whose size or device changed is closed first and opened again. New
   // sessions start in parallel, so the call takes as long as the slowest
-  // camera, not the sum.
-  bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
-                uint32_t height, uint32_t fps) override {
+  // camera, not the sum. A camera set (startSet) ends the reopen jobs of the
+  // present devices it does not ask for; a re-plan (reopen) ends none.
+  bool openCameraSet(const std::vector<int> &cameraIndices, uint32_t width,
+                     uint32_t height, uint32_t fps, bool endUnrequestedJobs) {
     @autoreleasepool {
       if (cameraIndices.empty()) {
         setError("No cameras requested.");
@@ -623,14 +631,19 @@ class AvFoundationCameraSource final : public CameraSource {
       for (const auto &entry : requested) {
         requestedIds.push_back(entry.second);
       }
-      const ControlOpen control(*this, requestedIds);
+      const ControlOpen control(*this, {requestedIds, /*wholeSet=*/true});
 
       std::map<int, OpenCameraStream> openStreams;
       int programBefore = -1;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        // The set wants these devices only: other reopen jobs end.
-        reopenJobs_.keepOnly(requestedIds);
+        if (endUnrequestedJobs) {
+          std::vector<std::string> presentIds;
+          for (const CameraInfo &camera : cameras) {
+            presentIds.push_back(camera.cameraId);
+          }
+          reopenJobs_.endUnrequested(requestedIds, presentIds);
+        }
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -730,10 +743,13 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   // Opens the set again in another size (plan change, e.g. keying on/off):
-  // the additive startSet reopens exactly the streams whose size differs and
-  // is a no-op when nothing changed. Program camera first so it stays the
-  // program.
+  // the additive set reopens exactly the streams whose size differs and is a
+  // no-op when nothing changed. Program camera first so it stays the
+  // program. The set is read after a running reopen attempt ended, so a
+  // camera it just brought back stays; a camera whose attempt failed has no
+  // session to re-plan and keeps its job.
   bool reopen(uint32_t width, uint32_t height, uint32_t fps) override {
+    const ControlOpen control(*this, {{}, /*wholeSet=*/true});
     std::vector<int> indices;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -748,7 +764,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
       }
     }
-    return startSet(indices, width, height, fps);
+    return openCameraSet(indices, width, height, fps, /*endUnrequestedJobs=*/false);
   }
 
   // Asynchronous recovery of ONE camera by its device id (stall from the
@@ -1196,21 +1212,22 @@ class AvFoundationCameraSource final : public CameraSource {
     std::vector<id> notificationTokens;
   };
 
-  // A control call that may open `cameraIds` (start, startSet): from its
-  // start no reopen attempt begins, and it waits for a running one to end,
-  // so a device never gets a second session beside a reopen
-  // (camera_reopen_policy.h). Calls nest.
+  // A control call that may open cameras (start: its device; a set or a
+  // re-plan: every device): from its start no reopen attempt of a held
+  // device begins, and it waits for a running one to end, so a device never
+  // gets a second session beside a reopen (camera_reopen_policy.h). Calls
+  // nest.
   class ControlOpen {
    public:
-    ControlOpen(AvFoundationCameraSource &owner, const std::vector<std::string> &cameraIds)
-        : owner_(owner) {
+    ControlOpen(AvFoundationCameraSource &owner, CameraControlHold hold)
+        : owner_(owner), hold_(std::move(hold)) {
       std::unique_lock<std::mutex> lock(owner_.mutex_);
-      owner_.reopenJobs_.beginControl(cameraIds);
-      owner_.reopenCv_.wait(lock, [this] { return !owner_.reopenJobs_.attempting(); });
+      owner_.reopenJobs_.beginControl(hold_);
+      owner_.reopenCv_.wait(lock, [this] { return !owner_.reopenJobs_.mustJoin(hold_); });
     }
     ~ControlOpen() {
       std::lock_guard<std::mutex> lock(owner_.mutex_);
-      owner_.reopenJobs_.endControl();
+      owner_.reopenJobs_.endControl(hold_);
       owner_.reopenCv_.notify_all();
     }
     ControlOpen(const ControlOpen &) = delete;
@@ -1218,6 +1235,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
    private:
     AvFoundationCameraSource &owner_;
+    const CameraControlHold hold_;
   };
 
   // The device has a committed stream or is the program camera: a reopen of
