@@ -30,8 +30,21 @@ für Windows ADR-0009.
 - Zuschauer-Sessions: Die Bridge reserviert je Offer einen Platz (Grenze `BRIDGE_PGM_MAX_VIEWERS`). Browser, die neu
   laden oder Strom verlieren, schicken kein `pgm_webrtc_close`; deshalb gibt die Bridge den Platz frei, sobald der
   Helper `pgm_viewer_state` mit `closed`/`failed` meldet, gleicht alle 10 s gegen `pgm.sessions.list` ab und fragt
-  vor einer `pgm_viewer_limit`-Ablehnung noch einmal nach (der Helper räumt selbst: 10 s `disconnected`, 15 s nie
-  verbunden). Ohne diesen Abgleich sperrte ein paar Mal Neuladen alle Zuschauer aus (Befund 2026-10-24).
+  vor einer `pgm_viewer_limit`-Ablehnung noch einmal nach. Ohne diesen Abgleich sperrte ein paar Mal Neuladen alle
+  Zuschauer aus (Befund 2026-10-24).
+- Der Helper räumt selbst (`WebRtcPublisher::reapDead`, Regel `viewerReapDue` in `live_stream/viewer_reap.h`):
+  `failed`/`closed` sofort, nie verbunden nach 15 s, `disconnected` 15 s nach der Trennung. Die Frist zählt ab der
+  Trennung, nicht ab dem Anlegen; vorher hatte ein Zuschauer, der länger als 10 s lief, gar keine Frist (Audit
+  OUT-V4, PGM-V9). 15 s ist länger als die 8 s, die die Web-App selbst auf eine `disconnected`-Verbindung wartet.
+- libdatachannel 0.22.6 meldet `disconnected` nur, wenn die Gegenseite die Verbindung beendet (Tab zu), und
+  schließt sie gleich danach (`closed`). Der Platz eines geschlossenen Tabs wird also sofort frei
+  (`webrtc_loopback_test`). Bei einer kurzen Netzstörung bleibt die Verbindung im Helper `connected`, bis der
+  ICE-Consent nach 30 s abläuft; die Frist greift erst, wenn eine Bibliothek ein erholbares `disconnected` meldet.
+- An der Grenze ersetzt ein neues Offer den ältesten Zuschauer, den der Helper als `disconnected` meldet; die
+  Bridge schließt ihn im Helper. Ein Offer trägt keine Tab-Kennung: die Session-ID ist je Versuch neu, die
+  Nutzer-ID gilt für alle Tabs eines Nutzers. Den eigenen alten Zuschauer schließt die Web-App vor jedem neuen
+  Offer und beim Verlassen der Seite selbst. Ein Tab, der ohne Abmeldung verschwindet, hält seinen Platz bis zum
+  ICE-Consent-Ablauf (30 s).
 - Meeting-Programm im selben Viewer (ADR-0005): Encoder, Annex B, Bitraten-Leiter und WebRTC-Publisher liegen in
   `apps/bridge/native/live-stream` (`broadify::live`), genutzt vom PGM-Helper und vom Meeting-Helper. Der Meeting-
   Helper streamt sein zusammengesetztes Kamerabild über `ProgramStream` (`src/live/program_stream.cpp`, der
