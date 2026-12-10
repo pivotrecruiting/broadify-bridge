@@ -1780,6 +1780,47 @@ int main() {
     }
   }
 
+  // camera.open_set stamps the open time only when it opened the program
+  // camera. An additive set that keeps the running program session leaves
+  // it, so a camera.start of the stalled program camera right after the set
+  // still restarts it.
+  {
+    SyntheticCameraSource setCamera(twoCameras());
+    DirectRpc rpc(setCamera, landscapeOptions);
+    setDelivering(setCamera, "camera-a-key", false);
+    const auto openedAt = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraOpenedAt;
+    };
+    const auto opensOfA = [&setCamera] {
+      return sessions(setCamera.counters().opens, "camera-a-key");
+    };
+    const auto beforeFirstSet = std::chrono::steady_clock::now();
+    (void)rpc("{\"id\":\"s21\",\"method\":\"camera.open_set\",\"camera_indices\":[0]}");
+    if (opensOfA() != 1 || openedAt() < beforeFirstSet) {
+      fail("a camera.open_set that opened the program camera did not stamp its open time");
+    }
+    const auto stalledAt = std::chrono::steady_clock::now() - std::chrono::milliseconds(2000);
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().cameraStalled = true;
+      rpc.state().programCameraOpenedAt = stalledAt;
+    }
+    const std::string added =
+        rpc("{\"id\":\"s22\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1]}");
+    if (!contains(added, "\"ok\":true") || opensOfA() != 1 || openedAt() != stalledAt) {
+      std::cerr << added << std::endl;
+      fail("an additive camera.open_set stamped the open time of the program camera it kept");
+    }
+    const std::string restarted =
+        rpc("{\"id\":\"s23\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    if (!contains(restarted, "\"reopened\":true") || opensOfA() != 2) {
+      std::cerr << restarted << std::endl;
+      fail("a camera.start of the stalled program camera right after an additive "
+           "camera.open_set did not restart it");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }
