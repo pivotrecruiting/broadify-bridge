@@ -89,10 +89,13 @@ Programmplatz (`camera_reopen_policy.h`), eine PiP-Kamera uebernimmt das Program
 Events wie unter Windows: `camera_reopen_scheduled`, `camera_reopen_attempt`,
 `camera_reopen_success`, `camera_reopen_failure`. Der Fehler steht bis zum Erfolg oder zum
 Stopp sticky in `state.get.camera_last_error` / `camera_last_error_at`. Der Reopen-Worker
-schreibt nur diesen Sticky-Fehler. `state.get.last_error` und die Fehlerantwort eines
-Steuerbefehls nennen nur den Fehler eines Steuerbefehls: ein gescheitertes `camera.start`
-antwortet mit dem Fehler seines eigenen Oeffnens, auch wenn daneben ein Versuch einer anderen
-Kamera laeuft.
+schreibt nur diesen Sticky-Fehler, nie `lastError_` (`state.get.last_error`, Fehlerantwort
+eines Steuerbefehls); auch `recoverCamera` aus der Programmschleife schreibt ihn nicht. Ein
+gescheitertes `camera.start` antwortet so mit dem Fehler seines eigenen Oeffnens, auch wenn
+daneben ein Versuch einer anderen Kamera laeuft. Ein Schreiber ausserhalb der Steuerbefehle
+bleibt: der Schnitt der automatischen Regie in der Programmschleife ruft `setProgramCamera`,
+das `lastError_` bei einer nicht offenen Kamera setzt und bei einem Schnitt leert. Er faellt
+mit der automatischen Regie weg (Stufe 9c des Aufraeum-Plans).
 
 ### Bildstand-Ueberwachung (`pipeline/camera_stall_watch.h`)
 
