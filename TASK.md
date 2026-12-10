@@ -50,13 +50,16 @@ Local commits only; nothing is pushed.
 5. **Loop test** `frame_pipeline_loop_test`: the helper's sources without `main.cpp` and without every device
    backend (camera, screen, recorder, stream encoder, macOS app), stubs in their place, no ONNX/OpenVINO defines,
    CPU compositor through the environment. It opens two cameras through `handleRpc`, checks the program picture in
-   the frame store, a cut, the store rule without a reader, and pins the stall: `camera_stalled` after 1.5 s, no
-   `recoverCamera` within 3.6 s while the loop keeps ticking.
-6. **Docs.** Test camera section and table of pinned defects in `meeting-camera-lifecycle.md` (and a correction of
-   the stall reopen claim); flag and fault RPC in `meeting-helper-dev-setup.md`.
+   the frame store, a cut, the store rule without a reader, a mid-stream frame size change of the program camera,
+   and pins the stall of the program camera and of the PiP camera: `camera_stalled` (macOS: also
+   `pip_camera_stalled`) after 1.5 s, no reopen and no `recoverCamera` within 3.6 s while the loop keeps ticking.
+6. **Docs.** Test camera section and table of pinned defects in `meeting-camera-lifecycle.md`, with a column that
+   says which pins run on real code and which only on the test camera's copy of `camera_avfoundation.mm`; the
+   stall reopen claim corrected there and in `output-helper.md`; flag and fault RPC in `meeting-helper-dev-setup.md`.
 
 ## Acceptance criteria
-1. `camera_synthetic_test`: frames at the requested rate on a manual clock, stall and resume, frame age, warm switch
+1. `camera_synthetic_test`: frames at the requested rate on a manual clock, stall and resume, frame age, a reported
+   mode of another size changes the frame size, warm switch
    beside a running camera, a non-delivering camera refused as program, slow open (real wait), failed open always
    and per width, reorder keeps sessions under their open index, unplug stalls, hot-plug lists a new device,
    `recoverCamera` closes and opens one session, sticky error with time, fault RPC body and its errors.
@@ -64,15 +67,21 @@ Local commits only; nothing is pushed.
 3. `control_server_test`: every existing assertion runs on the test camera and passes; `camera.synthetic.fault`
    answers `unknown_method` without the flag and changes nothing, works with it; the five pins pass.
 4. `frame_pipeline_stall_test` pin passes; with the audit's fix idea (no reset on a non-window tick) it fails.
-5. `frame_pipeline_loop_test` passes in about 4 s; with the same fix idea it fails at the stall pin.
+5. `frame_pipeline_loop_test` passes in about 4 s, including a frame size change mid-stream; with the same fix idea
+   it fails at the program stall pin, and with the fix at the PiP call site only it fails at the PiP stall pin.
 6. Full ctest of the meeting helper passes on macOS. No status field, command, capability or error code changes; the
    helper without the flag behaves as before.
 
 ## Review
-- Round: 0/3
-- Verdict: (pending)
-- Must-fix (open):
-- Notes (non-blocking):
+- Round: 1/3
+- Verdict: four should-fix points from two reviewers, all acted on.
+- Must-fix (open): none
+- Fixed: PiP stall pinned at loop level (macOS); pins that rest on the test camera's copy of the macOS backend
+  (CTRL-10 close, CTRL-12/MAC-2 index-keyed sessions) marked in the test and in the doc table; stall reopen claim
+  corrected in `output-helper.md`; mid-stream frame size change through the real loop.
+- Notes (non-blocking): defects that live only in `camera_avfoundation.mm` / `camera_mediafoundation.cpp` stay
+  unpinned on real code; the copy-based pins need the fix PR to change `camera_synthetic.cpp` together with the
+  backend.
 - Handoff to human (if any):
 
 ## Verification
