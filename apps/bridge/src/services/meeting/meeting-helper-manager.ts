@@ -345,10 +345,9 @@ export function resolveMeetingHelperForwardedEnvArgs(
  */
 export function resolveMeetingHelperCameraUhdPortraitArgs(
   hostPlatform: NodeJS.Platform = platform(),
-  environment: NodeJS.ProcessEnv = process.env,
   host?: MeetingHostT,
 ): string[] {
-  const uhdPortrait = getMeetingCameraUhdPortrait(hostPlatform, environment, host);
+  const uhdPortrait = getMeetingCameraUhdPortrait(hostPlatform, host);
   if (!uhdPortrait || uhdPortrait.fps.length === 0) {
     return [];
   }

@@ -48,6 +48,27 @@ describe("MeetingProgramStream", () => {
     stream.dispose();
   });
 
+  it("passes the viewer's ladder profile to the helper, auto when the web app sends none", async () => {
+    const client = fakeClient(() => []);
+    const stream = new MeetingProgramStream({ env, platform, client: () => client as never, engineRunning: () => true });
+    await stream.offer({ ...(offer("a") as object), profile: "remote" } as never);
+    expect(client.programViewerOffer).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: "a", profile: "remote" }));
+    await stream.offer(offer("b"));
+    expect(client.programViewerOffer).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: "b", profile: "auto" }));
+    stream.dispose();
+  });
+
+  it("passes the helper's frame counters through, so a frozen viewer is diagnosed from the web", async () => {
+    // What program.stream.status reports (viewers, encoded/dropped frames, encoder restarts) is not re-shaped.
+    const client = fakeClient(() => []);
+    client.programStreamStatus = jest.fn(async () => ({
+      supported: true, active: true, viewers: 1, encoded_frames: 1234, dropped_frames: 5, encoder_restarts: 1, encoder: { backend: "videotoolbox" }, last_error: null,
+    })) as never;
+    const stream = new MeetingProgramStream({ env, platform, client: () => client as never, engineRunning: () => true });
+    await expect(stream.status()).resolves.toMatchObject({ enabled: true, engine_running: true, viewers: 1, encoded_frames: 1234, dropped_frames: 5, encoder_restarts: 1, bridge_viewers: 0 });
+    stream.dispose();
+  });
+
   it("binds close to the viewer who opened the session", async () => {
     const client = fakeClient(() => []);
     const stream = new MeetingProgramStream({ env, platform, client: () => client as never, engineRunning: () => true });

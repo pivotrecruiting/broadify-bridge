@@ -768,6 +768,9 @@ struct PipelineRuntimeState {
   bool keyerEnabled = false;
   bool framebusRunning = false;
   int previewClients = 0;
+  // WebRTC program stream viewers (part of previewClients): they get the
+  // preview heartbeat, MJPEG-only consumers do not.
+  int programStreamClients = 0;
   int vcamClients = 0;
   int vcamTcpClients = 0;
   int vcamShmReaders = 0;
@@ -2041,6 +2044,7 @@ void runFramePipeline(const Options &options,
       runtime.framebusRunning = state.framebusRunning;
       // MJPEG clients and the WebRTC program stream both consume PreviewFrameStore.
       runtime.previewClients = state.previewClientCount + state.programStreamClientCount;
+      runtime.programStreamClients = state.programStreamClientCount;
       runtime.vcamClients = state.vcamClientCount;
       runtime.vcamTcpClients = state.vcamTcpClientCount;
       runtime.vcamShmReaders = state.vcamShmReaderCount;
@@ -3823,6 +3827,18 @@ void runFramePipeline(const Options &options,
           !programFrame.empty() &&
           previewPublishGate.shouldPublish(shouldRenderProgram,
                                            previewConsumerActive, programStart);
+      // WebRTC program stream heartbeat (frame_pipeline_gating.h): with a
+      // viewer and a still program the cached frame goes out again once per
+      // second, so the viewer keeps receiving frames and a keyframe request is
+      // answered. Advances the heartbeat clock itself: without a running
+      // framebus nothing else does.
+      if (shouldPublishPreviewHeartbeat(runtime.programStreamClients,
+                                        !programFrame.empty(),
+                                        shouldPublishPreview,
+                                        staticHeartbeatDue)) {
+        shouldPublishPreview = true;
+        lastStaticHeartbeatAt = programStart;
+      }
       double downscaleRanMs = -1.0;
       if (shouldPublishPreview && downscalePreview) {
         // Only while a preview consumer is active and the gate publishes:

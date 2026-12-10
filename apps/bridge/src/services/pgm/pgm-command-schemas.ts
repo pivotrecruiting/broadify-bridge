@@ -76,6 +76,20 @@ export const PgmWebrtcOfferSchema = z
   })
   .strict();
 
+/**
+ * Ladder profile of the meeting program stream, picked by the web app per viewer:
+ * `remote` (720p30, ~2.5 Mbit/s) for TURN paths and thin uplinks, `lan` for
+ * source-native up to 1080p, `auto` (default) = lan. The helper lets the first
+ * viewer pick; later viewers join that encoder.
+ */
+export const MeetingProgramProfileSchema = z.enum(["auto", "lan", "remote"]);
+export type MeetingProgramProfileT = z.infer<typeof MeetingProgramProfileSchema>;
+
+/** `meeting_program_offer`: the PGM offer plus the optional ladder profile (additive; `pgm_webrtc_offer` stays strict). */
+export const MeetingProgramOfferSchema = PgmWebrtcOfferSchema.extend({
+  profile: MeetingProgramProfileSchema.optional(),
+}).strict();
+
 export const PgmWebrtcCloseSchema = z
   .object({
     session_id: PgmSessionIdSchema,
@@ -85,6 +99,7 @@ export const PgmWebrtcCloseSchema = z
 
 export type PgmSourceSelectT = z.infer<typeof PgmSourceSelectSchema>;
 export type PgmWebrtcOfferT = z.infer<typeof PgmWebrtcOfferSchema>;
+export type MeetingProgramOfferT = z.infer<typeof MeetingProgramOfferSchema>;
 export type PgmWebrtcCloseT = z.infer<typeof PgmWebrtcCloseSchema>;
 
 export const PgmSnapshotSchema = z.object({ quality: z.number().min(0.3).max(0.95).optional() }).strict();

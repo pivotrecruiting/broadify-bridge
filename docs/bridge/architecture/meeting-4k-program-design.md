@@ -1,8 +1,9 @@
 # Meeting: 4K-Programm ohne Keying (macOS), Entwurf
 
-Status: Entwurf vom 2026-11-24; Bridge-Seite umgesetzt am 2026-11-24 (Branch `feature/meeting-recording-4k`, nicht
-gepusht), `uhd` nur mit `BRIDGE_MEETING_UHD=1`, am Gerät nicht gemessen. Abweichungen vom Entwurf: Abschnitt 11;
-Review-Befunde vom 2026-11-24 und was daraus wurde: Abschnitt 12.
+Status: Entwurf vom 2026-11-24; Bridge-Seite umgesetzt am 2026-11-24 und auf `dev`. Am 2026-12-09 ohne Gerätetest
+freigegeben (Entscheidung des Auftraggebers): der Schalter `BRIDGE_MEETING_UHD` ist entfallen, das Host-Tor (Apple
+Silicon, mindestens 16 GB) bleibt, am Gerät nicht gemessen; der Gerätetest in Abschnitt 8 ist der noch ausstehende
+Abnahmetest. Abweichungen vom Entwurf: Abschnitt 11; Review-Befunde vom 2026-11-24 und was daraus wurde: Abschnitt 12.
 Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
 Basis: der Stapel Fähigkeiten → Codecs → 50/60 fps → Aufnahme-Upload (ADR-0010, ADR-0011). Gegenstück in der Web-App:
 `docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
@@ -98,9 +99,10 @@ mit zu hoher Bildrate meldet diesen Code). Nichts aus dem Patch wird übernommen
 
 ### 2.6 Freischaltung
 
-`uhd` wird nur gemeldet, wenn `BRIDGE_MEETING_UHD=1` gesetzt ist (gelesen in `getMeetingProgramFormatLimits`), bis der
-Gerätetest trägt; danach entfällt der Schalter und der `darwin`-Eintrag trägt `uhd` fest. Ohne Schalter verhält sich
-die Bridge bis auf `keyer_max_height`, das Probe-Feld `uhd`, die Kameraliste und die Datenraten-Tabelle wie heute.
+Bis zum 2026-12-09 wurde `uhd` nur mit `BRIDGE_MEETING_UHD=1` gemeldet (gelesen in `getMeetingProgramFormatLimits`);
+der Schalter sollte nach dem Gerätetest entfallen. Mit der Freigabe durch den Auftraggeber am 2026-12-09 (ohne
+Gerätetest) ist er entfallen: der `darwin`-Eintrag trägt `uhd` fest, und `getMeetingProgramFormatLimits` meldet es auf
+jedem Rechner, der das Host-Tor `isMeetingUhdHost` passiert (Apple Silicon, mindestens 16 GB).
 
 ### 2.7 Verträglichkeit
 
@@ -287,7 +289,7 @@ Protokoll und Bridge (TypeScript):
 - `packages/protocol/src/index.ts`: `MeetingCapabilitiesT.program_formats` um `keyer_max_height?` und `uhd?`, mit
   JSDoc wie im Abschnitt 2.
 - `apps/bridge/src/services/meeting/meeting-capabilities.ts` (+ `.test.ts`): `keyer_max_height: 1080` im Grundrahmen;
-  `uhd` im `darwin`-Eintrag hinter `BRIDGE_MEETING_UHD` (bis zur Freigabe); `getMeetingProgramFormatLimits` kopiert
+  `uhd` im `darwin`-Eintrag (bis zur Freigabe am 2026-12-09 hinter `BRIDGE_MEETING_UHD`); `getMeetingProgramFormatLimits` kopiert
   `uhd`; `isSupportedProgramFormat` nimmt Grundrahmen oder genau `uhd` im Querformat mit `uhd.fps` an;
   `resolveRecordingCapability` setzt `max_height` je Codec aus `encoder.uhd`; `findKeyerResolutionExcess` neben
   `findKeyerFpsExcess`; Konstante `MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE`.
@@ -335,7 +337,7 @@ Doku (mit der Umsetzung): `docs/bridge/features/meeting-status-contract.md` (Fä
 
 ## 7. Tests ohne Gerät
 
-- Jest: `meeting-capabilities.test.ts` (macOS mit und ohne Schalter, Windows; 3840×2160 bei 30 angenommen, bei 60
+- Jest: `meeting-capabilities.test.ts` (macOS mit und ohne qualifizierenden Rechner, Windows; 3840×2160 bei 30 angenommen, bei 60
   abgelehnt; 2160×3840 abgelehnt; `max_height` je Codec aus `uhd`; Codec ohne 4K → `program_format_exceeded`;
   Auflösungs-Überschreitung), `meeting-command-handler.test.ts` (Engine-Start 4K/Hochformat/Windows; Keyer an bei 4K
   abgelehnt mit Code und `data`, Helper nicht gefragt; Keyer aus läuft durch; Vorwärmen 3840×2160; interne Ebene mit
@@ -349,12 +351,15 @@ Doku (mit der Umsetzung): `docs/bridge/features/meeting-status-contract.md` (Fä
 - Befehle: `npm run lint`, `npm run test:jest`, `npm run build:protocol`, `npm run build:bridge`,
   `npm run build:meeting-helper` mit ctest.
 
-## 8. Gerätetest (später, nur nach Go des Auftraggebers)
+## 8. Gerätetest (Abnahmetest, noch offen; nur nach Go des Auftraggebers)
+
+Das 4K-Programm ist seit 2026-12-09 ohne diesen Test freigegeben (Entscheidung des Auftraggebers). Der Test bleibt der
+Abnahmetest, der noch zu fahren ist; bis dahin gilt: am Gerät nicht gemessen.
 
 Voraussetzungen: Go und Zeitfenster; RC-App geschlossen und eigene Bridge-Identität (die Dev-Bridge teilt sonst
 Bridge-ID, Relay und virtuelle Kamera mit der installierten App); Kamera, die wirklich 3840×2160 liefert (USB-Kamera
-mit 4K-Modus oder Kamera über eine 4K-Capture-Karte); interne SSD mit mindestens 60 GB frei; Teams oder Zoom; Bridge
-mit `BRIDGE_MEETING_UHD=1`. Dauer rund 60 bis 75 Minuten.
+mit 4K-Modus oder Kamera über eine 4K-Capture-Karte); interne SSD mit mindestens 60 GB frei; Teams oder Zoom. Ein
+Schalter ist seit der Freigabe nicht mehr nötig. Dauer rund 60 bis 75 Minuten.
 
 | Schritt | Auftraggeber tut | Wir messen |
 |---|---|---|
@@ -371,7 +376,8 @@ mit `BRIDGE_MEETING_UHD=1`. Dauer rund 60 bis 75 Minuten.
 | 11 | 30 Minuten H.264 4K30 | Datei spielt in QuickTime; Abschluss < 15 s; Größe ≈ 20 GB |
 | 12 | nur mit 4K60-Kamera: 4K50/60 mit Schalter für den Test | wie 4 und 5; Grundlage für die Entscheidung über `uhd.fps` |
 
-Ergebnis in ADR-0010 (Status) und `meeting-recording.md`; danach entfällt `BRIDGE_MEETING_UHD`.
+Ergebnis in ADR-0010 (Status) und `meeting-recording.md`. (`BRIDGE_MEETING_UHD` ist bereits mit der Freigabe am
+2026-12-09 entfallen.)
 
 ## 9. Risiken
 

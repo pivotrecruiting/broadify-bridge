@@ -847,8 +847,9 @@ the screen source).
 ADR-0010, addendum "4K nur ohne Keying, macOS" (owner's decision
 2026-11-24); design and device-test plan in
 `docs/bridge/architecture/meeting-4k-program-design.md`. **Implemented, not
-measured on a device; reported only with `BRIDGE_MEETING_UHD=1`** until the
-device test has passed.
+measured on a device; released on 2026-12-09 by owner decision without the
+device test** (the former switch `BRIDGE_MEETING_UHD` is gone; the device test
+in the design doc, section 8, remains the acceptance test to run).
 
 - **Contract:** `program_formats.uhd { width: 3840, height: 2160, fps: [25,
   30] }` (macOS on Apple Silicon with at least 16 GB only,

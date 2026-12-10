@@ -732,17 +732,18 @@ describe("meeting-helper-manager", () => {
 
   describe("camera arguments and rotations (ADR-0010 addendum 2026-11-26)", () => {
     const UHD_HOST = { arch: "arm64", totalMemoryBytes: 32 * 1024 ** 3 };
-    const RELEASED = { BRIDGE_MEETING_UHD: "1" } as NodeJS.ProcessEnv;
 
-    it("passes --camera-uhd-portrait-max-fps 30 only with the switch on a qualifying Mac", () => {
-      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", RELEASED, UHD_HOST)).toEqual([
+    it("passes --camera-uhd-portrait-max-fps 30 only on a qualifying Mac", () => {
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", UHD_HOST)).toEqual([
         "--camera-uhd-portrait-max-fps",
         "30",
       ]);
-      expect(resolveMeetingHelperCameraUhdPortraitArgs("darwin", {}, UHD_HOST)).toEqual([]);
-      expect(resolveMeetingHelperCameraUhdPortraitArgs("win32", RELEASED, UHD_HOST)).toEqual([]);
+      expect(resolveMeetingHelperCameraUhdPortraitArgs("win32", UHD_HOST)).toEqual([]);
       expect(
-        resolveMeetingHelperCameraUhdPortraitArgs("darwin", RELEASED, {
+        resolveMeetingHelperCameraUhdPortraitArgs("darwin", { ...UHD_HOST, arch: "x64" }),
+      ).toEqual([]);
+      expect(
+        resolveMeetingHelperCameraUhdPortraitArgs("darwin", {
           ...UHD_HOST,
           totalMemoryBytes: 8 * 1024 ** 3,
         }),

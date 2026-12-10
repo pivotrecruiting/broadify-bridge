@@ -28,25 +28,6 @@ export const MEETING_KEYER_FPS_UNSUPPORTED_CODE = "meeting_keyer_fps_unsupported
 export const MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE =
   "meeting_keyer_resolution_unsupported";
 
-/**
- * Release switch of the 4K program (ADR-0010, addendum "4K nur ohne Keying,
- * macOS"): `program_formats.uhd` is reported only with
- * BRIDGE_MEETING_UHD=1/true/on until the device test has passed. Everything
- * else of the 4K work (`keyer_max_height`, the probe's `uhd` flag, the
- * camera list's `uhd_fps`, the data rates) is in effect without it. Once
- * the device test carries, the switch goes and the `darwin` entry of
- * `MEETING_PROGRAM_FORMAT_LIMITS` reports `uhd` on every machine that
- * passes `isMeetingUhdHost`.
- */
-export const MEETING_UHD_ENV = "BRIDGE_MEETING_UHD";
-
-export function isMeetingUhdReleased(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  const raw = (env[MEETING_UHD_ENV] ?? "").trim().toLowerCase();
-  return raw === "1" || raw === "true" || raw === "on";
-}
-
 /** The machine the bridge runs on, as far as the 4K program cares. */
 export type MeetingHostT = {
   /** `process.arch` of the bridge build: "arm64" on Apple Silicon. */
@@ -74,7 +55,10 @@ export const MEETING_UHD_MIN_MEMORY_BYTES = 16 * 1024 ** 3;
  * least `MEETING_UHD_MIN_MEMORY_BYTES`. The encoder probe only says that an
  * encoder takes the size, not that the machine keeps up, and only an M1 Pro
  * has been measured; this keeps the envelope to the machines it is meant
- * for until more are measured.
+ * for until more are measured. The only gate of the 4K program since the
+ * owner's release of 2026-12-09 (ADR-0010): the former release switch
+ * `BRIDGE_MEETING_UHD` is gone, the device test of the design doc
+ * (section 8) remains the acceptance test to run.
  */
 export function isMeetingUhdHost(host: MeetingHostT): boolean {
   return host.arch === "arm64" && host.totalMemoryBytes >= MEETING_UHD_MIN_MEMORY_BYTES;
@@ -126,9 +110,9 @@ const MEETING_UHD_PROGRAM_FORMAT: NonNullable<MeetingProgramFormatLimitsT["uhd"]
  * Platforms whose program formats go beyond the base envelope. macOS runs
  * the program (and therefore the recording) at 50 and 60 fps as well; the
  * virtual camera and the previews get every second frame of those (ADR-0010).
- * macOS also runs the 4K program (`uhd`), reported only behind
- * `MEETING_UHD_ENV` until the device test. Windows stays on the base
- * envelope: its camera is capped at 1080p30.
+ * macOS also runs the 4K program (`uhd`) on every machine that passes
+ * `isMeetingUhdHost`. Windows stays on the base envelope: its camera is
+ * capped at 1080p30.
  */
 export const MEETING_PROGRAM_FORMAT_LIMITS: Readonly<
   Partial<Record<NodeJS.Platform, MeetingProgramFormatLimitsT>>
@@ -142,12 +126,10 @@ export const MEETING_PROGRAM_FORMAT_LIMITS: Readonly<
 
 /**
  * The program formats of a platform, as a copy the caller may hand out.
- * `uhd` is left out unless the release switch is set (`isMeetingUhdReleased`)
- * and the machine qualifies (`isMeetingUhdHost`).
+ * `uhd` is left out unless the machine qualifies (`isMeetingUhdHost`).
  */
 export function getMeetingProgramFormatLimits(
   platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env,
   host: MeetingHostT = currentMeetingHost(),
 ): MeetingProgramFormatLimitsT {
   const { uhd, ...limits } =
@@ -155,9 +137,7 @@ export function getMeetingProgramFormatLimits(
   return {
     ...limits,
     fps: [...limits.fps],
-    ...(uhd && isMeetingUhdReleased(env) && isMeetingUhdHost(host)
-      ? { uhd: { ...uhd, fps: [...uhd.fps] } }
-      : {}),
+    ...(uhd && isMeetingUhdHost(host) ? { uhd: { ...uhd, fps: [...uhd.fps] } } : {}),
   };
 }
 
@@ -185,15 +165,14 @@ export function isMeetingCameraRotationSupported(
  * `capabilities.meeting.camera_uhd_portrait`: the 4K camera picture of a
  * portrait program goes the same expensive way as the 4K program (4K capture
  * session, BGRA conversion, copy and texture upload per frame), so it has the
- * same gate - macOS, `isMeetingUhdHost` and the release switch
- * (`isMeetingUhdReleased`) - and needs the portrait program. Null elsewhere.
+ * same gate - macOS and `isMeetingUhdHost` - and needs the portrait program.
+ * Null elsewhere.
  */
 export function getMeetingCameraUhdPortrait(
   platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env,
   host: MeetingHostT = currentMeetingHost(),
 ): { fps: number[] } | null {
-  if (platform !== "darwin" || !isMeetingUhdReleased(env) || !isMeetingUhdHost(host)) {
+  if (platform !== "darwin" || !isMeetingUhdHost(host)) {
     return null;
   }
   return { fps: [...MEETING_CAMERA_UHD_PORTRAIT_FPS] };
@@ -268,8 +247,6 @@ type MeetingCapabilityDepsT = {
    * (`isRecordingUploadAvailable`, ADR-0011).
    */
   recordingUpload?: boolean;
-  /** Environment the release switches are read from (`MEETING_UHD_ENV`). */
-  env?: NodeJS.ProcessEnv;
   /** The machine (`isMeetingUhdHost`); this one by default. */
   host?: MeetingHostT;
 };
@@ -328,7 +305,7 @@ function resolveRecordingCapability(
  * every platform, so it does not depend on `program_portrait`.
  *
  * `program_formats` bounds what `meeting_engine_start` accepts (ADR-0010),
- * with `uhd` the 4K program behind its release switch, and with
+ * with `uhd` the 4K program where the machine qualifies, and with
  * `keyer_max_height` / `keyer_max_fps` the program size and frame rate
  * keying may be turned on at.
  *
@@ -362,11 +339,10 @@ export function getMeetingCapabilities(
     recordingProbe = null,
     recordingProbeState = "pending",
     recordingUpload = false,
-    env = process.env,
     host = currentMeetingHost(),
   } = deps;
-  const programFormats = getMeetingProgramFormatLimits(platform, env, host);
-  const cameraUhdPortrait = getMeetingCameraUhdPortrait(platform, env, host);
+  const programFormats = getMeetingProgramFormatLimits(platform, host);
+  const cameraUhdPortrait = getMeetingCameraUhdPortrait(platform, host);
   const recording = !MEETING_RECORDER_SUPPORTED_CODECS[platform]
     ? { codecs: [], upload_copy: false }
     : recordingProbe

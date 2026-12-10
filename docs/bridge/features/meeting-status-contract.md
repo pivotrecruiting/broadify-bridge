@@ -535,7 +535,7 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
     "fps": [25, 30, 50, 60], // number[], zulaessige Bildraten (macOS; sonst [25, 30])
     "keyer_max_fps": 30, // number, optional, seit Nov 2026; hoechste Programm-Bildrate, bei der Keying laeuft
     "keyer_max_height": 1080, // number, optional, seit Nov 2026 (4K); laengste kurze Programmkante, bei der Keying laeuft
-    "uhd": { "width": 3840, "height": 2160, "fps": [25, 30] } // object, optional, seit Nov 2026; 4K-Programm, nur macOS, nur Querformat, nie mit Keying; bis zum Geraetetest nur mit BRIDGE_MEETING_UHD=1
+    "uhd": { "width": 3840, "height": 2160, "fps": [25, 30] } // object, optional, seit Nov 2026; 4K-Programm, nur macOS auf Apple Silicon mit mindestens 16 GB, nur Querformat, nie mit Keying; seit 2026-12-09 ohne Schalter
   },
   "recording_probe": "done", // "pending" | "done" | "failed", optional, Zustand der Encoder-Probe
   "recording": { // object, optional, seit ADR-0010; steht genau bei recording_probe "done"
@@ -549,7 +549,7 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   "recording_upload": true, // boolean, optional, seit Nov 2026 (ADR-0011); Bridge kann fertige H.264/HEVC-Aufnahmen zur Plattform hochladen
   "graphics_format_guard": true, // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
   "camera_rotation": true, // boolean, optional, seit Nov 2026; meeting_camera_rotation_set, nur macOS in v1
-  "camera_uhd_portrait": { "fps": [25, 30] } // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB, bis zum Geraetetest nur mit BRIDGE_MEETING_UHD=1
+  "camera_uhd_portrait": { "fps": [25, 30] } // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB (seit 2026-12-09 ohne Schalter)
 }
 ```
 
@@ -576,9 +576,10 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   Hoehe bis `max_height` an, auch im Hochformat und mit Keying). Nur macOS,
   und dort nur auf Apple Silicon (`process.arch` `arm64`; ein Intel-Build
   meldet `x64`, auch unter Rosetta) mit mindestens 16 GB Arbeitsspeicher
-  (`isMeetingUhdHost`, Review 2026-11-24: gemessen ist bisher nur ein M1 Pro);
-  bis der Geraetetest traegt, nur mit `BRIDGE_MEETING_UHD=1` (auch `true`,
-  `on`). `uhd` haengt nicht an der Encoder-Probe. Ein Wechsel zwischen 1080p
+  (`isMeetingUhdHost`, Review 2026-11-24: gemessen ist bisher nur ein M1 Pro).
+  Seit 2026-12-09 ohne Schalter freigegeben (Entscheidung des Auftraggebers,
+  ohne Geraetetest; bis dahin nur mit `BRIDGE_MEETING_UHD=1`). `uhd` haengt
+  nicht an der Encoder-Probe. Ein Wechsel zwischen 1080p
   und 4K ist ein Engine-Neustart (`meeting_engine_restart_required` wie bei
   jedem Formatwechsel). Virtuelle Kamera, WebRTC-Programmstrom und
   MJPEG-Vorschau bekommen 1920x1080 (einmal exakt 2:1 heruntergerechnet), die

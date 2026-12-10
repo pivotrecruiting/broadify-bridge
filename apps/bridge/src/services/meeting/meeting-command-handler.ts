@@ -45,7 +45,7 @@ import {
 } from "./meeting-content-layers.js";
 import { getBridgeContext } from "../bridge-context.js";
 import { configureRecordingUpload } from "../postpro/recording-upload-service.js";
-import { PgmWebrtcCloseSchema, PgmWebrtcOfferSchema } from "../pgm/pgm-command-schemas.js";
+import { MeetingProgramOfferSchema, PgmWebrtcCloseSchema } from "../pgm/pgm-command-schemas.js";
 import { MeetingProgramStreamError, meetingProgramStream } from "./meeting-program-stream.js";
 import { openGuardedDownload } from "./media-download.js";
 import { fetchBackgroundImage } from "./background-image-store.js";
@@ -1518,7 +1518,7 @@ export async function handleMeetingCommand(
       return { success: true, data: meetingProgramStream.getSessions() };
     }
     case "meeting_program_offer": {
-      const offer = parseRelayPayload(PgmWebrtcOfferSchema, payload ?? {}, "Invalid payload for meeting_program_offer");
+      const offer = parseRelayPayload(MeetingProgramOfferSchema, payload ?? {}, "Invalid payload for meeting_program_offer");
       return runProgramStream(async () => {
         const answer = await meetingProgramStream.offer(offer);
         return {
