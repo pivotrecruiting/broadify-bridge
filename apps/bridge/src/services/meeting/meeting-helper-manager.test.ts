@@ -1852,23 +1852,28 @@ describe("meeting-helper-manager", () => {
           expect(fresh.engine).toMatchObject({ active_camera_index: 0 });
         });
 
-        it("reports no helper sections once the last good read is older than 15 s", async () => {
+        it("holds the sections for 15 s from the first failed read, however long that read waited", async () => {
+          let readable = true;
           const { manager } = armRunningManager(
-            jest
-              .fn()
-              .mockResolvedValueOnce({ camera_running: true })
-              .mockImplementation(requestFailed),
+            jest.fn(() =>
+              readable
+                ? Promise.resolve({ camera_running: true })
+                : requestFailed(),
+            ),
           );
+          const kept = { engine: { camera_running: true }, engine_stale: true };
           const now = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
           await manager.getFullStatus();
 
-          now.mockReturnValue(1_015_000);
-          await expect(manager.getFullStatus()).resolves.toMatchObject({
-            engine: { camera_running: true },
-            engine_stale: true,
-          });
+          // The next read waited 25 s behind a slow command before it failed.
+          readable = false;
+          now.mockReturnValue(1_025_000);
+          await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
 
-          now.mockReturnValue(1_015_001);
+          now.mockReturnValue(1_040_000);
+          await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
+
+          now.mockReturnValue(1_040_001);
           await expect(manager.getFullStatus()).resolves.toMatchObject({
             manager: { state: "running" },
             engine: null,
@@ -1876,6 +1881,13 @@ describe("meeting-helper-manager", () => {
             engine_stale: true,
             engineError: "state.get failed",
           });
+
+          // A good read starts the 15 s anew.
+          readable = true;
+          await manager.getFullStatus();
+          readable = false;
+          now.mockReturnValue(1_100_000);
+          await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
         });
 
         it("never reports the sections of an earlier engine run", async () => {
@@ -1964,6 +1976,62 @@ describe("meeting-helper-manager", () => {
             status: { engine: { camera_running: true }, engine_stale: true },
           });
           expect(recSpy).toHaveBeenLastCalledWith(true);
+        });
+
+        it("leaves the deck REC mirror and the session log alone until the engine is read or gone", async () => {
+          setBridgeContext({
+            userDataDir: "/tmp",
+            logPath: "/tmp/bridge.log",
+            logger: mockLogger,
+            publishBridgeEvent: mockPublishBridgeEvent,
+            postproApiUrl: "https://postpro.example",
+          });
+          const { streamDeckManager } =
+            require("../streamdeck/stream-deck-manager.js");
+          const recSpy = jest.spyOn(streamDeckManager, "setRecordingActive");
+          const sessionEvents = (): string[] =>
+            (recordSwitcherEvent as jest.Mock).mock.calls.map(
+              ([event]) => event.type,
+            );
+          const { manager, internals } = armRunningManager(
+            jest
+              .fn()
+              .mockResolvedValueOnce({ camera_running: true })
+              .mockImplementation(requestFailed),
+          );
+          (internals.client as FakeClientT).recordingStatus.mockResolvedValue({
+            recording: { active: true },
+          });
+          const publish = (internals as StatusInternalsT).publishStatus.bind(internals);
+          const now = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+
+          await publish("status_poll", false);
+          await publish("status_poll", false);
+          // Past the 15 s: the snapshot carries no recording any more.
+          now.mockReturnValue(1_015_001);
+          await publish("status_poll", false);
+
+          expect(lastStatusEvent().status).toMatchObject({
+            recording: null,
+            engine_stale: true,
+          });
+          expect(recSpy).not.toHaveBeenCalledWith(false);
+          expect(sessionEvents()).toEqual(["recording_started"]);
+
+          // The exit is known: it ends the recording for both.
+          internals.handleProcessExit(1);
+          manager.beginShutdown();
+          await new Promise((resolve) => setImmediate(resolve));
+
+          expect(lastStatusEvent().status).toMatchObject({
+            engine: null,
+            engine_stale: false,
+          });
+          expect(recSpy).toHaveBeenLastCalledWith(false);
+          expect(sessionEvents()).toEqual([
+            "recording_started",
+            "recording_stopped",
+          ]);
         });
       });
 

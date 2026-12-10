@@ -131,11 +131,12 @@ const HELPER_PING_DELAY_MS = 100;
 // status poll before a still-running helper process is treated as crashed
 // (its control channel is gone for good, e.g. the Windows pipe thread died).
 const HELPER_CONTROL_CHANNEL_LOST_THRESHOLD = 5;
-// How long the helper sections of the last good status read stand in for a
-// failed one (`engine_stale`). Long enough for a read that timed out and the
-// next one; short enough that a client which does not read `engine_stale`
-// never shows a long-gone engine state as current.
-const ENGINE_STALE_MAX_AGE_MS = 15_000;
+// How long the helper sections of the last good status read stand in for
+// failed ones (`engine_stale`), counted from the first failed read: a read
+// that waited behind a slow command fails long after the last good one.
+// Short enough that a client which does not read `engine_stale` never shows
+// a long-gone engine state as current.
+const ENGINE_STALE_HOLD_MS = 15_000;
 const MACOS_LAUNCH_SERVICES_HELPER_PING_ATTEMPTS = 80;
 const CAMERA_PERMISSION_COMPLETION_POLL_ATTEMPTS = 120;
 const CAMERA_PERMISSION_COMPLETION_POLL_DELAY_MS = 500;
@@ -897,12 +898,13 @@ export class MeetingHelperManager {
   /**
    * Helper sections of the last good status read, for `engine_stale`. Tied to
    * the client they were read through, so they never outlive their engine
-   * run: every start creates a new client.
+   * run: every start creates a new client. `failingSince` is the time of the
+   * first failed read after them.
    */
   private lastHelperRead: {
     client: MeetingHelperClient;
-    at: number;
     sections: MeetingHelperSectionsT;
+    failingSince: number | null;
   } | null = null;
   private pendingPublishReasons = new Set<string>();
   private publishCoalesceTimer: NodeJS.Timeout | null = null;
@@ -1365,7 +1367,7 @@ export class MeetingHelperManager {
             : undefined,
         camera_permission_status: permission ?? null,
       };
-      this.lastHelperRead = { client, at: Date.now(), sections };
+      this.lastHelperRead = { client, sections, failingSince: null };
       return this.composeStatus(sections);
     } catch (error: unknown) {
       if (engineGone()) {
@@ -1381,17 +1383,29 @@ export class MeetingHelperManager {
       // Transient control failure: the engine state is unknown, not absent.
       // Keep what the helper last said and mark it stale (and keep the call
       // state: a helper that comes back within the falling hysteresis
-      // continues the same call). A failure that outlasts
-      // ENGINE_STALE_MAX_AGE_MS reports no helper sections, as before.
-      const lastRead = this.lastHelperRead;
-      return this.composeStatus(
-        lastRead?.client === client &&
-          Date.now() - lastRead.at <= ENGINE_STALE_MAX_AGE_MS
-          ? lastRead.sections
-          : this.emptyHelperSections(),
-        message,
-      );
+      // continues the same call).
+      return this.composeStatus(this.keptHelperSections(client), message);
     }
+  }
+
+  /**
+   * Helper sections of a status whose read failed: those of the last good
+   * read of this engine run, for ENGINE_STALE_HOLD_MS from the first failed
+   * read after it. Without such a read, and after that time, none, as
+   * before.
+   */
+  private keptHelperSections(
+    client: MeetingHelperClient,
+  ): MeetingHelperSectionsT {
+    const lastRead = this.lastHelperRead;
+    if (lastRead?.client !== client) {
+      return this.emptyHelperSections();
+    }
+    const now = Date.now();
+    lastRead.failingSince ??= now;
+    return now - lastRead.failingSince <= ENGINE_STALE_HOLD_MS
+      ? lastRead.sections
+      : this.emptyHelperSections();
   }
 
   /** Helper sections of a status without a helper answer. */
@@ -2051,19 +2065,25 @@ export class MeetingHelperManager {
 
   private async publishStatus(reason: string, force: boolean): Promise<void> {
     const status = await this.getFullStatus();
-    this.recordSessionEvents(status as unknown as Record<string, unknown>);
+    // Unknown is not stopped: a snapshot the helper was not read for
+    // (`engine_stale`) leaves the session log and the deck's REC mirror as
+    // they are. A stopped or exited engine is not stale and resets both.
+    if (!status.engine_stale) {
+      this.recordSessionEvents(status as unknown as Record<string, unknown>);
+      // Single writer for the deck's REC mirror: derived from the same
+      // snapshot every other consumer sees, so the key can no longer diverge
+      // from the real recorder state (idempotent - only re-renders on change).
+      const recording = status.recording;
+      streamDeckManager.setRecordingActive(
+        !!recording &&
+          typeof recording === "object" &&
+          (recording as Record<string, unknown>).active === true,
+      );
+    }
     // Recording upload (ADR-0011): a finished recording is enqueued from the
-    // same snapshot; a no-op on a bridge that cannot upload.
+    // same snapshot; a no-op on a bridge that cannot upload. It has its own
+    // rule for a snapshot with `engineError`.
     noteMeetingStatusForRecordingUpload(status as unknown as Record<string, unknown>);
-    // Single writer for the deck's REC mirror: derived from the same snapshot
-    // every other consumer sees, so the key can no longer diverge from the
-    // real recorder state (idempotent - only re-renders on change).
-    const recording = status.recording;
-    streamDeckManager.setRecordingActive(
-      !!recording &&
-        typeof recording === "object" &&
-        (recording as Record<string, unknown>).active === true,
-    );
     const keyer = status.keyer;
     if (keyer && typeof keyer === "object") {
       const runtimeStatus = (keyer as Record<string, unknown>).status;
