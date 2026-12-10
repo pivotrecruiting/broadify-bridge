@@ -149,7 +149,6 @@ struct CameraStallStream {
   int cameraIndex = -1;
   CameraStallRole role = CameraStallRole::Standby;
   uint64_t latestFrameNs = 0;
-  bool openPending = false;
 };
 
 // A step of one camera that the loop reports (and acts on).
@@ -169,48 +168,62 @@ class CameraStallWatches {
  public:
   explicit CameraStallWatches(bool recoveryEnabled) : recoveryEnabled_(recoveryEnabled) {}
 
-  // One program tick over every open camera. A camera missing from `streams`
-  // is no longer open: its watch goes with it. Returns the cameras whose step
-  // has something to report.
+  // One program tick over every open camera. `pendingOpens` names the cameras
+  // an open is pending for: they are not counted, and one whose session is
+  // gone meanwhile (a reopen closed it) keeps its watch and its role. Any
+  // other camera missing from `streams` is no longer open: its watch goes.
+  // Returns the cameras whose step has something to report.
   std::vector<CameraStallReport> tick(CameraStallClock::time_point at,
                                       const std::vector<CameraStallStream> &streams,
+                                      const std::vector<std::string> &pendingOpens,
                                       bool graceActive, bool vcamHoldsProgramPicture) {
+    const auto pending = [&pendingOpens](const std::string &stableKey) {
+      return std::find(pendingOpens.begin(), pendingOpens.end(), stableKey) !=
+             pendingOpens.end();
+    };
     std::vector<CameraStallReport> reports;
-    std::map<std::string, CameraStallWatch> open;
-    programStalled_ = false;
-    pipStalled_ = false;
+    std::map<std::string, Watched> open;
     for (const CameraStallStream &stream : streams) {
       const auto known = watches_.find(stream.stableKey);
       const auto [entry, added] = open.emplace(
-          stream.stableKey, known == watches_.end() ? CameraStallWatch{} : known->second);
+          stream.stableKey, known == watches_.end() ? Watched{} : known->second);
       if (!added) {
         continue;  // One watch per camera, one tick per program tick.
       }
-      CameraStallWatch &watch = entry->second;
+      Watched &watched = entry->second;
+      watched.role = stream.role;
+      watched.listed = true;
       CameraStallTick tick;
       tick.at = at;
       tick.latestFrameNs = stream.latestFrameNs;
-      tick.paused = graceActive || stream.openPending;
+      tick.paused = graceActive || pending(stream.stableKey);
       tick.vcamHoldsPicture =
           stream.role == CameraStallRole::Program && vcamHoldsProgramPicture;
-      CameraStallStep step = watch.tick(tick);
+      CameraStallStep step = watched.watch.tick(tick);
       step.reopenDue = step.reopenDue && recoveryEnabled_;
-      programStalled_ =
-          programStalled_ || (stream.role == CameraStallRole::Program && watch.stalled());
-      pipStalled_ = pipStalled_ || (stream.role == CameraStallRole::Pip && watch.stalled());
       if (step.stalled || step.recovered || step.reopenDue) {
         CameraStallReport report;
         report.stableKey = stream.stableKey;
         report.cameraIndex = stream.cameraIndex;
         report.role = stream.role;
         report.step = step;
-        report.withoutFrameMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(watch.withoutFrame()).count();
-        report.reopens = watch.reopens();
+        report.withoutFrameMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    watched.watch.withoutFrame())
+                                    .count();
+        report.reopens = watched.watch.reopens();
         reports.push_back(std::move(report));
       }
     }
+    for (const auto &[stableKey, watched] : watches_) {
+      if (pending(stableKey) && open.count(stableKey) == 0u) {
+        Watched carried = watched;
+        carried.listed = false;
+        open.emplace(stableKey, std::move(carried));
+      }
+    }
     watches_ = std::move(open);
+    programStalled_ = stalledIn(CameraStallRole::Program);
+    pipStalled_ = stalledIn(CameraStallRole::Pip);
     return reports;
   }
 
@@ -226,8 +239,33 @@ class CameraStallWatches {
   bool pipStalled() const { return pipStalled_; }
 
  private:
+  struct Watched {
+    CameraStallWatch watch;
+    // Its role on the last tick it was listed.
+    CameraStallRole role = CameraStallRole::Standby;
+    // Listed on this tick (false: kept while its open is pending).
+    bool listed = false;
+  };
+
+  // The camera in `role` on this tick is stalled. A kept camera stands in for
+  // its last role only while no listed camera has that role.
+  bool stalledIn(CameraStallRole role) const {
+    const auto inRole = [role](bool listed) {
+      return [role, listed](const auto &entry) {
+        return entry.second.listed == listed && entry.second.role == role;
+      };
+    };
+    const auto listed = std::find_if(watches_.begin(), watches_.end(), inRole(true));
+    if (listed != watches_.end()) {
+      return listed->second.watch.stalled();
+    }
+    return std::any_of(watches_.begin(), watches_.end(), [&](const auto &entry) {
+      return inRole(false)(entry) && entry.second.watch.stalled();
+    });
+  }
+
   bool recoveryEnabled_;
-  std::map<std::string, CameraStallWatch> watches_;
+  std::map<std::string, Watched> watches_;
   bool programStalled_ = false;
   bool pipStalled_ = false;
 };

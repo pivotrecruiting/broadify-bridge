@@ -209,13 +209,12 @@ void testVirtualCameraDelaysTheReopen() {
 }
 
 CameraStallStream stream(const std::string &key, int index, CameraStallRole role,
-                         uint64_t latestFrameNs, bool openPending = false) {
+                         uint64_t latestFrameNs) {
   CameraStallStream result;
   result.stableKey = key;
   result.cameraIndex = index;
   result.role = role;
   result.latestFrameNs = latestFrameNs;
-  result.openPending = openPending;
   return result;
 }
 
@@ -245,7 +244,7 @@ void testEveryOpenCamera() {
          stream("pip", 1, CameraStallRole::Pip, 1u),
          stream("standby", 2, CameraStallRole::Standby, 1u),
          stream("delivering", 3, CameraStallRole::Standby, frameNs)},
-        false, false);
+        {}, false, false);
     programReopens += reportsOf(reports, "program", &CameraStallStep::reopenDue);
     pipReopens += reportsOf(reports, "pip", &CameraStallStep::reopenDue);
     standbyReopens += reportsOf(reports, "standby", &CameraStallStep::reopenDue);
@@ -263,12 +262,12 @@ void testEveryOpenCamera() {
   auto reports = watches.tick(kBase + seconds(4),
                               {stream("program", 0, CameraStallRole::Standby, 1u),
                                stream("delivering", 3, CameraStallRole::Program, frameNs + 1u)},
-                              false, false);
+                              {}, false, false);
   expect(!watches.programStalled() && !watches.pipStalled(),
          "the flags follow the cameras in program and PiP");
   // The PiP camera closed; opened again it starts with a fresh watch.
   reports = watches.tick(kBase + seconds(4) + tick,
-                         {stream("pip", 1, CameraStallRole::Pip, 1u)}, false, false);
+                         {stream("pip", 1, CameraStallRole::Pip, 1u)}, {}, false, false);
   expect(reports.empty() && !watches.pipStalled(), "a closed camera's watch goes with it");
 }
 
@@ -280,7 +279,7 @@ void testPendingGraceAndSwitch() {
     int stalls = 0;
     for (CameraStallClock::duration since{}; since <= seconds(10); since += tick) {
       const auto reports = watches.tick(
-          kBase + since, {stream("program", 0, CameraStallRole::Program, 1u, /*openPending=*/true)},
+          kBase + since, {stream("program", 0, CameraStallRole::Program, 1u)}, {"program"},
           false, false);
       reopens += reportsOf(reports, "program", &CameraStallStep::reopenDue);
       stalls += reportsOf(reports, "program", &CameraStallStep::stalled);
@@ -293,7 +292,7 @@ void testPendingGraceAndSwitch() {
     int reopens = 0;
     for (CameraStallClock::duration since{}; since <= seconds(5); since += tick) {
       const auto reports =
-          watches.tick(kBase + since, {stream("program", 0, CameraStallRole::Program, 1u)},
+          watches.tick(kBase + since, {stream("program", 0, CameraStallRole::Program, 1u)}, {},
                        since < seconds(3), false);
       reopens += reportsOf(reports, "program", &CameraStallStep::reopenDue);
       if (since < milliseconds(4400)) {
@@ -309,7 +308,7 @@ void testPendingGraceAndSwitch() {
     int stalls = 0;
     for (CameraStallClock::duration since{}; since <= seconds(20); since += tick) {
       const auto reports = watches.tick(
-          kBase + since, {stream("program", 0, CameraStallRole::Program, 1u)}, false, false);
+          kBase + since, {stream("program", 0, CameraStallRole::Program, 1u)}, {}, false, false);
       reopens += reportsOf(reports, "program", &CameraStallStep::reopenDue);
       stalls += reportsOf(reports, "program", &CameraStallStep::stalled);
     }
@@ -324,13 +323,56 @@ void testPendingGraceAndSwitch() {
       const auto reports = watches.tick(kBase + since,
                                         {stream("program", 0, CameraStallRole::Program, 1u),
                                          stream("pip", 1, CameraStallRole::Pip, 1u)},
-                                        false, /*vcamHoldsProgramPicture=*/true);
+                                        {}, false, /*vcamHoldsProgramPicture=*/true);
       programReopens += reportsOf(reports, "program", &CameraStallStep::reopenDue);
       pipReopens += reportsOf(reports, "pip", &CameraStallStep::reopenDue);
     }
     expect(programReopens == 0 && pipReopens == 1,
            "the virtual-camera rule holds the program camera only");
   }
+}
+
+// A camera whose session a reopen closed is not listed while its open is
+// pending: it keeps its watch and its role for the flags, unless a listed
+// camera has that role; once nothing is pending for it, its watch goes.
+void testPendingCameraWithoutSession() {
+  const auto tick = tickOf(30u);
+  CameraStallWatches watches(true);
+  CameraStallClock::duration since{};
+  for (; since <= seconds(2); since += tick) {
+    watches.tick(kBase + since,
+                 {stream("program", 0, CameraStallRole::Program, 1u),
+                  stream("pip", 1, CameraStallRole::Pip, 1u)},
+                 {}, false, false);
+  }
+  expect(watches.programStalled() && watches.pipStalled(), "both cameras stalled");
+  // Both are being reopened; the program camera stays listed (the loop adds
+  // it from its program pointer), the PiP camera has no session.
+  auto reports = watches.tick(kBase + since, {stream("program", 0, CameraStallRole::Program, 1u)},
+                              {"program", "pip"}, false, false);
+  expect(reports.empty() && watches.programStalled() && watches.pipStalled(),
+         "a pending camera without a session keeps its stall");
+  // A cut: another camera is the program now; the pending one is no stand-in.
+  reports = watches.tick(kBase + since + tick,
+                         {stream("other", 2, CameraStallRole::Program, 7u)}, {"program", "pip"},
+                         false, false);
+  expect(!watches.programStalled() && watches.pipStalled(),
+         "a listed camera wins its role over a pending one");
+  // The PiP camera comes back with a frame: recovered.
+  reports = watches.tick(kBase + since + tick + tick,
+                         {stream("other", 2, CameraStallRole::Program, 7u),
+                          stream("pip", 1, CameraStallRole::Pip, 9u)},
+                         {"program"}, false, false);
+  expect(reportsOf(reports, "pip", &CameraStallStep::recovered) == 1 && !watches.pipStalled(),
+         "the reopened camera's first frame ends its stall");
+  // Nothing pending and not listed: the old program camera's watch goes.
+  watches.tick(kBase + since + tick * 3, {stream("other", 2, CameraStallRole::Program, 7u)}, {},
+               false, false);
+  watches.tick(kBase + since + tick * 4,
+               {stream("other", 2, CameraStallRole::Program, 7u),
+                stream("program", 0, CameraStallRole::Pip, 1u)},
+               {}, false, false);
+  expect(!watches.pipStalled(), "a camera that left starts with a fresh watch");
 }
 
 }  // namespace
@@ -343,6 +385,7 @@ int main() {
   testVirtualCameraDelaysTheReopen();
   testEveryOpenCamera();
   testPendingGraceAndSwitch();
+  testPendingCameraWithoutSession();
   std::cout << "frame_pipeline_stall_test passed" << std::endl;
   return 0;
 }

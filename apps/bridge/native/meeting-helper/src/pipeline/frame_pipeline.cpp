@@ -836,10 +836,6 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
                                                       int pipCameraIndex,
                                                       uint64_t programFrameNs) {
   const int programIndex = camera.activeCameraIndex();
-  const std::vector<std::string> opening = camera.pendingCameraOpens();
-  const auto openPending = [&opening](const std::string &stableKey) {
-    return std::find(opening.begin(), opening.end(), stableKey) != opening.end();
-  };
   std::vector<CameraStallStream> streams;
   bool programListed = false;
   for (const CameraStreamStatus &status : camera.openCameraStatus()) {
@@ -853,7 +849,6 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
                   : status.cameraIndex == pipCameraIndex ? CameraStallRole::Pip
                                                          : CameraStallRole::Standby;
     stream.latestFrameNs = status.latestFrameNs;
-    stream.openPending = openPending(status.stableKey);
     programListed = programListed || stream.role == CameraStallRole::Program;
     streams.push_back(std::move(stream));
   }
@@ -863,7 +858,6 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
     program.cameraIndex = programIndex;
     program.role = CameraStallRole::Program;
     program.latestFrameNs = programFrameNs;
-    program.openPending = openPending(program.stableKey);
     streams.push_back(std::move(program));
   }
   return streams;
@@ -2297,7 +2291,8 @@ void runFramePipeline(const Options &options,
         for (const CameraStallReport &report : cameraStallWatches.tick(
                  programStart,
                  openCameraStallStreams(camera, runtime.pipCameraIndex, lastCameraTimestampNs),
-                 programStart < runtime.cameraStallGraceUntil, vcamHoldsProgramPicture)) {
+                 camera.pendingCameraOpens(), programStart < runtime.cameraStallGraceUntil,
+                 vcamHoldsProgramPicture)) {
           reportCameraStall(report, camera, state, options);
         }
       } else {
