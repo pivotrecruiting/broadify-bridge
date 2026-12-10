@@ -98,7 +98,7 @@ export class MeetingProgramStream {
     const env = parsePgmEnv(this.deps.env);
     const client = this.requireClient();
     if (!this.sessions.reserve(payload.session_id, payload.viewer_user_id, payload.label ?? null)) {
-      await this.reconcileSessions();
+      await this.reconcileSessions(true);
       if (!this.sessions.reserve(payload.session_id, payload.viewer_user_id, payload.label ?? null)) {
         throw new MeetingProgramStreamError("pgm_viewer_limit", `Viewer limit reached (${env.maxViewers}).`);
       }
@@ -155,8 +155,12 @@ export class MeetingProgramStream {
     return { enabled: env.enabled, engine_running: engineRunning, ...helper, bridge_viewers: this.sessions.count(), max_viewers: env.maxViewers };
   }
 
-  /** Drops sessions whose PeerConnection the helper no longer has (or all of them when the engine stopped). */
-  async reconcileSessions(): Promise<string[]> {
+  /**
+   * Drops sessions whose PeerConnection the helper no longer has (or all of
+   * them when the engine stopped). `makeRoom` (an offer at the cap): the
+   * oldest disconnected viewer is replaced too and closed in the helper.
+   */
+  async reconcileSessions(makeRoom = false): Promise<string[]> {
     const client = this.deps.client();
     if (!client || !this.deps.engineRunning()) {
       const dropped = this.sessions.list().map((s) => s.sessionId);
@@ -164,14 +168,19 @@ export class MeetingProgramStream {
       this.stopReconcile();
       return dropped;
     }
-    let live: Set<string>;
+    let helperSessions: Array<{ viewer_id: string; state: string }>;
     try {
-      const result = await client.programSessionsList();
-      live = new Set(result.sessions.filter((s) => !isDeadViewerState(s.state)).map((s) => s.viewer_id));
+      helperSessions = (await client.programSessionsList()).sessions;
     } catch {
       return [];
     }
+    const live = new Set(helperSessions.filter((s) => !isDeadViewerState(s.state)).map((s) => s.viewer_id));
     const dropped = this.sessions.reconcile(live);
+    const replaced = makeRoom ? this.sessions.releaseOldestDisconnected(helperSessions) : null;
+    if (replaced) {
+      dropped.push(replaced);
+      await client.programViewerClose(replaced).catch(() => undefined);
+    }
     if (this.sessions.count() === 0) {
       this.stopReconcile();
     }

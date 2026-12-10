@@ -48,6 +48,26 @@ describe("MeetingProgramStream", () => {
     stream.dispose();
   });
 
+  it("replaces the oldest disconnected viewer at the cap instead of refusing (offers carry no tab identity)", async () => {
+    let now = 1000;
+    let live: Array<{ viewer_id: string; state: string }> = [];
+    const client = fakeClient(() => live);
+    const stream = new MeetingProgramStream({ env, platform, client: () => client as never, engineRunning: () => true, now: () => now });
+    await stream.offer(offer("a"));
+    now = 2000;
+    await stream.offer(offer("b"));
+    // The helper still holds viewer "a" in its disconnect grace (a reloaded tab, say).
+    live = [{ viewer_id: "a", state: "disconnected" }, { viewer_id: "b", state: "connected" }];
+    await expect(stream.offer(offer("c"))).resolves.toMatchObject({ sdp: "answer", active_viewers: 2 });
+    expect(client.programViewerClose).toHaveBeenCalledWith("a");
+    expect(stream.getSessions().sessions.map((s) => s.session_id).sort()).toEqual(["b", "c"]);
+    // A periodic reconcile never replaces anyone.
+    live = [{ viewer_id: "b", state: "disconnected" }, { viewer_id: "c", state: "connected" }];
+    await expect(stream.reconcileSessions()).resolves.toEqual([]);
+    expect(client.programViewerClose).toHaveBeenCalledTimes(1);
+    stream.dispose();
+  });
+
   it("passes the viewer's ladder profile to the helper, auto when the web app sends none", async () => {
     const client = fakeClient(() => []);
     const stream = new MeetingProgramStream({ env, platform, client: () => client as never, engineRunning: () => true });
