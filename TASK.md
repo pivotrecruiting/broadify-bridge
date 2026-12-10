@@ -10,7 +10,8 @@ development machine; this workflow is their only compile before a device session
 Review round: pin that no job or step drops out of pull request runs unnoticed, and say plainly what a pull request
 run does not compile and when no run starts at all.
 
-Local commits only; nothing is pushed. No source change, `release.yml` and `test-release.yml` stay untouched.
+No source change except one compile fix the first pull request run found (below); `release.yml` and
+`test-release.yml` stay untouched.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
@@ -98,3 +99,9 @@ Local commits only; nothing is pushed. No source change, `release.yml` and `test
   Ten in-memory mutants of the workflow (event condition on a job, on a step, through `github.event`,
   `github.head_ref`, `github.ref` and `GITHUB_EVENT_NAME`; `types` and `paths-ignore` on the trigger; upload without
   its condition) each turn the contract test red; eight of them passed before the review round
+
+## First pull request run
+The first run on the pull request found a compile error that is already on `dev` since the program stream
+heartbeat: `mf_encoder.cpp` called the private `Session::failed()` from the encoder (`broken()`), error C2248.
+Releases do not build the Media Foundation encoder, so nothing noticed it. Fix: `failed()` moved into the public
+section of `Session`; no behaviour change.
