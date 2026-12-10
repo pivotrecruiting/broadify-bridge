@@ -1,5 +1,5 @@
 /**
- * Compatibility net: every payload the released web app sends for a meeting_*
+ * Compatibility net: every payload the web app sends today for a meeting_*
  * command (fixtures/web-meeting-command-payloads.json) must pass the payload
  * validation of the command handler - the schema the handler really applies,
  * not a copy of the wiring. Web app and bridge ship independently, so a
@@ -120,7 +120,7 @@ async function validate(
   }
 }
 
-describe("payloads of the released web app (golden file)", () => {
+describe("payloads the web app sends today (golden file)", () => {
   const cases = Object.entries(golden.commands).flatMap(([command, entries]) =>
     entries.map((entry) => ({ command, ...entry })),
   );

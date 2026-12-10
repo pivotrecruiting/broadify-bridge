@@ -1,5 +1,5 @@
 {
-  "description": "Golden file: the payload of every meeting_* relay command as the web app sends it today. web-meeting-command-payloads.test.ts runs each case through the payload validation of the command handler, so a schema of this bridge can never start to reject what a released web app sends. A failing case means exactly that: fix the schema, never the case.",
+  "description": "Golden file: the payload of every meeting_* relay command as the web app sends it today. web-meeting-command-payloads.test.ts runs each case through the payload validation of the command handler, so a schema of this bridge can never start to reject what the web app already sends. A failing case means exactly that: fix the schema, never the case.",
   "derivation": {
     "web_app": "branch dev, commit 99798839 (2026-12-10)",
     "method": "Read from the web app source, not captured from a running system. Keys, types and enum values are what the code builds; ids, device keys, paths, URLs and the SDP are placeholder values of the right form.",
