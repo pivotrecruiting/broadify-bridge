@@ -10,6 +10,7 @@ import {
   MeetingCallControlSchema,
   MeetingContentVideoSetSchema,
   MeetingEngineStartSchema,
+  MeetingEngineStopSchema,
   MeetingGraphicsConfigureOutputsSchema,
   MeetingKeyerConfigureSchema,
   MeetingMediaDeleteSchema,
@@ -87,7 +88,9 @@ import {
   MEETING_PROGRAM_PORTRAIT_UNSUPPORTED_CODE,
   MEETING_KEYER_FPS_UNSUPPORTED_CODE,
   MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE,
+  MEETING_RECORDING_ACTIVE_CODE,
   MEETING_RECORDING_CODEC_UNSUPPORTED_CODE,
+  MEETING_RECORDING_UNKNOWN_CODE,
   checkRequestedRecordingCodec,
   findKeyerFpsExcess,
   findKeyerResolutionExcess,
@@ -532,6 +535,41 @@ function gateKeyerEnable(patch: { enabled?: boolean }): MeetingCommandResultT | 
   };
 }
 
+/**
+ * The refusal of a `meeting_engine_stop` sent with `refuse_if_recording`, or
+ * null when the stop may go on. The helper is the authority on the recorder:
+ * the stop is refused while it records, and also when it cannot say - a stop
+ * would finalize a recording nobody saw. Without a running engine there is no
+ * recorder and nothing to refuse.
+ *
+ * Check and stop are two helper requests: a recording start that reaches the
+ * helper in between is still finalized by the stop.
+ */
+async function refuseEngineStopWhileRecording(): Promise<MeetingCommandResultT | null> {
+  const client = meetingHelperManager.getClient();
+  if (!client || !meetingHelperManager.isRunning()) {
+    return null;
+  }
+  const recording = await client.recordingStatus().catch(() => null);
+  if (recording === null) {
+    return {
+      success: false,
+      error:
+        "The recording state of the meeting engine could not be read; the engine was not stopped.",
+      errorCode: MEETING_RECORDING_UNKNOWN_CODE,
+    };
+  }
+  if (isRecordingActive(recording)) {
+    return {
+      success: false,
+      error:
+        "The meeting engine is recording; stop the recording before stopping the engine.",
+      errorCode: MEETING_RECORDING_ACTIVE_CODE,
+    };
+  }
+  return null;
+}
+
 async function listCamerasWithPermissionGate(): Promise<unknown> {
   const client = requireClient();
   const state = await client.getState();
@@ -832,11 +870,17 @@ export async function handleMeetingCommand(
     }
 
     case "meeting_engine_stop": {
-      parseRelayPayload(
-        EmptyPayloadSchema,
+      const { refuse_if_recording: refuseIfRecording } = parseRelayPayload(
+        MeetingEngineStopSchema,
         payload ?? {},
         "Invalid payload for meeting_engine_stop",
       );
+      if (refuseIfRecording) {
+        const refusal = await refuseEngineStopWhileRecording();
+        if (refusal) {
+          return refusal;
+        }
+      }
       return { success: true, data: await meetingHelperManager.stop() };
     }
 

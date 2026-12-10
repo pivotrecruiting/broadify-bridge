@@ -590,7 +590,33 @@ export type MeetingCapabilitiesT = {
     camera_uhd_portrait?: {
         fps: number[];
     };
+    /**
+     * `meeting_engine_stop` takes `refuse_if_recording`
+     * (`MeetingEngineStopPayloadT`). True on every platform; absent on older
+     * bridges, whose strict empty payload rejects the field: send it only when
+     * this is set.
+     */
+    engine_stop_guard?: boolean;
 };
+/**
+ * Payload of `meeting_engine_stop` (strict). `refuse_if_recording: true`
+ * stops the engine only when the helper confirms that it is not recording;
+ * otherwise the stop is refused with a `MeetingEngineStopErrorCodeT` and the
+ * engine keeps running. Without the field, or with `false`, the stop
+ * finalizes a running recording and stops, as on every older bridge. Send
+ * the field only to a bridge with `capabilities.meeting.engine_stop_guard`.
+ */
+export type MeetingEngineStopPayloadT = {
+    refuse_if_recording?: boolean;
+};
+/**
+ * `errorCode` of a `meeting_engine_stop` refused because of
+ * `refuse_if_recording`:
+ * - `meeting_recording_active`: the engine is recording.
+ * - `meeting_recording_unknown`: the helper did not answer whether it is
+ *   recording.
+ */
+export type MeetingEngineStopErrorCodeT = "meeting_recording_active" | "meeting_recording_unknown";
 /** Clockwise turn of a camera picture before keyer and compositor (ADR-0010, addendum 2026-11-26). */
 export type MeetingCameraRotationT = 0 | 90 | 180 | 270;
 /**

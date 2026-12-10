@@ -1080,6 +1080,94 @@ describe("meeting-command-handler", () => {
       expect(mockStop).toHaveBeenCalled();
       expect(result.success).toBe(true);
     });
+
+    it("stops without asking the recorder unless refuse_if_recording is true", async () => {
+      mockStop.mockResolvedValue({ state: "stopped" });
+
+      // Every released web app: no payload, or an empty one.
+      for (const payload of [undefined, {}, { refuse_if_recording: false }]) {
+        await expect(
+          handleMeetingCommand("meeting_engine_stop", payload),
+        ).resolves.toEqual({ success: true, data: { state: "stopped" } });
+      }
+
+      expect(mockClient.recordingStatus).not.toHaveBeenCalled();
+      expect(mockStop).toHaveBeenCalledTimes(3);
+    });
+
+    it("stays strict: any other key is an invalid payload", async () => {
+      await expect(
+        handleMeetingCommand("meeting_engine_stop", { force: true }),
+      ).rejects.toThrow("Invalid payload for meeting_engine_stop");
+      await expect(
+        handleMeetingCommand("meeting_engine_stop", { refuse_if_recording: "yes" }),
+      ).rejects.toThrow("Invalid payload for meeting_engine_stop");
+      expect(mockStop).not.toHaveBeenCalled();
+    });
+
+    describe("with refuse_if_recording", () => {
+      const guardedStop = () =>
+        handleMeetingCommand("meeting_engine_stop", { refuse_if_recording: true });
+
+      afterEach(() => {
+        // An answer that was not consumed must not reach a later test.
+        mockClient.recordingStatus.mockReset();
+      });
+
+      it("refuses while the helper records and leaves the engine running", async () => {
+        mockClient.recordingStatus.mockResolvedValueOnce({
+          recording: { active: true, file_path: "/recordings/take.mp4.part" },
+        });
+
+        await expect(guardedStop()).resolves.toEqual({
+          success: false,
+          error:
+            "The meeting engine is recording; stop the recording before stopping the engine.",
+          errorCode: "meeting_recording_active",
+        });
+        expect(mockStop).not.toHaveBeenCalled();
+      });
+
+      it("refuses when the helper cannot say whether it records", async () => {
+        mockClient.recordingStatus.mockRejectedValueOnce(
+          new MeetingHelperRequestError("timeout", "Meeting helper request timed out"),
+        );
+
+        await expect(guardedStop()).resolves.toEqual({
+          success: false,
+          error:
+            "The recording state of the meeting engine could not be read; the engine was not stopped.",
+          errorCode: "meeting_recording_unknown",
+        });
+        expect(mockStop).not.toHaveBeenCalled();
+      });
+
+      it("stops once the helper reports that nothing is recording", async () => {
+        mockClient.recordingStatus.mockResolvedValueOnce({
+          recording: { active: false },
+        });
+        mockStop.mockResolvedValue({ state: "stopped" });
+
+        await expect(guardedStop()).resolves.toEqual({
+          success: true,
+          data: { state: "stopped" },
+        });
+        expect(mockClient.recordingStatus.mock.invocationCallOrder[0]).toBeLessThan(
+          mockStop.mock.invocationCallOrder[0],
+        );
+      });
+
+      it("stops without asking when no engine runs (nothing can be recording)", async () => {
+        mockIsRunning.mockReturnValue(false);
+        mockStop.mockResolvedValue({ state: "stopped" });
+
+        await expect(guardedStop()).resolves.toEqual({
+          success: true,
+          data: { state: "stopped" },
+        });
+        expect(mockClient.recordingStatus).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe("engine-dependent commands", () => {

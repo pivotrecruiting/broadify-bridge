@@ -154,6 +154,7 @@ describe("registerServerRoutes", () => {
       // ADR-0010 addendum 2026-11-26: the format guard everywhere, camera
       // rotation on macOS; the 4K portrait capture has the gate of the 4K program.
       graphics_format_guard: true,
+      engine_stop_guard: true,
       ...(process.platform === "darwin" ? { camera_rotation: true } : {}),
       ...(uhdHost ? { camera_uhd_portrait: { fps: [25, 30] } } : {}),
     });

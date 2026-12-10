@@ -10,7 +10,9 @@ import {
   MEETING_PROGRAM_FORMAT_UNSUPPORTED_CODE,
   MEETING_PROGRAM_PORTRAIT_UNSUPPORTED_CODE,
   MEETING_RECORDER_SUPPORTED_CODECS,
+  MEETING_RECORDING_ACTIVE_CODE,
   MEETING_RECORDING_CODEC_UNSUPPORTED_CODE,
+  MEETING_RECORDING_UNKNOWN_CODE,
   MEETING_RECORDER_CODEC_MAX_FPS,
   MEETING_UHD_MIN_MEMORY_BYTES,
   type MeetingHostT,
@@ -70,6 +72,7 @@ describe("meeting-capabilities", () => {
       recording_probe: "pending",
       recording_upload: false,
       graphics_format_guard: true,
+      engine_stop_guard: true,
       camera_rotation: true,
     });
     // Same helper code, but not verified on a Windows device yet.
@@ -80,6 +83,7 @@ describe("meeting-capabilities", () => {
       recording_probe: "pending",
       recording_upload: false,
       graphics_format_guard: true,
+      engine_stop_guard: true,
     });
     expect(getMeetingCapabilities({ platform: "linux" })).toMatchObject({
       program_portrait: false,
@@ -92,6 +96,13 @@ describe("meeting-capabilities", () => {
     "advertises the graphics format guard on %s (a command-router check)",
     (platform) => {
       expect(getMeetingCapabilities({ platform }).graphics_format_guard).toBe(true);
+    },
+  );
+
+  it.each(["darwin", "win32", "linux"] as NodeJS.Platform[])(
+    "advertises the engine stop guard on %s (a command-handler check)",
+    (platform) => {
+      expect(getMeetingCapabilities({ platform }).engine_stop_guard).toBe(true);
     },
   );
 
@@ -646,6 +657,9 @@ describe("meeting-capabilities", () => {
     expect(MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE).toBe(
       "meeting_keyer_resolution_unsupported",
     );
+    // The codes the web app already uses for its own recording check.
+    expect(MEETING_RECORDING_ACTIVE_CODE).toBe("meeting_recording_active");
+    expect(MEETING_RECORDING_UNKNOWN_CODE).toBe("meeting_recording_unknown");
   });
 
   describe("keyer_max_height", () => {

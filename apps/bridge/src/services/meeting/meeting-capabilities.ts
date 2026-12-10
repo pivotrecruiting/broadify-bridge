@@ -27,6 +27,10 @@ export const MEETING_RECORDING_CODEC_UNSUPPORTED_CODE =
 export const MEETING_KEYER_FPS_UNSUPPORTED_CODE = "meeting_keyer_fps_unsupported";
 export const MEETING_KEYER_RESOLUTION_UNSUPPORTED_CODE =
   "meeting_keyer_resolution_unsupported";
+/** A guarded `meeting_engine_stop` was refused: the engine is recording. */
+export const MEETING_RECORDING_ACTIVE_CODE = "meeting_recording_active";
+/** A guarded `meeting_engine_stop` was refused: the helper could not say whether it records. */
+export const MEETING_RECORDING_UNKNOWN_CODE = "meeting_recording_unknown";
 
 /** The machine the bridge runs on, as far as the 4K program cares. */
 export type MeetingHostT = {
@@ -330,6 +334,10 @@ function resolveRecordingCapability(
  * picture (macOS only in v1: the helper code is platform-neutral, but it has
  * not been checked on Windows hardware). `camera_uhd_portrait` is the 4K
  * camera picture of a portrait program (`getMeetingCameraUhdPortrait`).
+ *
+ * `engine_stop_guard` says that `meeting_engine_stop` takes
+ * `refuse_if_recording`. A check in the command handler, so true on every
+ * platform.
  */
 export function getMeetingCapabilities(
   deps: MeetingCapabilityDepsT = {},
@@ -356,6 +364,7 @@ export function getMeetingCapabilities(
     ...(recording ? { recording } : {}),
     recording_upload: recordingUpload,
     graphics_format_guard: true,
+    engine_stop_guard: true,
     ...(isMeetingCameraRotationSupported(platform) ? { camera_rotation: true } : {}),
     ...(cameraUhdPortrait ? { camera_uhd_portrait: cameraUhdPortrait } : {}),
   };
