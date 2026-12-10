@@ -54,8 +54,8 @@ Reopen-Worker oeffnete Geraete ohne Absprache mit den Steuerbefehlen.
   Fenstern, dann 5/10/20/30 s. Kein Zaehlen, solange fuer die Kamera ein Oeffnen ansteht.
 - **Die Schleife ist der einzige Schreiber** von `camera_stalled` und `pip_camera_stalled`.
 - **Eine Regel fuer Auftraege** (`capture/camera_reopen_policy.h`, macOS): ein Auftrag je Geraet; Steuerbefehle warten
-  einen laufenden Versuch ab und oeffnen dann allein; eine uebernommene Session beendet den Auftrag; ein Fehlschlag
-  hinterlaesst immer den naechsten Versuch.
+  einen laufenden Versuch ihres Geraets ab (ein Kamerasatz oder ein Neuplanen: jeden) und oeffnen dann allein; eine
+  uebernommene Session beendet den Auftrag; ein Fehlschlag hinterlaesst immer den naechsten Versuch.
 - **Aufwachen und Entsperren** oeffnen nichts mehr neu (`camera.wake` statt `camera.reopen`): nur eine Schonfrist von
   3 s fuer die Ueberwachung.
 - **Schalter fuer das erste Release**: `BROADIFY_MEETING_STALL_RECOVERY` (`--stall-recovery`), an unter macOS, aus

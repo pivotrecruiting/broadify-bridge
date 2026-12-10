@@ -118,7 +118,9 @@ Ueberwachung: Programm-, PiP- und Standby-Kamera, je Geraet. Ob ein neues Bild k
   Kein Steuerbefehl loescht sie mehr. Das naechste Bild der Kamera (`camera_recovered`)
   oder "keine Kamera laeuft" loescht sie. Ein `camera.start` auf die stehende
   Programmkamera bleibt der Neustart durch den Nutzer; die Flagge bleibt, bis ein Bild
-  kommt.
+  kommt. Eine Kamera, die ein Steuerbefehl vor weniger als 1,5 s geoeffnet hat, beurteilt
+  `camera.start` noch nicht: ein zweites `camera.start` direkt nach dem Neustart antwortet
+  idempotent und oeffnet nicht noch einmal.
 - Waehrend der Wiederherstellung haelt die Schleife das letzte Bild. Die Kamera bleibt
   `camera_running`, die Kamera-Ebene verschwindet nicht
   (`continuity.ticks_without_camera_layer` bleibt 0), nur
@@ -132,12 +134,19 @@ Windows-Backend wird erst nach einer Messung am Geraet umgebaut.
 ### Reopen-Auftraege und Steuerbefehle (macOS, `capture/camera_reopen_policy.h`)
 
 - Hoechstens ein Auftrag je Geraet.
-- Ein Steuerbefehl, der Kameras oeffnet (`start`, `startSet`), laesst keinen neuen Versuch
-  mehr beginnen und wartet einen laufenden ab. So bekommt ein Geraet nie eine zweite
-  Session neben einem Reopen. Das Warten dauert hoechstens einen Versuch (Start der
-  Session plus bis zu 4 s auf das erste Bild).
+- `camera.start` und `camera.select` (`start`) halten nur ihr Geraet: dessen Auftrag
+  beginnt keinen Versuch mehr, ein laufender Versuch dieses Geraets wird abgewartet. Ein
+  Versuch einer anderen Kamera laeuft weiter und haelt den Befehl nicht auf.
+- Ein Kamerasatz (`camera.open_set`) und ein Neuplanen in anderer Groesse (`reopen`:
+  `keyer.configure`, `camera.rotation.set`, `camera.start` mit `recapture`) halten alle
+  Geraete und warten jeden laufenden Versuch ab. Das Neuplanen liest die offenen Kameras
+  erst danach; eine eben zurueckgeholte Kamera bleibt so im Satz.
+- So bekommt ein Geraet nie eine zweite Session neben einem Reopen. Das Warten dauert
+  hoechstens einen Versuch (Start der Session plus bis zu 4 s auf das erste Bild).
 - Uebernimmt ein Steuerbefehl eine Session fuer das Geraet, endet dessen Auftrag. Ein
-  Kamerasatz beendet die Auftraege aller Geraete, die er nicht anfordert.
+  Kamerasatz beendet die Auftraege der angeschlossenen Geraete, die er nicht anfordert.
+  Ein abgezogenes Geraet behaelt seinen Auftrag, denn kein Satz kann es benennen. Ein
+  Neuplanen beendet keinen Auftrag.
 - Ein gescheiterter Versuch hinterlaesst immer den Auftrag mit dem naechsten Backoff. Die
   Kamera bleibt laufend gemeldet, ihr letztes Bild bleibt im Programm.
 - Hat die Kamera seit dem Auftrag wieder ein Bild geliefert, endet der Auftrag ohne
@@ -272,6 +281,11 @@ oeffnet nichts mehr neu (CTRL-V1, MGR-2, MAC-V4, CTRL-4; `control_server_test`).
   macOS-Backend wurden nicht am Geraet geprueft. In ctest laufen die echte
   Programmschleife mit der Test-Kamera und die reinen Regeln; `camera_avfoundation.mm`
   wird nur gebaut.
-- Ein Steuerbefehl wartet einen laufenden Reopen-Versuch ab. Haengt dort
-  `startRunning` (Grenze 20 s), kann ein `camera.start` sein Zeitlimit von 20 s
+- Ein Kamerasatz oder ein Neuplanen wartet einen laufenden Reopen-Versuch jeder Kamera
+  ab, `camera.start` und `camera.select` nur einen Versuch derselben Kamera. Ein Versuch
+  dauert bis zu 20 s (`startRunning`) plus 4 s auf das erste Bild. So lange steht der
+  Steuerkanal (auch `state.get`), und der Befehl kann sein Zeitlimit von 20 s
   ueberschreiten.
+- Ein abgezogenes Geraet behaelt seinen Auftrag auch, wenn ein Kamerasatz es nicht mehr
+  anfordert: steckt man es wieder ein, kommt es als Standby-Kamera zurueck (wie vor
+  diesem Stand).
