@@ -96,25 +96,30 @@ PreviewPublishGate::PreviewPublishGate(
     : minPublishInterval_(frameInterval * (2u * outputDivisor - 1u) / 2u),
       decimate_(outputDivisor > 1u) {}
 
-bool PreviewPublishGate::shouldPublish(
-    bool programRendered, bool consumerActive,
+PreviewStoreAction PreviewPublishGate::decide(
+    bool programRendered, bool consumerActive, bool programLive,
     std::chrono::steady_clock::time_point tickStart) {
   if (!consumerActive) {
-    // Nobody to publish for: a frame rendered now is not owed to a consumer
-    // that connects later.
+    // A frame the decimation held back never reached the store either.
+    const bool storeOutdated = programRendered || pending_;
     pending_ = false;
-    return false;
+    if (!storeOutdated) {
+      return PreviewStoreAction::Keep;
+    }
+    return programLive ? PreviewStoreAction::Retire
+                       : PreviewStoreAction::Publish;
   }
   if (!decimate_) {
-    return programRendered;
+    return programRendered ? PreviewStoreAction::Publish
+                           : PreviewStoreAction::Keep;
   }
   pending_ = pending_ || programRendered;
   if (!pending_ || tickStart - lastPublishAt_ < minPublishInterval_) {
-    return false;
+    return PreviewStoreAction::Keep;
   }
   pending_ = false;
   lastPublishAt_ = tickStart;
-  return true;
+  return PreviewStoreAction::Publish;
 }
 
 bool shouldPublishPreviewHeartbeat(int programStreamClients, bool hasProgramFrame,

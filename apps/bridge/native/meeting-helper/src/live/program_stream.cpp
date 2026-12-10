@@ -257,7 +257,7 @@ struct ProgramStream::Impl {
         taken = true;
       }
       if (!taken) {
-        // A new sequence without a frame: the store was cleared (camera stop, virtual camera stop).
+        // A new sequence without a frame: the store was cleared (camera stop).
         // There is nothing to take until the next publish and waitForNewFrame() would return at
         // once again, so wait here instead of spinning.
         std::unique_lock<std::mutex> lock(wakeMutex);

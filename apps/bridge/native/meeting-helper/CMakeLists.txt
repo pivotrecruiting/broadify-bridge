@@ -571,6 +571,10 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(raw_frame_connect_state_test
     tests/raw_frame_connect_state_test.cpp
   )
+  add_executable(preview_frame_store_test
+    tests/preview_frame_store_test.cpp
+    src/preview/preview_frame_store.cpp
+  )
   add_executable(raw_frame_server_test
     tests/raw_frame_server_test.cpp
     src/preview/raw_frame_record.cpp
@@ -710,6 +714,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     vcam_shm_layout_test
     vcam_shm_retry_state_test
     raw_frame_connect_state_test
+    preview_frame_store_test
     raw_frame_server_test
   )
     target_include_directories(${helper_test} PRIVATE src)

@@ -692,6 +692,54 @@ void assertBusyPortIsGivenUp(Meanwhile meanwhile) {
   }
 }
 
+// A client that connects after the stored frame was retired (the camera was
+// stopped, or the program moved on while nobody was reading) must not get
+// that frame: its first picture is the one published afterwards.
+void assertRetiredFrameIsNotServed() {
+  const uint16_t port = reservePort();
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = true;
+  }
+  std::atomic<bool> running{true};
+  std::thread server([&] {
+    runRawFrameServer(port, RawFrameStreamGeometry{2, 2, 30}, previewFrames,
+                      state, running);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  // Grey pictures: the RGBA to BGRA swizzle leaves them as they are.
+  const std::vector<uint8_t> retired(2u * 2u * 4u, 10u);
+  const std::vector<uint8_t> current(2u * 2u * 4u, 20u);
+  previewFrames.publish(2u, 2u, retired.data(), retired.size());
+  previewFrames.clear();
+
+  const int client = connectClient(port, true);
+  (void)readHttpHeader(client);
+  // Nothing to send yet: a v2 client gets a header-only keep-alive.
+  if (!readFrameRecord(client, kRawFrameHeaderV2Size).payload.empty()) {
+    fail("a retired frame must not be sent to a client that connects later");
+  }
+  previewFrames.publish(2u, 2u, current.data(), current.size());
+  RawFrameRecord record = readFrameRecord(client, kRawFrameHeaderV2Size);
+  while (record.payload.empty()) {
+    record = readFrameRecord(client, kRawFrameHeaderV2Size);
+  }
+  closeSocketHandle(client);
+  if (record.payload != current) {
+    fail("the first frame after a retired one must be the newly published frame");
+  }
+
+  running.store(false);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  server.join();
+}
+
 }  // namespace
 
 int main() {
@@ -839,6 +887,7 @@ int main() {
 
   assertPortraitProgramIsPillarboxed();
   assertUhdProgramIsFitted();
+  assertRetiredFrameIsNotServed();
   assertBusyPortIsRetried();
   assertBusyPortIsGivenUp(assertStillProgramKeepsShortTimeoutClient);
 

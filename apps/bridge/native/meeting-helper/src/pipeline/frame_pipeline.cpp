@@ -2699,7 +2699,11 @@ void runFramePipeline(const Options &options,
         nextFrameAt = std::chrono::steady_clock::now();
         continue;
       }
-      if (runtime.mode == "static_output" && !shouldRenderProgram && !staticHeartbeatDue) {
+      // Not while the publish gate holds a rendered frame back (above 30 fps):
+      // that frame goes out on the next tick, not with the next static
+      // heartbeat.
+      if (runtime.mode == "static_output" && !shouldRenderProgram && !staticHeartbeatDue &&
+          !previewPublishGate.hasPendingFrame()) {
         std::this_thread::sleep_for(kStaticPollInterval);
         nextFrameAt = std::chrono::steady_clock::now();
         continue;
@@ -3822,11 +3826,17 @@ void runFramePipeline(const Options &options,
 
       // Above 30 fps the preview consumers (virtual camera, WebRTC program
       // stream, MJPEG) get every second program frame; the recorder tap above
-      // got this one regardless.
-      shouldPublishPreview =
-          !programFrame.empty() &&
-          previewPublishGate.shouldPublish(shouldRenderProgram,
-                                           previewConsumerActive, programStart);
+      // got this one regardless. Without a consumer the store still follows
+      // the program (frame_pipeline_gating.h): a frame rendered for a still
+      // program is published, in a live program the stored frame is retired.
+      const PreviewStoreAction previewStoreAction =
+          programFrame.empty()
+              ? PreviewStoreAction::Keep
+              : previewPublishGate.decide(
+                    shouldRenderProgram, previewConsumerActive,
+                    runtime.mode == "live" || runtime.mode == "keyer_live",
+                    programStart);
+      shouldPublishPreview = previewStoreAction == PreviewStoreAction::Publish;
       // WebRTC program stream heartbeat (frame_pipeline_gating.h): with a
       // viewer and a still program the cached frame goes out again once per
       // second, so the viewer keeps receiving frames and a keyframe request is
@@ -3841,8 +3851,7 @@ void runFramePipeline(const Options &options,
       }
       double downscaleRanMs = -1.0;
       if (shouldPublishPreview && downscalePreview) {
-        // Only while a preview consumer is active and the gate publishes:
-        // at most 30 downscales per second.
+        // Only when the gate publishes: at most 30 downscales per second.
         const auto downscaleStart = std::chrono::steady_clock::now();
         const bool downscaled =
             programFrame.size() ==
@@ -3878,6 +3887,8 @@ void runFramePipeline(const Options &options,
 #endif
         std::lock_guard<std::mutex> lock(state.mutex);
         ++state.publishedPreviewFrames;
+      } else if (previewStoreAction == PreviewStoreAction::Retire) {
+        previewFrames.clear();
       }
 
       if (vcamShm != nullptr &&

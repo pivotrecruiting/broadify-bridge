@@ -20,6 +20,12 @@ struct PreviewFrame {
 class PreviewFrameStore {
  public:
   void publish(uint32_t width, uint32_t height, const uint8_t *rgba, size_t rgbaSize);
+  /**
+   * Retires the stored frame: no reader gets it any more, readers that already
+   * have it keep what they hold. For a picture that must not be handed out
+   * again (a stopped camera) or that the program has left behind while nobody
+   * was reading. Does nothing on an empty store (no new sequence, no wake-up).
+   */
   void clear();
   bool copyLatest(PreviewFrame &frame) const;
   bool copyLatestIfNew(uint64_t lastSequence, PreviewFrame &frame) const;

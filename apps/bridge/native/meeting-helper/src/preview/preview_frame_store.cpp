@@ -32,6 +32,9 @@ void PreviewFrameStore::publish(uint32_t width, uint32_t height, const uint8_t *
 void PreviewFrameStore::clear() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (frame_.rgba.empty()) {
+      return;
+    }
     frame_.width = 0u;
     frame_.height = 0u;
     frame_.rgba.clear();
