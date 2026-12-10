@@ -179,6 +179,71 @@ Die Antwort listet jede bekannte Kamera mit Skript, Listenplatz und der Zahl der
 geoeffneten und geschlossenen Sessions. Regeln und Grenzen der Test-Kamera:
 `docs/bridge/features/meeting-camera-lifecycle.md`, Abschnitt "Test-Kamera".
 
+### Kamera-Labor (`--camera-lab`)
+
+Nur fuer Messungen am Geraet und nur nach dem Go des Owners; die Bridge setzt den Schalter nie.
+Der Helfer oeffnet ohne Bridge die echten Kameras ueber dieselben Backends wie im Meeting
+(AVFoundation bzw. Media Foundation), fuehrt durch die Schritte und schreibt JSON-Zeilen
+(`"type":"camera_lab"`) auf stdout. Fragen gehen auf stderr. Enter geht weiter, Ctrl+C beendet
+sofort.
+
+Vorher die Bridge und jede andere App beenden, die eine Kamera nutzt: Das Labor oeffnet jede
+Kamera mehrmals und aendert unter macOS ihr Format, das fuer alle Apps gilt.
+
+```bash
+# macOS: das Binary im Bundle direkt starten (ueber `open` fehlt stdout).
+# Das Terminal braucht die Kamera-Freigabe.
+apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper.app/Contents/MacOS/BroadifyMeetingHelper \
+  --camera-lab --event-log ~/broadify-messungen/kamera-labor-mac.jsonl
+# Windows
+meeting-helper.exe --camera-lab --event-log %USERPROFILE%\broadify-messungen\kamera-labor-win.jsonl
+```
+
+`--event-log` schreibt dieselben Zeilen in eine Datei; der Ordner muss schon existieren.
+`--width`, `--height` und `--fps` setzen
+das Format beim Oeffnen (Standard 1920x1080 bei 30 fps).
+
+| Schritt | Zeilen | Was sie zeigen |
+| --- | --- | --- |
+| Start | `start` | Format, ob Formatwechsel und zweiter Leser auf dieser Plattform gehen. Erst Enter oeffnet etwas |
+| Geraeteliste | `devices` (Runde 0, 1, ...), `devices_compare` | stable keys und Reihenfolge. Nach jedem Umstecken (gleicher oder anderer Port, iPhone dazu) Enter fuer eine neue Runde, verglichen mit Runde 0; `n` und Enter geht weiter |
+| Erstes Bild | `first_frame` (drei je Kamera), `first_frame_summary` | Dauer von `start()` (`open_ms`), Zeit bis zum ersten Bild (`first_frame_ms`, Grenze 10 s), gemeldetes Format |
+| Formatwechsel (macOS) | `format_change` je Wechsel | in der laufenden Sitzung: 1080p mit 25, 50, 60 und 30 fps, dann 4K und zurueck. Groesste Luecke (`max_gap_ms`), normale Luecke davor (`baseline_gap_ms`), Zeit bis zum Bild in der neuen Groesse, Dauer des Aufrufs |
+| Zweiter Leser (Windows) | `second_reader` | HRESULTs von Quelle, Leser und erstem Lesen des zweiten Lesers; was der erste Leser waehrenddessen und danach lieferte |
+| Beobachtung | `observe` (Benachrichtigungen, Luecken ueber 250 ms), `observe_summary` | alle Kameras offen. Deckel zu, Sperre, Aufwachen, dann Enter. Je Kamera: groesste Luecke, Zeit bis zum ersten Bild nach der letzten Benachrichtigung, Sitzungen auf und zu |
+
+- Formatwechsel nur unter macOS: Das Labor setzt Format und Bilddauer des Geraets wie das Backend
+  beim Oeffnen (`applyCaptureFormat`). Das Format gilt fuer den ganzen Prozess, die laufende
+  Sitzung wechselt also mit.
+- Zweiter Leser nur unter Windows: eine zweite Quelle mit asynchronem Leser im nativen Format,
+  ein Bild, Grenze 5 s.
+- Benachrichtigungen nur unter macOS: Schlaf, Aufwachen, Bildschirm aus und an, Sitzungswechsel,
+  Sperre, Fehler, Unterbrechung, Start und Stopp jeder Capture-Sitzung, Kameras an und ab. Unter
+  Windows stehen nur die eigenen Fehlerzeilen des Backends (`camera_capture_error`) dazwischen.
+- Das Backend arbeitet wie im Meeting. macOS oeffnet eine Kamera nach einem Laufzeitfehler selbst
+  wieder; das zeigen `sessions_opened` und `sessions_closed`. Die Bildstand-Wiederherstellung der
+  Programmschleife laeuft im Labor nicht.
+- Die Zeilen enthalten Geraetenamen und Geraete-IDs. Sie bleiben auf dem Rechner und kommen nie
+  ins Repository.
+- Stand: Das Labor ist nie an einem Geraet gelaufen. Die Logik laeuft in ctest
+  (`camera_lab_test`) auf der Test-Kamera; die Windows-Datei kompiliert nur die CI.
+
+### Messskript Kontinuitaet
+
+```bash
+node scripts/measure-meeting-continuity.cjs                      # Ergebnisse in ~/broadify-messungen
+node scripts/measure-meeting-continuity.cjs --out <Ordner> --bridge http://127.0.0.1:8787
+```
+
+Misst gegen die laufende Bridge (`GET /meeting/continuity`, nur lokal). Vorbereitung: Meeting
+laeuft, zwei Kameras offen, Teams oder Zoom zeigt die Broadify-Kamera, Web-App offen. Sechs
+Schritte mit je einem Enter: `camera_switch`, `keying_on_off`, `format_switch`, `web_reload`,
+`helper_kill`, `static_picture_60s`. Waehrend eines Schritts liest das Skript die Route jede
+Sekunde. Nach jedem Schritt schreibt es `kontinuitaet-<Zeit>-<Plattform>.json` und `.md`. Ein
+Ordner im Repository wird abgelehnt. Die Markdown-Tabelle zeigt nur Summen; Geraete-IDs stehen
+nur im JSON. Erlaubte Werte je Schritt: `docs/bridge/features/meeting-continuity-contract.md`.
+Tests: `npm run test:measure-continuity`.
+
 ## Refine-Width-Messung (vor Default-Flip)
 
 Vor einer Anhebung der Defaults muss das Feldprotokoll auf mindestens diesen
