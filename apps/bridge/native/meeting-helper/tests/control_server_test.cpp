@@ -1506,6 +1506,11 @@ int main() {
   // Each block asserts TODAY's behaviour of the control server over the test
   // camera (macOS rules, capture/camera_synthetic.h). None of it is wanted:
   // the fix package for the named audit findings inverts the check.
+  // Proof: unless a block says otherwise, the asserted behaviour is real code
+  // (the control server and the pure planners the macOS backend shares). A
+  // part marked "copy" is the test camera's copy of camera_avfoundation.mm:
+  // it proves nothing about the backend, and a fix there must change
+  // camera_synthetic.cpp in the same pull request or the pin stays green.
   Options landscapeOptions;
   landscapeOptions.width = 1280;
   landscapeOptions.height = 720;
@@ -1547,6 +1552,9 @@ int main() {
   // listed but does not open: the running camera is closed anyway and
   // nothing is on air. (b) No requested camera resolves: the backend keeps
   // its camera, but the state says no camera runs.
+  // Proof: camera_running:false after a failed set is real code (control
+  // server); closing the running camera in (a) and keeping it in (b) is the
+  // copy of the macOS startSet.
   {
     SyntheticCameraSource pinCamera(twoCameras());
     DirectRpc rpc(pinCamera, landscapeOptions);
@@ -1586,6 +1594,9 @@ int main() {
   // inverted by the fix package: after the device list changes order, a cut
   // by stable key resolves to the new index, and the session under that
   // index holds the other device. Asked for camera A, the program shows B.
+  // Proof: the stable key resolved against the new list (program_index:1)
+  // is real code (control server); sessions keyed by the index they were
+  // opened under are the copy of the macOS backend.
   {
     SyntheticCameraSource pinCamera(twoCameras());
     DirectRpc rpc(pinCamera, landscapeOptions);
