@@ -236,7 +236,8 @@ test("the CI workflow also runs for pull requests into dev, with nothing a fork'
   const workflow = read(".github/workflows/pgm-windows-native.yml");
   // The path list of the push trigger, reused by alias: the two cannot drift apart.
   assert.match(workflow, /\n  push:\n    branches:\n      - "feature\/pgm-win-\*\*"\n(?:    #.*\n)*    paths: &trigger_paths\n/);
-  assert.match(workflow, /\n  pull_request:\n    branches:\n      - dev\n    paths: \*trigger_paths\n/);
+  // Nothing else narrows the trigger (no `types`, no ignore list).
+  assert.match(workflow, /\n  pull_request:\n    branches:\n      - dev\n    paths: \*trigger_paths\n(?! {4}\w)/);
   // One run per pull request (its ref is refs/pull/<number>/merge): a newer push replaces the run in progress.
   assert.match(workflow, /\nconcurrency:\n  group: pgm-windows-native-\$\{\{ github\.ref \}\}\n  cancel-in-progress: true\n/);
   // A fork's pull request gets no secrets and a read-only token, and it must never run on a runner of our own.
@@ -245,4 +246,11 @@ test("the CI workflow also runs for pull requests into dev, with nothing a fork'
   assert.deepEqual([...new Set(code.match(/\n    runs-on: .*/g))].sort(), ["\n    runs-on: macos-15", "\n    runs-on: windows-2022"]);
   // The unsigned exe is stored for pushes and manual runs only.
   assert.match(workflow, /\n      - name: Upload pgm-helper\.exe \(unsigned\)\n        if: github\.event_name != 'pull_request'\n        uses: /);
+  // Nothing else asks for the event, the ref or the branches, as an expression or from the environment: every job
+  // and every other step runs for a pull request. github.ref is the concurrency group above.
+  assert.deepEqual(
+    code.match(/\bgithub[._](?:event|\w*ref)\w*/gi),
+    ["github.ref", "github.event_name"],
+    "a job or step left out of pull request runs has to be named in this test",
+  );
 });
