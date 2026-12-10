@@ -83,6 +83,7 @@ set(MEETING_HELPER_SOURCES
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
   src/capture/camera_capture_plan.cpp
+  src/capture/camera_synthetic.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
   src/capture/screen_capture_source.cpp
@@ -484,6 +485,11 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(camera_warm_switch_test
     tests/camera_warm_switch_test.cpp
   )
+  # The scriptable test camera (also the helper's --synthetic-cameras mode).
+  add_executable(camera_synthetic_test
+    tests/camera_synthetic_test.cpp
+    src/capture/camera_synthetic.cpp
+  )
   add_executable(frame_pipeline_gating_test
     tests/frame_pipeline_gating_test.cpp
     src/pipeline/frame_pipeline_gating.cpp
@@ -618,6 +624,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
     src/capture/camera_source.cpp
+    src/capture/camera_synthetic.cpp
     src/capture/screen_capture_source.cpp
     src/capture/screen_capture_stub.cpp
     src/output/vcam_controller.cpp
@@ -681,6 +688,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_reopen_policy_test
     camera_set_plan_test
     camera_warm_switch_test
+    camera_synthetic_test
     latest_frame_slot_test
     guarded_frame_slot_test
     screen_capture_source_test

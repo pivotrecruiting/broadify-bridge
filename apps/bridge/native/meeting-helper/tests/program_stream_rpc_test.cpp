@@ -1,6 +1,7 @@
 // RPC surface of the WebRTC program stream through handleRpc: without a
 // stream object and with the platform stub every offer is refused with a
 // stable code, status/sessions stay well-formed, close is idempotent.
+#include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "control/control_server.h"
 #include "live/program_stream.h"
@@ -11,11 +12,10 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
-using broadify::meeting::CameraInfo;
-using broadify::meeting::CameraSource;
 using broadify::meeting::MeetingRecorder;
 using broadify::meeting::MeetingState;
 using broadify::meeting::Options;
@@ -23,27 +23,9 @@ using broadify::meeting::PreviewFrameStore;
 using broadify::meeting::ProgramStream;
 using broadify::meeting::ProgramStreamConfig;
 using broadify::meeting::StubScreenCaptureSource;
-using broadify::meeting::VideoFrame;
+using broadify::meeting::SyntheticCameraDevice;
+using broadify::meeting::SyntheticCameraSource;
 using broadify::meeting::handleRpc;
-
-class NullCamera final : public CameraSource {
- public:
-  std::vector<CameraInfo> listCameras() override { return {}; }
-  bool selectCamera(int) override { return false; }
-  bool start(int, uint32_t, uint32_t, uint32_t) override { return false; }
-  bool startSet(const std::vector<int> &, uint32_t, uint32_t, uint32_t) override { return false; }
-  std::vector<int> activeCameraSet() const override { return {}; }
-  bool setProgramCamera(int) override { return false; }
-  void stop() override {}
-  bool isRunning() const override { return false; }
-  int activeCameraIndex() const override { return -1; }
-  bool copyLatestFrame(VideoFrame &) override { return false; }
-  std::string lastError() const override { return ""; }
-  std::string stickyLastError() const override { return ""; }
-  uint64_t stickyLastErrorAtMs() const override { return 0; }
-  std::string cameraPermissionStatus() const override { return "authorized"; }
-  std::string requestCameraPermission() override { return "authorized"; }
-};
 
 bool contains(const std::string &haystack, const std::string &needle) { return haystack.find(needle) != std::string::npos; }
 
@@ -59,7 +41,7 @@ void expect(bool condition, const std::string &what, const std::string &got) {
 
 int main() {
   MeetingState state;
-  NullCamera camera;
+  SyntheticCameraSource camera(std::vector<SyntheticCameraDevice>{});  // no camera
   StubScreenCaptureSource screen;
   PreviewFrameStore frames;
   MeetingRecorder recorder;
