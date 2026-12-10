@@ -147,6 +147,7 @@ if(APPLE)
     src/capture/avfoundation_capture_format.mm
     src/capture/camera_avfoundation.mm
     src/capture/screen_capture_sck.mm
+    src/lab/camera_lab_avfoundation.mm
     src/compose/metal_compositor.mm
     src/compose/metal_device.mm
     src/keyer/vision_keyer.mm
@@ -182,6 +183,9 @@ if(APPLE)
   set_source_files_properties(src/capture/screen_capture_sck.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
   )
+  set_source_files_properties(src/lab/camera_lab_avfoundation.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+  )
   set_source_files_properties(src/compose/metal_compositor.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
   )
@@ -198,6 +202,7 @@ elseif(WIN32)
   list(APPEND MEETING_HELPER_SOURCES
     src/capture/camera_mediafoundation.cpp
     src/capture/screen_capture_wgc.cpp
+    src/lab/camera_lab_mediafoundation.cpp
     src/recorder/meeting_recorder_mediafoundation.cpp
     src/recorder/recording_probe_mediafoundation.cpp
     src/compose/d3d11_compositor.cpp

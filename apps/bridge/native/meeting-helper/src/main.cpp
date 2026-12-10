@@ -6,6 +6,7 @@
 #include "control/control_server.h"
 #include "keyer/matting_backend.h"
 #include "keyer/modnet_keyer.h"
+#include "lab/camera_lab.h"
 #if BROADIFY_ENABLE_OPENVINO && defined(_WIN32)
 #include "keyer/openvino_keyer.h"
 #endif
@@ -45,6 +46,7 @@
 #include <cstdio>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <vector>
 #include <fstream>
 #include <future>
@@ -450,6 +452,49 @@ int runKeyerSelfTest(const Options &options) {
 }
 #endif  // BROADIFY_ENABLE_MODNET
 
+// Standalone camera lab (--camera-lab): opens the real cameras without the
+// bridge and prints JSON lines (lab/camera_lab.h); the prompts go to stderr.
+// Ctrl+C ends it at once, the system then releases the cameras.
+int runCameraLab(const Options &options) {
+  std::signal(SIGINT, SIG_DFL);
+  std::signal(SIGTERM, SIG_DFL);
+  const CaptureRequestSize size = captureRequestSize(options);
+  std::unique_ptr<CameraSource> camera = createCameraSource();
+  std::unique_ptr<CameraLabProbes> probes = createCameraLabProbes();
+  CameraLabIo io;
+  io.now = [] { return std::chrono::steady_clock::now(); };
+  io.sleep = [](std::chrono::milliseconds duration) { std::this_thread::sleep_for(duration); };
+  io.emit = printEvent;
+  io.ask = [](const std::string &prompt) {
+    return std::async(std::launch::async, [prompt]() -> std::optional<std::string> {
+      std::cerr << "\n" << prompt << std::endl;
+      std::string line;
+      if (!std::getline(std::cin, line)) {
+        return std::nullopt;
+      }
+      return line;
+    });
+  };
+  CameraLab lab(*camera, *probes, std::move(io),
+                CameraLabMode{size.width, size.height, options.fps});
+#if defined(__APPLE__)
+  // The camera permission prompt and the workspace notifications need the
+  // main run loop, so the lab runs beside it.
+  initializeMacosApplication();
+  std::atomic<bool> labRunning{true};
+  int result = 1;
+  std::thread worker([&lab, &labRunning, &result] {
+    result = lab.run();
+    labRunning.store(false);
+  });
+  runMacosApplicationLoop(labRunning);
+  worker.join();
+  return result;
+#else
+  return lab.run();
+#endif
+}
+
 std::wstring asciiToWide(const std::string &value) {
   return std::wstring(value.begin(), value.end());
 }
@@ -730,6 +775,9 @@ int main(int argc, char **argv) {
         "\"reason\":\"onnxruntime_disabled\"}");
     return 1;
 #endif
+  }
+  if (options.cameraLab) {
+    return runCameraLab(options);
   }
   if (!options.run) {
     std::cerr << "meeting-helper requires --run" << std::endl;

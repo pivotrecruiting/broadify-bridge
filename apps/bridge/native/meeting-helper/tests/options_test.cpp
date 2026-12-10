@@ -77,6 +77,13 @@ int main() {
       "meeting-helper", "--synthetic-cameras", "--run"});
   CHECK(synthetic.syntheticCameras);
   CHECK(synthetic.run);
+  // The camera lab is its own mode, only on request; the flag takes no value.
+  CHECK(!defaults.cameraLab);
+  const Options lab = parseOptions(
+      std::vector<std::string>{"meeting-helper", "--camera-lab", "--fps", "25"});
+  CHECK(lab.cameraLab);
+  CHECK(lab.fps == 25u);
+  CHECK(!lab.run);
   // Stall recovery: on by default on macOS, off on Windows; 0|1 overrides,
   // anything else keeps the default.
 #if defined(_WIN32)
