@@ -372,10 +372,12 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
     CameraLabFrame last = *opened.first;
     uint64_t lastNs = last.ns;
     CameraLabMode from = mode_;
+    // Each line counts the sessions from where the line before ended, so a
+    // backend reopen during a lead is in the next line, not in none.
+    std::map<std::string, CameraSessionCounts> sessionsBefore = camera_.cameraSessions();
     for (const CameraLabMode &to : formatChanges_) {
       std::vector<CameraLabFrame> frames{last};
       recordFrames(frames, lastNs, io_.now() + kFormatLead);
-      const std::map<std::string, CameraSessionCounts> sessionsBefore = camera_.cameraSessions();
       const TimePoint changeAt = io_.now();
       const uint64_t changeNs = toNs(changeAt);
       std::future<CameraLabFormatChange> pending = probes_.changeFormatInPlace(camera, to);
@@ -386,8 +388,11 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
         return now >= changeAt + kFormatWindow && isReady(pending) &&
                toNs(now) < frames.back().ns + kLongGapNs;
       });
+      // The window ends where the lab stopped reading frames. A call still
+      // running at the limit blocks the lab in get(); that wait is no gap.
+      const TimePoint endAt = io_.now();
+      const uint64_t endNs = toNs(endAt);
       const CameraLabFormatChange change = pending.get();
-      const uint64_t endNs = toNs(io_.now());
       const auto firstAfter = std::partition_point(
           frames.begin(), frames.end(),
           [changeNs](const CameraLabFrame &frame) { return frame.ns <= changeNs; });
@@ -402,6 +407,7 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
                                               frame.height == change.height;
                                      })
                       : frames.end();
+      const std::map<std::string, CameraSessionCounts> sessionsAfter = camera_.cameraSessions();
       std::ostringstream line = beginLine("format_change");
       line << ",\"stable_key\":" << quoted(camera.stableKey) << ",\"from\":" << modeJson(from)
            << ",\"to\":" << modeJson(to) << ",\"applied\":" << (change.applied ? "true" : "false")
@@ -419,10 +425,18 @@ void CameraLab::measureFormatChanges(const std::vector<CameraInfo> &cameras) {
            << (endNs < frames.back().ns + kLongGapNs
                    ? "null"
                    : std::to_string(nsToMs(frames.back().ns, endNs)))
-           << sessionDeltaJson(sessionsBefore, camera_.cameraSessions(), camera.stableKey)
+           << sessionDeltaJson(sessionsBefore, sessionsAfter, camera.stableKey)
            << ",\"error\":" << quotedOrNull(change.failure) << "}";
       io_.emit(line.str());
+      sessionsBefore = sessionsAfter;
       last = frames.back();
+      // The lab read no frame while it waited in get(). A frame that came
+      // meanwhile starts the next change, so the wait does not show up in its
+      // baseline; without one, the camera's own gap goes on from `last`.
+      if (io_.now() > endAt + kFramePoll && camera_.copyLatestFrameIfNew(lastNs, scratch_)) {
+        lastNs = scratch_.timestampNs;
+        last = {scratch_.timestampNs, scratch_.width, scratch_.height};
+      }
       from = to;
     }
     camera_.stop();

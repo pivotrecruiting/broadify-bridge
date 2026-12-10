@@ -152,13 +152,18 @@ std::future<T> ready(T value) {
 }
 
 // How the fake device takes one format change: it keeps its old size while
-// the call runs (kFormatCallMs), then pauses and delivers the new size;
-// `reopen` makes the backend reopen its session meanwhile.
+// the call runs (callMs), then pauses and delivers the new size; `reopen`
+// makes the backend reopen its session meanwhile, `reopenLaterMs` (from the
+// call) at a time of its own.
+constexpr int64_t kFormatCallMs = 60;
+// The lab waits this long for a call or a frame (kFirstFrameTimeout).
+constexpr int64_t kLabLimitMs = 10000;
 struct FormatScript {
   int64_t pauseMs = 120;
   bool reopen = false;
+  int64_t callMs = kFormatCallMs;
+  int64_t reopenLaterMs = -1;
 };
-constexpr int64_t kFormatCallMs = 60;
 
 // Probes whose calls end later on the manual clock, so the lab has to read
 // frames while they run. A format change follows its FormatScript. A second
@@ -178,28 +183,25 @@ class FakeProbes : public CameraLabProbes {
                                                          CameraLabMode mode) override {
     const FormatScript script = formatScripts[formatCalls_++ % formatScripts.size()];
     const std::string key = camera.stableKey;
-    const auto answer = std::make_shared<std::promise<CameraLabFormatChange>>();
     const int64_t at = time_.ms();
-    time_.at(at + kFormatCallMs, [this, key, mode, script, answer] {
-      camera_.updateDevice(key, [mode](SyntheticCameraDevice &device) {
-        device.activeFormat = CameraCaptureFormat{
-            mode.width, mode.height, static_cast<double>(mode.fps), mode.fps, "exact",
-            std::nullopt};
-        device.delivering = false;
+    if (script.reopenLaterMs >= 0) {
+      time_.at(at + script.reopenLaterMs, [this, key, mode] { reopenSession(camera_, key, mode); });
+    }
+    if (script.callMs > kLabLimitMs) {
+      // Still running at the lab's limit: the future is never ready while
+      // the lab polls, and get() blocks until the call ends on this clock.
+      return std::async(std::launch::deferred, [this, key, mode, script, at] {
+        time_.sleep(milliseconds(at + script.callMs - time_.ms()));
+        const CameraLabFormatChange change = applyFormat(key, mode, script);
+        time_.at(time_.ms() + script.pauseMs, [this, key] { setDelivering(camera_, key, true); });
+        return change;
       });
-      if (script.reopen) {
-        reopenSession(camera_, key, mode);
-      }
-      CameraLabFormatChange change;
-      change.applied = true;
-      change.match = "exact";
-      change.width = mode.width;
-      change.height = mode.height;
-      change.fps = mode.fps;
-      change.callMs = kFormatCallMs;
-      answer->set_value(change);
+    }
+    const auto answer = std::make_shared<std::promise<CameraLabFormatChange>>();
+    time_.at(at + script.callMs, [this, key, mode, script, answer] {
+      answer->set_value(applyFormat(key, mode, script));
     });
-    time_.at(at + kFormatCallMs + script.pauseMs,
+    time_.at(at + script.callMs + script.pauseMs,
              [this, key] { setDelivering(camera_, key, true); });
     return answer->get_future();
   }
@@ -246,6 +248,28 @@ class FakeProbes : public CameraLabProbes {
   bool stopped = false;
 
  private:
+  // The device takes the new format and pauses.
+  CameraLabFormatChange applyFormat(const std::string &key, CameraLabMode mode,
+                                    const FormatScript &script) {
+    camera_.updateDevice(key, [mode](SyntheticCameraDevice &device) {
+      device.activeFormat = CameraCaptureFormat{
+          mode.width, mode.height, static_cast<double>(mode.fps), mode.fps, "exact",
+          std::nullopt};
+      device.delivering = false;
+    });
+    if (script.reopen) {
+      reopenSession(camera_, key, mode);
+    }
+    CameraLabFormatChange change;
+    change.applied = true;
+    change.match = "exact";
+    change.width = mode.width;
+    change.height = mode.height;
+    change.fps = mode.fps;
+    change.callMs = script.callMs;
+    return change;
+  }
+
   SyntheticCameraSource &camera_;
   FakeTime &time_;
   size_t formatCalls_ = 0;
@@ -601,6 +625,58 @@ void testFormatChangeGapBeyondTheLimit() {
   CHECK(contains(changes[1], "\"open_gap_ms\":null,"));
 }
 
+// The format call still runs at the 10 s limit while the camera delivers:
+// the lab waits in get() for the last 2 s of the call. That wait is no open
+// gap, and the next change does not start from the last frame before it.
+void testFormatCallBeyondTheLimit() {
+  FakeTime time;
+  ScriptedCamera camera({device("a")}, time);
+  FakeProbes probes(camera, time);
+  FormatScript slow;
+  slow.callMs = 12000;
+  slow.pauseMs = 0;
+  probes.formatScripts = {slow, FormatScript{}};
+  std::vector<std::string> lines;
+  CameraLab lab(camera, probes,
+                labIo(time, lines,
+                      [](const std::string &prompt) {
+                        return ready(std::optional<std::string>(
+                            contains(prompt, "list again") ? "n" : ""));
+                      }),
+                CameraLabMode{64, 36, 30}, {CameraLabMode{128, 72, 30}, CameraLabMode{64, 36, 30}});
+  CHECK(lab.run() == 0);
+  const std::vector<std::string> changes = linesWith(lines, "\"step\":\"format_change\"");
+  CHECK(changes.size() == 2u);
+  CHECK(field(changes[0], "call_ms") == 12000);
+  CHECK(field(changes[0], "max_gap_ms") >= 33 && field(changes[0], "max_gap_ms") <= 34);
+  CHECK(contains(changes[0], "\"open_gap_ms\":null,"));
+  CHECK(field(changes[1], "baseline_gap_ms") >= 0 && field(changes[1], "baseline_gap_ms") <= 34);
+}
+
+// The backend reopens the session 3.5 s after a change, in the 1 s lead of
+// the next one: the next line counts it.
+void testReopenDuringTheLead() {
+  FakeTime time;
+  ScriptedCamera camera({device("a")}, time);
+  FakeProbes probes(camera, time);
+  FormatScript reopenLater;
+  reopenLater.reopenLaterMs = 3500;
+  probes.formatScripts = {reopenLater, FormatScript{}};
+  std::vector<std::string> lines;
+  CameraLab lab(camera, probes,
+                labIo(time, lines,
+                      [](const std::string &prompt) {
+                        return ready(std::optional<std::string>(
+                            contains(prompt, "list again") ? "n" : ""));
+                      }),
+                CameraLabMode{64, 36, 30}, {CameraLabMode{64, 36, 25}, CameraLabMode{64, 36, 30}});
+  CHECK(lab.run() == 0);
+  const std::vector<std::string> changes = linesWith(lines, "\"step\":\"format_change\"");
+  CHECK(changes.size() == 2u);
+  CHECK(contains(changes[0], "\"sessions_opened\":0,\"sessions_closed\":0,"));
+  CHECK(contains(changes[1], "\"sessions_opened\":1,\"sessions_closed\":1,"));
+}
+
 // A backend without per-camera status and a platform without probes: the
 // probe steps are skipped, the observation reads each camera's frames.
 void testWithoutProbesOrStreamStatus() {
@@ -661,6 +737,8 @@ int main() {
   testFullSession();
   testOpenChecksTheStreamingCamera();
   testFormatChangeGapBeyondTheLimit();
+  testFormatCallBeyondTheLimit();
+  testReopenDuringTheLead();
   testWithoutProbesOrStreamStatus();
   testStartNotConfirmed();
   std::cout << "camera_lab_test passed\n";
