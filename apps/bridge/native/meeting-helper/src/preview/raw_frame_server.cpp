@@ -37,7 +37,10 @@
 namespace broadify::meeting {
 namespace {
 
-constexpr auto kRawFrameHeartbeatInterval = std::chrono::milliseconds(1000);
+// A still program is re-sent at this pace. The macOS camera extension in the
+// field ends its session after 1 s without data (and then shows its no-signal
+// card), so the pace has to stay well below that: four records per timeout.
+constexpr auto kRawFrameHeartbeatInterval = std::chrono::milliseconds(250);
 constexpr uint64_t kRawFrameHeartbeatSequenceMask = 1ull << 63;
 
 enum class RawFrameProtocolVersion {

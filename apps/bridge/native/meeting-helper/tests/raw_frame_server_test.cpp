@@ -122,19 +122,20 @@ uint16_t reservePort() {
   return port;
 }
 
-int connectClient(uint16_t port, bool acceptsKeepAliveV2) {
+int connectClient(uint16_t port, bool acceptsKeepAliveV2,
+                  int receiveTimeoutMs = 3000) {
   const int socketHandle = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
   if (socketHandle < 0) {
     fail("client socket");
   }
 #if defined(_WIN32)
-  const int timeoutMs = 3000;
   setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
-             reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+             reinterpret_cast<const char *>(&receiveTimeoutMs),
+             sizeof(receiveTimeoutMs));
 #else
   timeval timeout{};
-  timeout.tv_sec = 3;
-  timeout.tv_usec = 0;
+  timeout.tv_sec = receiveTimeoutMs / 1000;
+  timeout.tv_usec = (receiveTimeoutMs % 1000) * 1000;
   setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
              reinterpret_cast<const char *>(&timeout), sizeof(timeout));
 #endif
@@ -506,6 +507,66 @@ void assertUhdProgramIsFitted() {
   serverLog.reset();
 }
 
+// The macOS camera extension in the field speaks protocol v1 and ends its
+// session after 1 s without data, which shows its no-signal card. A still
+// program must keep such a client fed: no receive timeout over three seconds
+// of a static 1080p store, at the 250 ms heartbeat pace.
+void assertStillProgramKeepsShortTimeoutClient() {
+  const uint16_t port = reservePort();
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = true;
+  }
+  std::atomic<bool> running{true};
+  std::thread server([&] {
+    runRawFrameServer(port, RawFrameStreamGeometry{1920, 1080, 30},
+                      previewFrames, state, running);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const std::vector<uint8_t> rgba(1920u * 1080u * 4u, 96u);
+  previewFrames.publish(1920u, 1080u, rgba.data(), rgba.size());
+
+  const int client = connectClient(port, /*acceptsKeepAliveV2=*/false,
+                                   /*receiveTimeoutMs=*/1000);
+  (void)readHttpHeader(client);
+  const auto start = std::chrono::steady_clock::now();
+  size_t records = 0;
+  uint64_t bytes = 0;
+  while (std::chrono::steady_clock::now() - start < std::chrono::seconds(3)) {
+    // Fails the test when a read runs into the 1 s timeout.
+    const RawFrameRecord record =
+        readFrameRecord(client, kRawFrameHeaderV1Size);
+    if (record.payload.size() != rgba.size()) {
+      fail("a v1 client must get the full frame with every heartbeat");
+    }
+    ++records;
+    bytes += record.header.size() + record.payload.size();
+  }
+  const double seconds = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+  closeSocketHandle(client);
+  running.store(false);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  server.join();
+
+  // One frame, then a heartbeat every 250 ms: about twelve records (three
+  // at the former 1 s pace, which races the client's timeout).
+  if (records < 9u) {
+    fail("a still program must be re-sent about four times per second");
+  }
+  std::cout << "raw_frame_server_test: still 1080p program, v1 client: "
+            << records << " records, "
+            << static_cast<uint64_t>(static_cast<double>(bytes) / seconds)
+            << " bytes/s" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -612,7 +673,8 @@ int main() {
   if ((heartbeatA & ~kRawFrameHeartbeatSequenceMask) == 0u) {
     fail("heartbeat sequence counter must advance");
   }
-  if (heartbeatMs < 800 || heartbeatMs > 1800) {
+  // 250 ms after the frame; the clock above started a few reads later.
+  if (heartbeatMs < 100 || heartbeatMs > 700) {
     fail("heartbeat cadence outside expected window");
   }
   const RawFrameRecord legacyHeartbeat =
@@ -652,6 +714,7 @@ int main() {
 
   assertPortraitProgramIsPillarboxed();
   assertUhdProgramIsFitted();
+  assertStillProgramKeepsShortTimeoutClient();
 
 #if defined(_WIN32)
   WSACleanup();
