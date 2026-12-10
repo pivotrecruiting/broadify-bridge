@@ -1,7 +1,7 @@
 // The real program loop (runFramePipeline) on its own thread with the
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
-// port: the frame store the outputs read is checked directly. Runs about six
+// port: the frame store the outputs read is checked directly. Runs about four
 // seconds of wall time, most of it in the stall check.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
@@ -27,6 +27,7 @@
 
 namespace {
 
+using broadify::meeting::CameraCaptureFormat;
 using broadify::meeting::MeetingRecorder;
 using broadify::meeting::MeetingState;
 using broadify::meeting::Options;
@@ -41,6 +42,9 @@ using std::chrono::steady_clock;
 using Rgb = std::array<uint8_t, 3>;
 constexpr Rgb kCameraAColor{220, 30, 30};
 constexpr Rgb kCameraBColor{30, 200, 60};
+// Camera B after it switched to another mode: the colour only marks the
+// frames of the new size.
+constexpr Rgb kCameraBNewModeColor{40, 90, 220};
 
 SyntheticCameraDevice device(const std::string &stableKey, const Rgb &color) {
   SyntheticCameraDevice result;
@@ -146,9 +150,14 @@ int main() {
     return broadify::meeting::handleRpc(request, state, camera, screen, store, recorder,
                                         nullptr, options, running);
   };
-  const auto stalledFlag = [&] {
+  // Program and PiP camera reported as stalled (the PiP watch is macOS only).
+  const auto stalledFlags = [&] {
     std::lock_guard<std::mutex> lock(state.mutex);
+#if defined(__APPLE__)
+    return state.cameraStalled && state.pipCameraStalled;
+#else
     return state.cameraStalled;
+#endif
   };
 
   // Two cameras open, the first one in the program: its picture reaches the
@@ -186,11 +195,30 @@ int main() {
     fail("a new reader did not get the program again");
   }
 
-  // Pinned today's behaviour (audit MAC-4, WIN-V1, CTRL-3, PIPE-1, cluster
-  // "Stall reopen gate never fires"); inverted by the fix package. The
-  // program camera stops delivering without an error: after 1.5 s the loop
-  // reports camera_stalled, but its reopen gate never fires, so the camera
-  // is not reopened at about 3 s (nor later) and the last frame stays.
+  // The program camera changes its frame size mid-stream (the device runs
+  // another mode, set from outside): the loop keeps drawing it.
+  if (!camera.updateDevice("camera-b", [](SyntheticCameraDevice &script) {
+        script.activeFormat = CameraCaptureFormat{32u, 18u, 30.0};
+        script.color = kCameraBNewModeColor;
+      })) {
+    fail("camera B is not scriptable");
+  }
+  if (!waitUntil([&] { return shows(store, kCameraBNewModeColor); }, milliseconds(2000))) {
+    fail("a frame of another size did not reach the program");
+  }
+
+  // Camera A, still open beside the program, is drawn as picture-in-picture.
+  if (rpc("{\"id\":\"3\",\"method\":\"camera.pip_set\",\"camera_index\":0}")
+          .find("\"ok\":true") == std::string::npos) {
+    fail("camera.pip_set was refused");
+  }
+
+  // Pinned today's behaviour (audit MAC-4, WIN-V1, CTRL-3, PIPE-1, OUT-V1,
+  // S-MULTI-8, cluster "Stall reopen gate never fires"); inverted by the fix
+  // package. The program camera and the PiP camera stop delivering without
+  // an error: after 1.5 s the loop reports camera_stalled (macOS: also
+  // pip_camera_stalled), but neither reopen gate ever fires, so no camera is
+  // reopened at about 3 s (nor later) and the last frame stays.
   const auto before = camera.counters();
   uint64_t ticksBefore = 0u;
   {
@@ -198,11 +226,13 @@ int main() {
     ticksBefore = state.renderedFrames + state.reusedFrames;
   }
   const auto stallStart = steady_clock::now();
-  if (!camera.updateDevice("camera-b",
-                           [](SyntheticCameraDevice &script) { script.delivering = false; })) {
-    fail("camera B is not scriptable");
+  for (const char *stableKey : {"camera-a", "camera-b"}) {
+    if (!camera.updateDevice(stableKey,
+                             [](SyntheticCameraDevice &script) { script.delivering = false; })) {
+      fail("a camera is not scriptable");
+    }
   }
-  if (!waitUntil(stalledFlag, milliseconds(3000))) {
+  if (!waitUntil(stalledFlags, milliseconds(3000))) {
     fail("a camera without frames was not reported as stalled");
   }
   while (steady_clock::now() < stallStart + milliseconds(3600)) {
@@ -219,12 +249,22 @@ int main() {
   if (ticksAfter - ticksBefore < 30u) {
     fail("the loop did not tick while the camera stalled");
   }
-  if (after.recoverCalls != before.recoverCalls ||
-      sessions(after.opens, "camera-b") != sessions(before.opens, "camera-b") ||
-      sessions(after.closes, "camera-b") != sessions(before.closes, "camera-b")) {
-    fail("pin MAC-4: the stalled camera was reopened (the fix package inverts this check)");
+  const auto reopened = [&](const std::string &stableKey) {
+    return sessions(after.opens, stableKey) != sessions(before.opens, stableKey) ||
+           sessions(after.closes, stableKey) != sessions(before.closes, stableKey);
+  };
+  if (reopened("camera-b")) {
+    fail("pin MAC-4: the stalled program camera was reopened "
+         "(the fix package inverts this check)");
   }
-  if (!stalledFlag() || !shows(store, kCameraBColor)) {
+  if (reopened("camera-a")) {
+    fail("pin MAC-4: the stalled PiP camera was reopened (the fix package inverts this check)");
+  }
+  if (after.recoverCalls != before.recoverCalls) {
+    fail("pin MAC-4: recoverCamera was called for a stalled camera "
+         "(the fix package inverts this check)");
+  }
+  if (!stalledFlags() || !shows(store, kCameraBNewModeColor)) {
     fail("the stalled camera's last frame did not stay in the program");
   }
 

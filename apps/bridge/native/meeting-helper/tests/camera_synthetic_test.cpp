@@ -1,6 +1,7 @@
 // The scriptable test camera on a manual clock: frames per session at the
-// requested rate, stall, slow and failed open, list reorder and hot-plug,
-// per-session frame age, counted sessions and the fault RPC body.
+// requested rate, stall, a mode change, slow and failed open, list reorder
+// and hot-plug, per-session frame age, counted sessions and the fault RPC
+// body.
 #include "capture/camera_synthetic.h"
 
 #include <atomic>
@@ -21,6 +22,7 @@
 
 namespace {
 
+using broadify::meeting::CameraCaptureFormat;
 using broadify::meeting::CameraStreamStatus;
 using broadify::meeting::SyntheticCameraDevice;
 using broadify::meeting::SyntheticCameraSource;
@@ -103,6 +105,18 @@ int main() {
   CHECK(camera.copyLatestFrameIfNew(stalledFrameNs, frame));
   CHECK(camera.openCameraStatus()[0].lastFrameAgeMs == 0);
   CHECK(!camera.updateDevice("missing", [](SyntheticCameraDevice &) {}));
+
+  // Another mode set from outside (activeFormat): from the next frame on,
+  // frames have its size.
+  CHECK(camera.updateDevice("a", [](SyntheticCameraDevice &script) {
+    script.activeFormat = CameraCaptureFormat{32u, 18u, 30.0};
+  }));
+  advance(40);
+  CHECK(camera.copyLatestFrameIfNew(frame.timestampNs, frame));
+  CHECK(frame.width == 32u && frame.height == 18u && frame.rgba.size() == 32u * 18u * 4u);
+  CHECK(camera.updateDevice("a", [](SyntheticCameraDevice &script) {
+    script.activeFormat.reset();
+  }));
 
   // Warm switch (macOS rule): b opens beside a and takes the program; a
   // stays open as a standby.
