@@ -215,7 +215,7 @@ printf '\nn\n\n' | apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper
 | Start | `start` | Format, ob Formatwechsel und zweiter Leser auf dieser Plattform gehen. Erst Enter oeffnet etwas |
 | Geraeteliste | `devices` (Runde 0, 1, ...), `devices_compare` | stable keys und Reihenfolge. Nach jedem Umstecken (gleicher oder anderer Port, iPhone dazu) Enter fuer eine neue Runde, verglichen mit Runde 0; `n` und Enter listet ein letztes Mal und geht weiter. Gemessen werden die Kameras dieser letzten Runde |
 | Erstes Bild | `first_frame` (drei je Kamera), `first_frame_summary` | Dauer von `start()` (`open_ms`), Zeit bis zum ersten Bild (`first_frame_ms`, Grenze 10 s), gemeldetes Format. `not listed`: die Kamera fehlt inzwischen in der Liste |
-| Formatwechsel (macOS) | `format_change` je Wechsel | in der laufenden Sitzung: 1080p mit 25, 50, 60 und 30 fps, dann 4K und zurueck. Groesste Luecke (`max_gap_ms`), normale Luecke davor (`baseline_gap_ms`), Zeit bis zum ersten Bild in der neuen Groesse (`first_new_size_ms`, `null` ohne Groessenwechsel), Dauer des Aufrufs. Gelesen wird mindestens 3 s, laenger solange der Aufruf laeuft oder eine Luecke offen ist, hoechstens 10 s; eine dann noch offene Luecke steht in `open_gap_ms` (untere Grenze). `sessions_opened` / `sessions_closed`: hat das Backend die Kamera dabei neu geoeffnet, ist die Luecke kein Wechsel in der Sitzung |
+| Formatwechsel (macOS) | `format_change` je Wechsel | in der laufenden Sitzung: 1080p mit 25, 50, 60 und 30 fps, dann 4K und zurueck. Groesste Luecke (`max_gap_ms`), normale Luecke davor (`baseline_gap_ms`), Zeit bis zum ersten Bild in der neuen Groesse (`first_new_size_ms`, `null` ohne Groessenwechsel), Dauer des Aufrufs. Gelesen wird mindestens 3 s, laenger solange der Aufruf laeuft oder eine Luecke offen ist, hoechstens 10 s; eine dann noch offene Luecke steht in `open_gap_ms` (untere Grenze). Laeuft der Aufruf an der Grenze noch, wartet das Labor auf ihn und liest keine Bilder; diese Wartezeit zaehlt nicht als Luecke, und der naechste Wechsel beginnt beim ersten Bild danach. `sessions_opened` / `sessions_closed` (vom Ende der vorigen Zeile an, also mit der 1 s Vorlauf): hat das Backend die Kamera dabei neu geoeffnet, ist die Luecke kein Wechsel in der Sitzung |
 | Zweiter Leser (Windows) | `second_reader` | HRESULTs von Quelle, Leser und erstem Lesen des zweiten Lesers; was der erste Leser waehrenddessen und danach lieferte; Sitzungen auf und zu |
 | Beobachtung | `observe` (Benachrichtigungen, Luecken ueber 250 ms), `observe_summary` | alle Kameras offen. Deckel zu, Sperre, Aufwachen, dann Enter. Je Kamera: groesste Luecke, Zeit bis zum ersten Bild nach der letzten Benachrichtigung, Sitzungen auf und zu |
 
@@ -230,7 +230,10 @@ printf '\nn\n\n' | apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper
 - Das Labor oeffnet jede Kamera ueber ihren stable key: die Position kommt aus einer frischen
   Liste, und wo das Backend die laufende Kamera nennt (macOS), wird sie geprueft
   (`another camera streams: ...`). Die Beobachtung oeffnet die Kameras an ihren Positionen von
-  jetzt.
+  jetzt und prueft danach ebenso, welche Geraete laufen: `not opened` fuer einen angefragten
+  Schluessel ohne Sitzung, `opened, not requested` fuer ein Geraet, das statt seiner lief. Die
+  Proben (Formatwechsel, zweiter Leser) bekommen den Listeneintrag, unter dem die Kamera eben
+  geoeffnet wurde.
 - Das Backend arbeitet wie im Meeting. macOS oeffnet eine Kamera nach einem Laufzeitfehler selbst
   wieder; das zeigen `sessions_opened` und `sessions_closed` bei Formatwechsel, zweitem Leser und
   Beobachtung. Die Bildstand-Wiederherstellung der Programmschleife laeuft im Labor nicht.
