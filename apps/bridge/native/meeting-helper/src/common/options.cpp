@@ -179,6 +179,11 @@ Options parseOptions(const std::vector<std::string> &args) {
       options.cameraUhdPortraitMaxFps = parseU32(next(), 0u);
     } else if (arg == "--synthetic-cameras") {
       options.syntheticCameras = true;
+    } else if (arg == "--stall-recovery") {
+      const std::string value = next();
+      if (value == "0" || value == "1") {
+        options.stallRecovery = value == "1";
+      }
     } else if (arg == "--env") {
       // Re-export a KEY=VALUE pair into the process environment. macOS launches
       // the helper via `open`, which strips the caller's environment, so the

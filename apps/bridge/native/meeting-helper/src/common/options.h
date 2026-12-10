@@ -41,6 +41,15 @@ struct Options {
   // backend (capture/camera_synthetic.h), plus the camera.synthetic.fault
   // RPC. Tests and soak runs only; never set by the bridge.
   bool syntheticCameras = false;
+  // --stall-recovery 0|1: the program loop reopens a camera that delivers no
+  // frame (camera_stall_watch.h). On by default on macOS, off on Windows
+  // until its backend is reworked after a device measurement; the bridge
+  // passes the flag only for BROADIFY_MEETING_STALL_RECOVERY.
+#if defined(_WIN32)
+  bool stallRecovery = false;
+#else
+  bool stallRecovery = true;
+#endif
 };
 
 // Size requested from the capture backends (camera modes, screen capture

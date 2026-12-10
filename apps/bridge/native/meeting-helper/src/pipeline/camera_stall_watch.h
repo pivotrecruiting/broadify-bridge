@@ -181,10 +181,12 @@ class CameraStallWatches {
     pipStalled_ = false;
     for (const CameraStallStream &stream : streams) {
       const auto known = watches_.find(stream.stableKey);
-      CameraStallWatch &watch =
-          open.emplace(stream.stableKey,
-                       known == watches_.end() ? CameraStallWatch{} : known->second)
-              .first->second;
+      const auto [entry, added] = open.emplace(
+          stream.stableKey, known == watches_.end() ? CameraStallWatch{} : known->second);
+      if (!added) {
+        continue;  // One watch per camera, one tick per program tick.
+      }
+      CameraStallWatch &watch = entry->second;
       CameraStallTick tick;
       tick.at = at;
       tick.latestFrameNs = stream.latestFrameNs;

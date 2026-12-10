@@ -111,12 +111,15 @@ struct MeetingState {
   // meanwhile. The device backends stop running before they block in their
   // stop (stopRunning, capture-thread joins), and that wait is no gap.
   bool cameraStopping = false;
+  // The program camera delivers no frames (camera_stall_watch.h); written by
+  // the program loop only, cleared by the camera's next frame or when no
+  // camera runs. state.get: camera_stalled.
   bool cameraStalled = false;
   int activeCameraIndex = -1;
   // Conference: a second open camera drawn as picture-in-picture (-1 = off).
   int pipCameraIndex = -1;
-  // The PiP camera stopped delivering frames (its own stall watch, macOS);
-  // state.get: pip_camera_stalled.
+  // The same for the PiP camera (macOS; Windows reports no per-camera
+  // frames); state.get: pip_camera_stalled.
   bool pipCameraStalled = false;
   // Conference auto-director ("Auto-Regie"): when enabled, the program feed
   // automatically follows the loudest camera microphone, with hysteresis so a

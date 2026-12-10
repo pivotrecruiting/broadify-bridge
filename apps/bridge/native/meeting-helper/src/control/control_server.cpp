@@ -397,7 +397,6 @@ bool reopenCameraSetWithPlan(CameraSource &camera, MeetingState &state,
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = camera.isRunning();
     state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-    state.cameraStalled = false;
     markProgramDirty(state);
   }
   if (reopened) {
@@ -444,9 +443,6 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = camera.isRunning();
     state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-    if (started) {
-      state.cameraStalled = false;
-    }
     markProgramDirty(state);
   }
   ProgramCameraStart result;
@@ -997,6 +993,8 @@ std::string handleRpc(const std::string &line,
       return errorResponse(id, "camera_start_failed",
                            "Requested camera stable_key is not available.");
     }
+    // A stalled program camera (the program loop's flag, set until it
+    // delivers a frame again) is opened again: camera.start is the restart.
     bool cameraStalled = false;
     {
       std::lock_guard<std::mutex> lock(state.mutex);
@@ -1023,7 +1021,6 @@ std::string handleRpc(const std::string &line,
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = true;
       state.activeCameraIndex = cameraIndex;
-      state.cameraStalled = false;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
     const ProgramCameraStart opened = openProgramCamera(
@@ -1048,7 +1045,6 @@ std::string handleRpc(const std::string &line,
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = camera.isRunning();
       state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-      state.cameraStalled = !reopened;
       markProgramDirty(state);
     }
     if (!reopened) {
@@ -1128,8 +1124,6 @@ std::string handleRpc(const std::string &line,
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraStopping = false;
     state.cameraRunning = false;
-    state.cameraStalled = false;
-    state.pipCameraStalled = false;
     state.activeCameraIndex = -1;
     markProgramDirty(state);
     return okResponse(id, "{\"ok\":true}");

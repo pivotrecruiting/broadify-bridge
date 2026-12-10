@@ -837,6 +837,7 @@ class AvFoundationCameraSource final : public CameraSource {
       status.frames = stream.frames;
       status.lastFrameAgeMs =
           stream.hasFrame ? static_cast<int64_t>(steadyAgeMs(stream.lastFrameAt, now)) : -1;
+      status.latestFrameNs = stream.hasFrame ? stream.latestFrame.timestampNs : 0u;
       const auto committed = streams_.find(stream.cameraIndex);
       status.pending = committed == streams_.end() || committed->second.get() != &stream;
       result.push_back(status);
