@@ -15,8 +15,9 @@ struct Options {
   // encoders of this machine as one JSON line and exit (recorder/recording_probe.h).
   bool probeRecording = false;
   // Camera lab (--camera-lab): a guided measurement that opens the real
-  // cameras without the bridge and prints JSON lines (lab/camera_lab.h).
-  // Never passed by the bridge.
+  // cameras without the bridge and prints JSON lines (lab/camera_lab.h);
+  // with --synthetic-cameras the test cameras instead. Never passed by the
+  // bridge.
   bool cameraLab = false;
   bool vcamShmSelfTest = false;
   bool vcamShmReaderSelfTest = false;

@@ -454,13 +454,20 @@ int runKeyerSelfTest(const Options &options) {
 
 // Standalone camera lab (--camera-lab): opens the real cameras without the
 // bridge and prints JSON lines (lab/camera_lab.h); the prompts go to stderr.
-// Ctrl+C ends it at once, the system then releases the cameras.
+// Ctrl+C ends it at once, the system then releases the cameras. With
+// --synthetic-cameras it runs on the test cameras without probes: no device
+// is ever opened.
 int runCameraLab(const Options &options) {
   std::signal(SIGINT, SIG_DFL);
   std::signal(SIGTERM, SIG_DFL);
   const CaptureRequestSize size = captureRequestSize(options);
-  std::unique_ptr<CameraSource> camera = createCameraSource();
-  std::unique_ptr<CameraLabProbes> probes = createCameraLabProbes();
+  std::unique_ptr<CameraSource> camera =
+      options.syntheticCameras
+          ? std::unique_ptr<CameraSource>(std::make_unique<SyntheticCameraSource>())
+          : createCameraSource();
+  std::unique_ptr<CameraLabProbes> probes = options.syntheticCameras
+                                                ? std::make_unique<CameraLabProbes>()
+                                                : createCameraLabProbes();
   CameraLabIo io;
   io.now = [] { return std::chrono::steady_clock::now(); };
   io.sleep = [](std::chrono::milliseconds duration) { std::this_thread::sleep_for(duration); };
