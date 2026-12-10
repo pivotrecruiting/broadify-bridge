@@ -1,100 +1,81 @@
-# Task: Virtual camera heartbeat, raw-frame port and shared frame store (`fix/vcam-heartbeat-frame-store`)
+# Task: One scriptable test camera, a loop-level test and pinned camera defects (`feature/continuity-test-camera`)
 
 ## Raw request
-Stage 1a of the camera connection cleanup. Two things have to hold afterwards:
+Stage 0b of the camera connection cleanup: the camera lifetime rules must be testable without devices, on macOS
+and in Windows CI, and today's confirmed defects are pinned by tests that later fix packages invert.
 
-- Teams/Zoom on macOS never flash the gray no-signal card while the program picture stands still.
-- Stopping a camera or the virtual camera never leaves a stale picture of a person in the shared frame store.
-
-Asked for: raw-frame heartbeat 1000 ms -> 250 ms (with its cost stated), a bounded retry for the raw-frame port
-instead of one attempt, the client socket closed on the `503` "disarmed" answer, and the two blind
-`PreviewFrameStore::clear()` calls in `camera.stop` and `output.vcam.raw.stop` replaced by the correct rule. The
-macOS camera extension is not changed (that needs a system-extension update and comes later).
-
-Review round: a test that goes red when the loop's store wiring is reverted, and no busy wait of the stream
-workers on the emptied store (the rule makes it the normal path of every first connect to a live program).
+Asked for:
+- One scriptable test camera that implements `CameraSource`: scripted frame delivery per stream, stall, slow open,
+  failed open, device list reorder, per-stream frame age, counted open/close calls. It replaces the inline stub of
+  `tests/control_server_test.cpp`, links into ctest and is selectable in the helper with `--synthetic-cameras`
+  (pattern of the PGM helper's `--synthetic-source`), together with a fault-injection RPC that exists only in that
+  mode. No second or third fake.
+- A loop-level test: the real frame pipeline on a thread with the test camera and the stub screen source, no
+  recorder, no real encoder, no fixed ports, bounded run time.
+- Pin tests of today's behaviour (plain assertions, audit id, "inverted by the fix package"): the stall reopen gate
+  at 25/30/50/60 fps with the caller's real flag pattern; `open_set` after a program select moves the program; a
+  failed `open_set` drops running cameras; a device list reorder makes a cut hit another device; `keyer.configure`
+  and `camera.rotation.set` reopen the camera; `camera.reopen` touches a stream with a fresh frame.
+- No product behaviour change; flag and fault RPC inert unless asked for.
 
 Local commits only; nothing is pushed.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: `continuity` worktree, `fix/vcam-heartbeat-frame-store`, stacked on `ci/native-tests-on-pr`
+- Worktree / branch: `continuity` worktree, `feature/continuity-test-camera`, stacked on `fix/vcam-heartbeat-frame-store`
 - Base branch: dev (197bc036 = v0.27.3-rc.30)
-- Zones touched: `apps/bridge/native/meeting-helper` (`src/preview`, `src/pipeline`, `src/control`, `src/main.cpp`,
-  tests), feature docs of the virtual camera.
-- Facts the change rests on: the installed macOS extension reads with a 1 s socket timeout and treats a timeout as
-  a disconnect; it speaks protocol v1 (full frame per record, no header-only keep-alive). The Windows DLL reads with
-  5 s and asks for protocol v2.
+- Zones touched: `apps/bridge/native/meeting-helper` (`src/capture`, `src/common`, `src/control`, `src/main.cpp`,
+  `CMakeLists.txt`, tests), `docs/bridge/features/meeting-camera-lifecycle.md`, `docs/bridge/dev/meeting-helper-dev-setup.md`.
+- Audit ids: MAC-18, WIN-17, CTRL-15, PIPE-13 (test gaps) and the cluster "Stall reopen gate never fires".
 
 ## Plan
-1. **Heartbeat.** `kRawFrameHeartbeatInterval` 1000 ms -> 250 ms. The header-only keep-alive (v2, before the first
-   frame) stays as it is. Cost for a still 1920x1080 picture: 4 x 8 294 432 bytes = about 33.2 MB/s over loopback
-   per v1 client (before: about 8.3 MB/s). A live program is unaffected.
-2. **Port.** `openRawFrameListener` retries a busy port for 3 s in 100 ms steps (a fresh socket per attempt), reports
-   the first failure once as `meeting_vcam_raw` / `bind_retry`, and only then gives up with the existing
-   `vcam_raw_bind_failed` events. `runRawFrameServer` gets `onBindSettled`; `main.cpp` prints `ready` after it, so the
-   error still precedes `ready` and the bridge keeps aborting the engine start where it does today (start without
-   LaunchServices). The control server answers meanwhile.
-3. **503.** `handleClient` closes the client socket on every way out (scope guard); the disarmed answer leaked it.
-4. **Frame store.** One rule, enforced by the only writer, the program loop (`PreviewPublishGate::decide`, applied
-   per tick by `settlePreviewStore`, both in `frame_pipeline_gating`): the store holds the program frame as last
-   rendered, or nothing.
-   - With a consumer: as before (every rendered frame, every second one above 30 fps).
-   - Without a consumer, still program (no camera, screen or graphics running): a frame is rendered only on a
-     change; it is published.
-   - Without a consumer, live program: nothing is copied per tick; the stored frame is retired
-     (`PreviewFrameStore::clear()`, now a no-op on an empty store).
-   - `output.vcam.raw.stop` no longer touches the store: the live tile and the MJPEG preview read it too. A handler
-     clear there was also racy (the loop published again for the client that was still counted).
-   - `camera.stop` keeps its immediate clear: that frame shows the stopped camera, privacy beats continuity. The
-     refill is now guaranteed without a consumer: the next tick renders without the camera and publishes.
-   - Above 30 fps the loop no longer sleeps on a frame the gate held back (`staticTickMayIdle` asks
-     `hasPendingFrame`); after `camera.stop` that frame is the first one without the camera.
-   - An emptied store is nothing to wait for: `PreviewFrameStore::waitForNewFrame` returns only for a stored frame,
-     and `clear()` wakes nobody. Before, the raw-frame worker went round its loop without a pause until the next
-     publish (audit OUT-8); with the rule above that would be every first connect to a live program nobody was
-     reading. The program stream's 20 ms pause for the same case (`kEmptyStoreWait`) becomes dead and is removed.
-5. **Docs.** `docs/bridge/features/virtual-camera-macos.md` (heartbeat and why, port, store rule),
-   `virtual-camera-windows.md`, `pgm-live-preview-windows.md`, `docs/bridge/support/vcam-runbook.md`.
+1. **Test camera** `capture/camera_synthetic.{h,cpp}` (`SyntheticCameraSource`). It follows the macOS backend through
+   the same pure planners (`planCameraSet`, `resolveProgramIndexAfterSet`, `decideWarmStart`): sessions keyed by the
+   index they were opened under, additive set, warm switch, `reopen()` as a set at the new size, a failed set closes
+   what it was asked to drop. Script per device: delivering, open delay, open fails (always or at given widths),
+   reported active format, list order (reorder, unplug, hot-plug). Frames are produced lazily on an injectable clock
+   at the requested rate (solid colour per device). Counters: list/start/startSet/reopen/recover/program-select calls,
+   last open size, sessions opened and closed per device. Not modelled: asynchronous reopen with back-off, pending
+   sessions, the 20 s start limit, microphones, every Media Foundation rule.
+2. **Helper mode.** `--synthetic-cameras` (`Options::syntheticCameras`) makes `main` create the test camera instead of
+   `createCameraSource()`. `camera.synthetic.fault` (list order, `delivering`, `open_delay_ms`, `open_fails`; answers
+   every device with its script and session counts) is dispatched only when the flag is set and the camera is the
+   test camera; otherwise it stays `unknown_method`. The bridge never passes the flag.
+3. **Stubs replaced.** `control_server_test` and `program_stream_rpc_test` use the test camera; their inline stubs are
+   deleted. Existing assertions keep their meaning (counts of opened sessions instead of `startSet` calls; a camera
+   that delivers nothing for the failed warm switch; a failed open for the sticky error; the reported format for
+   `camera_format`).
+4. **Pins.** `frame_pipeline_stall_test`: the gate called once per tick with the loop's flag pattern never reopens in
+   10 s at 25/30/50/60 fps. `control_server_test`: the five control-level pins (2)-(6).
+5. **Loop test** `frame_pipeline_loop_test`: the helper's sources without `main.cpp` and without every device
+   backend (camera, screen, recorder, stream encoder, macOS app), stubs in their place, no ONNX/OpenVINO defines,
+   CPU compositor through the environment. It opens two cameras through `handleRpc`, checks the program picture in
+   the frame store, a cut, the store rule without a reader, and pins the stall: `camera_stalled` after 1.5 s, no
+   `recoverCamera` within 3.6 s while the loop keeps ticking.
+6. **Docs.** Test camera section and table of pinned defects in `meeting-camera-lifecycle.md` (and a correction of
+   the stall reopen claim); flag and fault RPC in `meeting-helper-dev-setup.md`.
 
 ## Acceptance criteria
-1. `raw_frame_server_test`: a v1 client with a 1 s receive timeout reads a still 1080p store for 3 s without a
-   timeout and gets at least 9 records; the `503` answer is followed by end of stream; a port that is busy at first
-   is bound once it is free (`bind_retry` once, no `vcam_raw_bind_failed`); a port that stays busy ends in
-   `vcam_raw_bind_failed` before `onBindSettled`; a client that connects after the stored frame was retired gets the
-   newly published frame first, and until then the process uses at most 5 % CPU of the wall time (macOS/Linux
-   only: the check reads `getrusage`). Ephemeral ports only.
-2. `frame_pipeline_gating_test`: without a consumer a still program publishes its rendered frame, a live program
-   retires the stored one; a frame held back by the decimation is settled when the last consumer leaves. With a
-   real store (`settlePreviewStore`): a live or keyer_live frame nobody reads empties it, the idle program's frame
-   without the camera is stored, no program frame leaves it alone; a static tick does not idle on a held-back frame
-   (`staticTickMayIdle`).
-3. `control_server_test`: `output.vcam.raw.stop` leaves frame and sequence of the store untouched and marks the
-   program dirty; `camera.stop` leaves no frame in the store and marks the program dirty.
-4. `preview_frame_store_test`: a retired frame is never handed out; clearing an empty store changes nothing; a reader
-   waits through an emptied store until its deadline, and a publish wakes it.
-5. Each of these tests fails when its part of the change is reverted, with two exceptions. The "retired frame is
-   not served" half of criterion 1 is a guard: it holds on the base too (the base cleared the store as well); its
-   no-spin half fails on the base. The calls in `frame_pipeline.cpp` (`settlePreviewStore`, `staticTickMayIdle`) and
-   the wait for the bind before `ready` in `main.cpp` are read and compiled only: no test runs the real loop or
-   `main` until the loop harness (stage 0b) exists.
-6. No status field, command, capability or error code changes. One additional diagnostic helper event
-   (`meeting_vcam_raw` / `bind_retry`).
+1. `camera_synthetic_test`: frames at the requested rate on a manual clock, stall and resume, frame age, warm switch
+   beside a running camera, a non-delivering camera refused as program, slow open (real wait), failed open always
+   and per width, reorder keeps sessions under their open index, unplug stalls, hot-plug lists a new device,
+   `recoverCamera` closes and opens one session, sticky error with time, fault RPC body and its errors.
+2. `options_test`: `--synthetic-cameras` sets the flag, default off.
+3. `control_server_test`: every existing assertion runs on the test camera and passes; `camera.synthetic.fault`
+   answers `unknown_method` without the flag and changes nothing, works with it; the five pins pass.
+4. `frame_pipeline_stall_test` pin passes; with the audit's fix idea (no reset on a non-window tick) it fails.
+5. `frame_pipeline_loop_test` passes in about 4 s; with the same fix idea it fails at the stall pin.
+6. Full ctest of the meeting helper passes on macOS. No status field, command, capability or error code changes; the
+   helper without the flag behaves as before.
 
 ## Review
-- Round: 1/3
-- Verdict: two should-fix findings, both acted on.
-- Must-fix (open): none
+- Round: 0/3
+- Verdict: (pending)
+- Must-fix (open):
 - Notes (non-blocking):
-  - Wiring untested: the store step and the idle check moved out of the loop into `settlePreviewStore` and
-    `staticTickMayIdle` and are tested with a real store. Reverting the clear, the live mode mapping or the
-    `hasPendingFrame` check turns `frame_pipeline_gating_test` red. That the loop calls them stays for the 0b
-    harness to pin.
-  - Busy wait on the emptied store: fixed in `waitForNewFrame` (see plan 4). Reverting it turns
-    `preview_frame_store_test`, `raw_frame_server_test` and `program_stream_idle_test` red.
-- Handoff to human (if any): the device measurement (60 s still picture in Teams, before and after).
+- Handoff to human (if any):
 
 ## Verification
 - Native: `cmake --build` and `ctest` of `apps/bridge/native/meeting-helper` on macOS (MODNet off).
 - Repository: `npm run lint`, `build:protocol`, `build:bridge`, `test:jest`, `test:release-contracts`.
-- Not run on a device: no Teams/Zoom session, no real camera, no helper process. Windows compiles in CI only.
+- Not run: no helper process, no real camera. Windows compiles the new test target and the test camera in CI only.
