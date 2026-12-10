@@ -32,7 +32,6 @@ namespace {
 constexpr auto kIdlePoll = std::chrono::milliseconds(100);
 constexpr auto kFrameWait = std::chrono::milliseconds(200);
 constexpr auto kHousekeeping = std::chrono::seconds(1);
-constexpr auto kEmptyStoreWait = std::chrono::milliseconds(20);
 
 }  // namespace
 
@@ -244,9 +243,9 @@ struct ProgramStream::Impl {
       if (!frames.waitForNewFrame(lastSequence, now + kFrameWait)) {
         continue;
       }
-      bool taken = false;
+      // Nothing is taken when the store was cleared since the wait; the next wait lasts until a publish.
       if (converter->runsUnderStoreLock()) {
-        taken = frames.visitLatestIfNew(lastSequence, [&](const PreviewFrame &frame) {
+        frames.visitLatestIfNew(lastSequence, [&](const PreviewFrame &frame) {
           lastSequence = frame.sequence;
           encodeFrame(frame);
         });
@@ -254,14 +253,6 @@ struct ProgramStream::Impl {
         // The store lock was held for this copy only: conversion and encoder calls run without it.
         lastSequence = frameCopy.sequence;
         encodeFrame(frameCopy);
-        taken = true;
-      }
-      if (!taken) {
-        // A new sequence without a frame: the store was cleared (camera stop).
-        // There is nothing to take until the next publish and waitForNewFrame() would return at
-        // once again, so wait here instead of spinning.
-        std::unique_lock<std::mutex> lock(wakeMutex);
-        wake.wait_for(lock, kEmptyStoreWait, [this]() { return !running.load(); });
       }
     }
     setConsumer(false);

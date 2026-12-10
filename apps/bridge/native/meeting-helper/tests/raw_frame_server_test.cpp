@@ -22,6 +22,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -594,6 +595,28 @@ void assertStillProgramKeepsShortTimeoutClient() {
             << " bytes/s" << std::endl;
 }
 
+#if !defined(_WIN32)
+// CPU time of the whole process as a share of the wall time over `duration`.
+// Measurements behind the 5 % limit: program_stream_idle_test.cpp.
+double cpuShareOver(std::chrono::milliseconds duration) {
+  const auto processCpuSeconds = [] {
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+           static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) /
+               1e6;
+  };
+  const double cpuBefore = processCpuSeconds();
+  const auto wallBefore = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(duration);
+  const double cpu = processCpuSeconds() - cpuBefore;
+  const double wall = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - wallBefore)
+                          .count();
+  return wall > 0.0 ? cpu / wall : 0.0;
+}
+#endif
+
 // How many of the helper events kept so far contain `needle`.
 size_t helperEventCount(const std::string &needle) {
   size_t count = 0;
@@ -694,7 +717,10 @@ void assertBusyPortIsGivenUp(Meanwhile meanwhile) {
 
 // A client that connects after the stored frame was retired (the camera was
 // stopped, or the program moved on while nobody was reading) must not get
-// that frame: its first picture is the one published afterwards.
+// that frame: its first picture is the one published afterwards. Until then
+// the server waits for it without spinning on the emptied store. That is the
+// first connect to every live program nobody was reading: the program loop
+// keeps the store empty then.
 void assertRetiredFrameIsNotServed() {
   const uint16_t port = reservePort();
   PreviewFrameStore previewFrames;
@@ -722,6 +748,16 @@ void assertRetiredFrameIsNotServed() {
   if (!readFrameRecord(client, kRawFrameHeaderV2Size).payload.empty()) {
     fail("a retired frame must not be sent to a client that connects later");
   }
+#if !defined(_WIN32)
+  const double waitingShare = cpuShareOver(std::chrono::milliseconds(500));
+  std::cout << "raw_frame_server_test: CPU share of wall time, client waiting "
+               "on an emptied store "
+            << waitingShare << std::endl;
+  if (waitingShare > 0.05) {
+    fail("the stream worker must wait for the next frame, not spin on an "
+         "emptied store");
+  }
+#endif
   previewFrames.publish(2u, 2u, current.data(), current.size());
   RawFrameRecord record = readFrameRecord(client, kRawFrameHeaderV2Size);
   while (record.payload.empty()) {

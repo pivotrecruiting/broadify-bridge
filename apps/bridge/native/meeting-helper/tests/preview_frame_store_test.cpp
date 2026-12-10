@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using broadify::meeting::PreviewFrame;
@@ -50,15 +51,31 @@ int main() {
                    !visited,
                "a retired frame is not handed out again");
 
-  // The pipeline retires on every live tick nobody reads: that must not look
-  // like news to a reader that has just connected and waits for its frame.
+  // The pipeline retires on every live tick nobody reads.
   store.clear();
-  ok &= expect(store.sequence() == retiredSequence &&
-                   !store.waitForNewFrame(retiredSequence,
-                                          std::chrono::steady_clock::now()),
-               "clearing an empty store is no new sequence and wakes no reader");
+  ok &= expect(store.sequence() == retiredSequence,
+               "clearing an empty store is no new sequence");
 
-  store.publish(2u, 2u, second.data(), second.size());
+  // An emptied store is nothing to wait for: a reader that has just connected
+  // (sequence 0) or that holds the retired frame waits for the next publish
+  // instead of returning at once to find no frame, again and again.
+  const auto shortly = std::chrono::milliseconds(50);
+  ok &= expect(!store.waitForNewFrame(0u, std::chrono::steady_clock::now() + shortly) &&
+                   !store.waitForNewFrame(firstSequence,
+                                          std::chrono::steady_clock::now() + shortly),
+               "a reader waits through an emptied store until its deadline");
+
+  std::thread publisher([&] {
+    std::this_thread::sleep_for(shortly);
+    store.publish(2u, 2u, second.data(), second.size());
+  });
+  const auto waitStart = std::chrono::steady_clock::now();
+  const bool woken = store.waitForNewFrame(
+      0u, waitStart + std::chrono::milliseconds(900));
+  const auto waited = std::chrono::steady_clock::now() - waitStart;
+  publisher.join();
+  ok &= expect(woken && waited < std::chrono::milliseconds(800),
+               "the next publish wakes a reader waiting on an emptied store");
   ok &= expect(store.copyLatestIfNew(retiredSequence, frame) &&
                    frame.rgba == second,
                "the first frame after a retired one is the newly published frame");

@@ -30,17 +30,14 @@ void PreviewFrameStore::publish(uint32_t width, uint32_t height, const uint8_t *
 }
 
 void PreviewFrameStore::clear() {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (frame_.rgba.empty()) {
-      return;
-    }
-    frame_.width = 0u;
-    frame_.height = 0u;
-    frame_.rgba.clear();
-    ++frame_.sequence;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (frame_.rgba.empty()) {
+    return;
   }
-  cv_.notify_all();
+  frame_.width = 0u;
+  frame_.height = 0u;
+  frame_.rgba.clear();
+  ++frame_.sequence;
 }
 
 bool PreviewFrameStore::copyLatest(PreviewFrame &frame) const {
@@ -66,7 +63,7 @@ bool PreviewFrameStore::waitForNewFrame(
     std::chrono::steady_clock::time_point deadline) const {
   std::unique_lock<std::mutex> lock(mutex_);
   return cv_.wait_until(lock, deadline, [this, lastSequence] {
-    return frame_.sequence != lastSequence;
+    return frame_.sequence != lastSequence && !frame_.rgba.empty();
   });
 }
 
