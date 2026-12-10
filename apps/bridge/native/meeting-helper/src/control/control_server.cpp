@@ -1112,6 +1112,13 @@ std::string handleRpc(const std::string &line,
   }
 
   if (method == "camera.stop") {
+    {
+      // No camera is wanted from here on, also while the backend blocks in
+      // its stop (MeetingState::cameraStopping).
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.cameraWanted = false;
+      state.cameraStopping = true;
+    }
     camera.stop();
     // The stored frame shows the camera that was just stopped: retire it at
     // once, whoever reads the store. The pipeline renders the program without
@@ -1119,8 +1126,8 @@ std::string handleRpc(const std::string &line,
     // connected (PreviewPublishGate), so a later reader starts on that frame.
     previewFrames.clear();
     std::lock_guard<std::mutex> lock(state.mutex);
+    state.cameraStopping = false;
     state.cameraRunning = false;
-    state.cameraWanted = false;
     state.cameraStalled = false;
     state.pipCameraStalled = false;
     state.activeCameraIndex = -1;

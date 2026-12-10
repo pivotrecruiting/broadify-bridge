@@ -99,6 +99,26 @@ bool shows(const PreviewFrameStore &store, const Rgb &expected) {
   return true;
 }
 
+// The test camera with the stop of both device backends: they stop running
+// at once but return only after closing every session (stopRunning,
+// capture-thread joins), and they can take their lock late.
+// `whileStopping` runs before and after the stop.
+class BlockingStopCameraSource : public SyntheticCameraSource {
+ public:
+  using SyntheticCameraSource::SyntheticCameraSource;
+  std::function<void()> whileStopping;
+
+  void stop() override {
+    if (whileStopping) {
+      whileStopping();
+    }
+    SyntheticCameraSource::stop();
+    if (whileStopping) {
+      whileStopping();
+    }
+  }
+};
+
 // FrameBus segment of this run: never the helper's name, so a running app
 // is not touched (macOS allows 31 characters for the shared memory name).
 std::string uniqueFramebusName() {
@@ -126,7 +146,7 @@ int main() {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.previewClientCount = 1;
   }
-  SyntheticCameraSource camera(
+  BlockingStopCameraSource camera(
       {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor)});
   StubScreenCaptureSource screen;
   PreviewFrameStore store;
@@ -341,6 +361,37 @@ int main() {
   std::this_thread::sleep_for(milliseconds(300));
   if (extractIntField(continuity(), "ticks_without_camera_layer", -1) != ticksAfterStop) {
     fail("continuity counted ticks after camera.stop");
+  }
+  // camera.stop on a backend that blocks in its stop: the loop ticks before
+  // the camera stops running and while the stop closes it. No camera is
+  // wanted from the start of camera.stop, so none of these ticks counts.
+  if (rpc("{\"id\":\"7\",\"method\":\"camera.open_set\",\"camera_indices\":[0],"
+          "\"camera_stable_keys\":[\"camera-a\"]}")
+          .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return shows(store, kCameraAColor); }, milliseconds(2000))) {
+    fail("camera A did not come back on air");
+  }
+  const auto loopPasses = [&] {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.renderedFrames + state.reusedFrames;
+  };
+  bool loopTickedWhileStopping = true;
+  camera.whileStopping = [&] {
+    const uint64_t passes = loopPasses();
+    loopTickedWhileStopping =
+        waitUntil([&] { return loopPasses() >= passes + 3u; }, milliseconds(1000)) &&
+        loopTickedWhileStopping;
+  };
+  const int ticksBeforeBlockingStop =
+      extractIntField(continuity(), "ticks_without_camera_layer", -1);
+  (void)rpc("{\"id\":\"8\",\"method\":\"camera.stop\"}");
+  camera.whileStopping = nullptr;
+  if (!loopTickedWhileStopping) {
+    fail("the loop did not tick while camera.stop blocked");
+  }
+  if (extractIntField(continuity(), "ticks_without_camera_layer", -1) !=
+      ticksBeforeBlockingStop) {
+    fail("continuity counted the ticks while camera.stop closed the camera");
   }
 
   stopLoop();

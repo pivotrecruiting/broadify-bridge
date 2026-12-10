@@ -2025,7 +2025,8 @@ void runFramePipeline(const Options &options,
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = camera.isRunning();
-      state.cameraWanted = state.cameraWanted || state.cameraRunning;
+      state.cameraWanted =
+          state.cameraWanted || (state.cameraRunning && !state.cameraStopping);
       state.activeCameraIndex = camera.activeCameraIndex();
       state.screenCapture.running = screenStatus.running;
       state.screenCapture.pickerPending = screenStatus.pickerPending;

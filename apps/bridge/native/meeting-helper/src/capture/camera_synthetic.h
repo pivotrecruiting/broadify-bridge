@@ -72,7 +72,7 @@ struct SyntheticCameraCounters {
 // asynchronous reopen jobs and back-off (recoverCamera reopens at once),
 // sessions that are still starting (no `pending` stream), the 20 s start
 // timeout, microphones, and every Media Foundation rule.
-class SyntheticCameraSource final : public CameraSource {
+class SyntheticCameraSource : public CameraSource {
  public:
   using Clock = std::function<std::chrono::steady_clock::time_point()>;
 
