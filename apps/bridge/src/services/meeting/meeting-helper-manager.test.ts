@@ -21,6 +21,7 @@ import {
   resolveMeetingHelperCameraUhdPortraitArgs,
   resolveMeetingHelperPath,
   resolveMeetingHelperForwardedEnvArgs,
+  resolveMeetingHelperStallRecoveryArgs,
   resolveMeetingModelsDir,
 } from "./meeting-helper-manager.js";
 import {
@@ -727,6 +728,32 @@ describe("meeting-helper-manager", () => {
           BROADIFY_MEETING_GPU_PIPELINE: "0\nBROADIFY_MEETING_GPU_REFINE=0",
         }),
       ).toEqual([]);
+    });
+  });
+
+  describe("resolveMeetingHelperStallRecoveryArgs", () => {
+    it("passes BROADIFY_MEETING_STALL_RECOVERY 0 or 1 as --stall-recovery", () => {
+      expect(
+        resolveMeetingHelperStallRecoveryArgs({
+          BROADIFY_MEETING_STALL_RECOVERY: "0",
+        }),
+      ).toEqual(["--stall-recovery", "0"]);
+      expect(
+        resolveMeetingHelperStallRecoveryArgs({
+          BROADIFY_MEETING_STALL_RECOVERY: "1",
+        }),
+      ).toEqual(["--stall-recovery", "1"]);
+    });
+
+    it("leaves the helper's platform default without a valid value", () => {
+      expect(resolveMeetingHelperStallRecoveryArgs({})).toEqual([]);
+      for (const value of ["", "true", "yes", " 1", "1\n--run"]) {
+        expect(
+          resolveMeetingHelperStallRecoveryArgs({
+            BROADIFY_MEETING_STALL_RECOVERY: value,
+          }),
+        ).toEqual([]);
+      }
     });
   });
 
