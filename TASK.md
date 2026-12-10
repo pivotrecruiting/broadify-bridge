@@ -100,10 +100,12 @@ Local commits only; nothing is pushed.
     when `Replan` ends jobs like a set. That `reopen()` passes `Replan` is compiled only (no test runs
     `camera_avfoundation.mm`). The older assertion "the join ends with the attempt; a failed attempt keeps its
     job" only checks `finishAttempt` and is no longer named as the regression test.
-  - `lastError_` race: `openStream` hands its error to its caller; only control calls write `lastError_`.
-    The reopen worker enumerates without touching it (`enumerateCameras(false)`), reports failures through
-    the sticky error only and no longer clears `lastError_` on success; the program loop's `recoverCamera`
-    no longer writes it. So a failed `start(A)` answers with A's own error, and the sticky error it sets is A's.
+  - `lastError_` race: `openStream` hands its error to its caller; the reopen worker never writes `lastError_`.
+    (Not "only control calls write it": the auto-director's program cut in the loop still sets and clears it
+    through `setProgramCamera`; that writer goes with the auto-director in stage 9c.) The reopen worker
+    enumerates without touching it (`enumerateCameras(false)`), reports failures through the sticky error only
+    and no longer clears `lastError_` on success; the program loop's `recoverCamera` no longer writes it.
+    So a failed `start(A)` answers with A's own error, and the sticky error it sets is A's.
     Sticky semantics unchanged (set by a failed open or attempt, cleared by a successful (re)open or stop).
     No new lock. Compiled only; no pure seam exists for the backend's threads.
   - Size of a job that survives a re-plan: chosen fix is to retarget, not a comment. `beginCameraSet` gives

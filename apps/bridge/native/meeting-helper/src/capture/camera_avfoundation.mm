@@ -955,9 +955,13 @@ class AvFoundationCameraSource final : public CameraSource {
     return true;
   }
 
-  // The error of the last control call (the control server answers a failed
-  // call with it). Only control calls write it; the reopen worker and the
-  // program loop report through the sticky error and helper events.
+  // The error the control server answers a failed call with. Control calls
+  // write it. The reopen worker never does (it reports through the sticky
+  // error and helper events), nor does the loop's stall recovery
+  // (recoverCamera). The program loop's auto-director still does: its cut
+  // calls setProgramCamera, which sets the error on a miss and clears it on a
+  // cut. That writer goes away with the auto-director (stage 9c of the camera
+  // cleanup plan).
   std::string lastError() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return lastError_;
