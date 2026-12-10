@@ -121,6 +121,8 @@ class DirectRpc {
                      running_);
   }
 
+  MeetingState &state() { return state_; }
+
  private:
   SyntheticCameraSource &camera_;
   Options options_;
@@ -1708,11 +1710,10 @@ int main() {
     }
   }
 
-  // Pinned (CTRL-V1, MGR-2, MAC-V4, CTRL-4; cluster "Resume/unlock hook
-  // sends camera.reopen"); inverted by the fix package: camera.reopen asks
-  // the backend to reopen although the program camera delivers fresh
-  // frames, and when the plan changed since the camera was opened the fresh
-  // session is closed and opened again.
+  // Wake and unlock (CTRL-V1, MGR-2, MAC-V4, CTRL-4; cluster "Resume/unlock
+  // hook sends camera.reopen"; inverts the pin of the test-camera package):
+  // camera.wake touches no camera, also not one whose plan changed since it
+  // was opened, and only arms the stall watch's grace. camera.reopen is gone.
   {
     SyntheticCameraSource pinCamera(twoCameras(std::vector<uint32_t>{30u}));
     DirectRpc rpc(pinCamera, uhdPortraitOptions);
@@ -1720,30 +1721,27 @@ int main() {
     // Keying on lowers the camera to 1080p, keying off leaves it there.
     (void)rpc("{\"id\":\"s16\",\"method\":\"keyer.configure\",\"enabled\":true}");
     (void)rpc("{\"id\":\"s17\",\"method\":\"keyer.configure\",\"enabled\":false}");
-    const auto streams = pinCamera.openCameraStatus();
-    if (streams.size() != 1u || streams[0].frames == 0u || streams[0].lastFrameAgeMs < 0 ||
-        streams[0].lastFrameAgeMs >= 1000) {
-      fail("pin CTRL-V1: the program camera did not deliver fresh frames");
-    }
     const auto before = pinCamera.counters();
-    const std::string reopened =
-        rpc("{\"id\":\"s18\",\"method\":\"camera.reopen\"}");
+    const auto calledAt = std::chrono::steady_clock::now();
+    const std::string woke = rpc("{\"id\":\"s18\",\"method\":\"camera.wake\"}");
     const auto after = pinCamera.counters();
-    if (!contains(reopened, "\"reopened\":true") ||
-        after.reopenCalls != before.reopenCalls + 1 ||
-        sessions(after.closes, "camera-a-key") != sessions(before.closes, "camera-a-key") + 1 ||
-        sessions(after.opens, "camera-a-key") != sessions(before.opens, "camera-a-key") + 1 ||
-        after.lastOpenWidth != 3840u) {
-      fail("pin CTRL-V1: camera.reopen left a fresh camera alone "
-           "(the fix package inverts this check)");
+    if (!contains(woke, "\"ok\":true") || !contains(woke, "\"grace_ms\":3000") ||
+        after.reopenCalls != before.reopenCalls || after.startCalls != before.startCalls ||
+        after.startSetCalls != before.startSetCalls ||
+        after.recoverCalls != before.recoverCalls || after.listCalls != before.listCalls ||
+        sessions(after.opens, "camera-a-key") != sessions(before.opens, "camera-a-key") ||
+        sessions(after.closes, "camera-a-key") != sessions(before.closes, "camera-a-key")) {
+      fail("camera.wake touched the camera");
     }
-    // At an unchanged plan the backend is asked all the same (the macOS
-    // rules keep the session; the Windows backend reopens the program camera
-    // on every call, which only a device run shows).
-    (void)rpc("{\"id\":\"s19\",\"method\":\"camera.reopen\"}");
-    if (pinCamera.counters().reopenCalls != after.reopenCalls + 1) {
-      fail("pin CTRL-V1: camera.reopen did not reach the backend for a fresh camera "
-           "(the fix package inverts this check)");
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      if (rpc.state().cameraStallGraceUntil < calledAt + std::chrono::milliseconds(2900)) {
+        fail("camera.wake did not arm the stall grace");
+      }
+    }
+    if (!contains(rpc("{\"id\":\"s19\",\"method\":\"camera.reopen\"}"),
+                  "\"code\":\"unknown_method\"")) {
+      fail("camera.reopen still exists");
     }
   }
 

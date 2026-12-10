@@ -4,6 +4,7 @@
 #include "keyer/keyer.h"
 #include "state/continuity_counters.h"
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -121,6 +122,9 @@ struct MeetingState {
   // The same for the PiP camera (macOS; Windows reports no per-camera
   // frames); state.get: pip_camera_stalled.
   bool pipCameraStalled = false;
+  // Until then the stall watch does not count (camera.wake: the machine woke
+  // or was unlocked).
+  std::chrono::steady_clock::time_point cameraStallGraceUntil{};
   // Conference auto-director ("Auto-Regie"): when enabled, the program feed
   // automatically follows the loudest camera microphone, with hysteresis so a
   // brief cough or door slam does not trigger a cut. Manual program selection

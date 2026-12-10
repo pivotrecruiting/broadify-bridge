@@ -1109,22 +1109,25 @@ if (!isRendererProcess) {
         bridgeProcessManager.getConfig(),
       );
 
-      const requestMeetingCameraReopen = (reason: string): void => {
-        void bridgeApiRequest("/meeting/camera/reopen", {
+      // Wake and unlock reopen no camera: the meeting helper only pauses its
+      // camera stall watch for a moment, so a camera the system resumes is
+      // left alone and one that stays dead is reopened by the watch.
+      const notifyMeetingWake = (reason: string): void => {
+        void bridgeApiRequest("/meeting/camera/wake", {
           method: "POST",
         }).catch((error: unknown) => {
           logAppWarn(
-            `[Meeting] Camera reopen after ${reason} failed: ${
+            `[Meeting] Camera wake notice after ${reason} failed: ${
               error instanceof Error ? error.message : String(error)
             }`,
           );
         });
       };
       powerMonitor.on("resume", () => {
-        requestMeetingCameraReopen("resume");
+        notifyMeetingWake("resume");
       });
       powerMonitor.on("unlock-screen", () => {
-        requestMeetingCameraReopen("unlock-screen");
+        notifyMeetingWake("unlock-screen");
       });
 
       // Engine IPC handlers

@@ -122,8 +122,12 @@ export class MeetingHelperClient extends LineRpcClient {
     return this.rpc("camera.rotation.set", options);
   }
 
-  async cameraReopen(): Promise<Record<string, unknown>> {
-    return this.rpc("camera.reopen");
+  /**
+   * The machine woke or was unlocked: the helper only pauses its camera stall
+   * watch for a moment (`grace_ms`) and reopens nothing.
+   */
+  async cameraWake(): Promise<Record<string, unknown>> {
+    return this.rpc("camera.wake");
   }
 
   async recordingMicrophones(): Promise<Record<string, unknown>> {

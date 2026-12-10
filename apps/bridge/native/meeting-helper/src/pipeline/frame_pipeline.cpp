@@ -782,6 +782,8 @@ struct PipelineRuntimeState {
   bool graphicsDirty = false;
   uint64_t programRevision = 0;
   int pipCameraIndex = -1;
+  // MeetingState::cameraStallGraceUntil.
+  std::chrono::steady_clock::time_point cameraStallGraceUntil{};
   bool autoDirectorEnabled = false;
   float autoDirectorThreshold = 0.02f;
   // Clockwise rotation (degrees) of each open camera by index
@@ -2128,6 +2130,7 @@ void runFramePipeline(const Options &options,
       runtime.graphicsDirty = state.graphicsDirty;
       runtime.programRevision = state.programRevision;
       runtime.pipCameraIndex = state.pipCameraIndex;
+      runtime.cameraStallGraceUntil = state.cameraStallGraceUntil;
       runtime.autoDirectorEnabled = state.autoDirectorEnabled;
       runtime.autoDirectorThreshold = state.autoDirectorThreshold;
       runtime.cameraRotationByIndex = state.cameraRotationByIndex;
@@ -2294,7 +2297,7 @@ void runFramePipeline(const Options &options,
         for (const CameraStallReport &report : cameraStallWatches.tick(
                  programStart,
                  openCameraStallStreams(camera, runtime.pipCameraIndex, lastCameraTimestampNs),
-                 /*graceActive=*/false, vcamHoldsProgramPicture)) {
+                 programStart < runtime.cameraStallGraceUntil, vcamHoldsProgramPicture)) {
           reportCameraStall(report, camera, state, options);
         }
       } else {

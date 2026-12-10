@@ -208,9 +208,10 @@ struct ProgramLoop {
 }
 
 // Stall recovery off (the Windows default): the stall is reported, no camera
-// is reopened and the last frame stays. The loop is the only writer of the
-// stall flag: a camera.start that keeps the frozen camera does not clear it
-// (audit MAC-V1, PIPE-8).
+// is reopened and the last frame stays. A wake (camera.wake) right before the
+// stall delays its report by the 3 s grace. The loop is the only writer of
+// the stall flag: a camera.start that leaves the camera frozen does not clear
+// it (audit MAC-V1, PIPE-8).
 void checkStallRecoveryOff() {
   ProgramLoop program(loopOptions(/*stallRecovery=*/false), {device("camera-a", kCameraAColor)});
   if (program.rpc("{\"id\":\"off1\",\"method\":\"camera.start\",\"camera_index\":0}")
@@ -218,29 +219,37 @@ void checkStallRecoveryOff() {
       !waitUntil([&] { return shows(program.store, kCameraAColor); }, milliseconds(3000))) {
     failLoop(program, "recovery off: camera A did not come on air");
   }
+  const auto stalled = [&] {
+    std::lock_guard<std::mutex> lock(program.state.mutex);
+    return program.state.cameraStalled;
+  };
+  if (program.rpc("{\"id\":\"off2\",\"method\":\"camera.wake\"}").find("\"ok\":true") ==
+      std::string::npos) {
+    failLoop(program, "camera.wake was refused");
+  }
   const auto stallStart = steady_clock::now();
   (void)program.camera.updateDevice(
       "camera-a", [](SyntheticCameraDevice &script) { script.delivering = false; });
-  if (!waitUntil(
-          [&] {
-            std::lock_guard<std::mutex> lock(program.state.mutex);
-            return program.state.cameraStalled;
-          },
-          milliseconds(3000))) {
-    failLoop(program, "recovery off: the stalled camera was not reported");
+  while (steady_clock::now() < stallStart + milliseconds(2500)) {
+    if (stalled()) {
+      failLoop(program, "the stall was counted during the wake grace");
+    }
+    std::this_thread::sleep_for(milliseconds(20));
   }
-  if (program.rpc("{\"id\":\"off2\",\"method\":\"camera.start\",\"camera_index\":0}")
+  if (!waitUntil(stalled, milliseconds(3000)) ||
+      steady_clock::now() < stallStart + milliseconds(4400)) {
+    failLoop(program, "recovery off: the stall was not reported 1.5 s after the grace");
+  }
+  if (program.rpc("{\"id\":\"off3\",\"method\":\"camera.start\",\"camera_index\":0}")
           .find("\"ok\":true") == std::string::npos) {
     failLoop(program, "recovery off: camera.start of the stalled camera was refused");
   }
   std::this_thread::sleep_for(milliseconds(300));
-  {
-    std::lock_guard<std::mutex> lock(program.state.mutex);
-    if (!program.state.cameraStalled) {
-      failLoop(program, "camera.start cleared the stall flag of a camera that stays frozen");
-    }
+  if (!stalled()) {
+    failLoop(program, "camera.start cleared the stall flag of a camera that stays frozen");
   }
-  while (steady_clock::now() < stallStart + milliseconds(3600)) {
+  // With recovery on, the reopen would be due 3 s after the grace.
+  while (steady_clock::now() < stallStart + milliseconds(6600)) {
     std::this_thread::sleep_for(milliseconds(50));
   }
   if (program.camera.counters().recoverCalls != 0 || !shows(program.store, kCameraAColor)) {

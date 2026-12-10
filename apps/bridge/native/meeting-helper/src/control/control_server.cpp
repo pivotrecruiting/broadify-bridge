@@ -7,6 +7,7 @@
 #include "live_stream/viewer_offer_parse.h"
 
 #include "output/vcam_controller.h"
+#include "pipeline/camera_stall_watch.h"
 #include "preview/preview_frame_store.h"
 #include "preview/vcam_shm_ring_win.h"
 #include "preview/vcam_writer_generation.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1031,26 +1033,17 @@ std::string handleRpc(const std::string &line,
     return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
   }
 
-  if (method == "camera.reopen") {
-    if (!camera.isRunning()) {
-      return okResponse(id, "{\"ok\":true,\"reopened\":false}");
-    }
-    const CameraCapturePlan plan = planProgramCamera(
-        state, options, camera.listCameras(), camera.activeCameraIndex());
-    const bool reopened = camera.reopen(plan.width, plan.height, options.fps);
-    if (reopened) {
-      rememberProgramCameraPlan(state, plan);
-    }
+  // The machine woke or was unlocked (the desktop app's power hook). No
+  // camera is touched: the stall watch only pauses for kCameraWakeGrace, so a
+  // session the system resumes by itself is not reopened, and one that stays
+  // without frames is reopened by the watch afterwards.
+  if (method == "camera.wake") {
     {
       std::lock_guard<std::mutex> lock(state.mutex);
-      state.cameraRunning = camera.isRunning();
-      state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-      markProgramDirty(state);
+      state.cameraStallGraceUntil = std::chrono::steady_clock::now() + kCameraWakeGrace;
     }
-    if (!reopened) {
-      return errorResponse(id, "camera_reopen_failed", camera.lastError());
-    }
-    return okResponse(id, "{\"ok\":true,\"reopened\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + "}");
+    return okResponse(id, "{\"ok\":true,\"grace_ms\":" +
+                              std::to_string(kCameraWakeGrace.count()) + "}");
   }
 
   // Clockwise rotation of one camera's picture (a camera mounted upright),

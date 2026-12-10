@@ -38,7 +38,7 @@ inline constexpr auto kCameraStallMaxBackoff = std::chrono::seconds(30);
 inline constexpr double kCameraStallVcamUsableFps = 10.0;
 // After a wake or an unlock of the machine (camera.wake) the watch does not
 // count for this long: a session the system resumes by itself is no stall.
-inline constexpr auto kCameraWakeGrace = std::chrono::seconds(3);
+inline constexpr auto kCameraWakeGrace = std::chrono::milliseconds(3000);
 
 // One camera on one program tick.
 struct CameraStallTick {
