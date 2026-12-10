@@ -107,6 +107,64 @@ export type MeetingScreenCaptureStatusT = {
   capabilities: MeetingScreenCaptureCapabilitiesT;
 };
 
+/** Capture sessions of one camera since the helper started. */
+export type MeetingCameraSessionsT = {
+  /** Changes with every new session of the device, also across helpers. */
+  session_token: string;
+  opens: number;
+  closes: number;
+};
+
+/**
+ * `engine.continuity` (helper state.get): the numbers that show whether
+ * cameras stayed open and the program kept a fresh camera picture.
+ * Monotonic counters; reading resets nothing.
+ */
+export type MeetingHelperContinuityT = {
+  /** By camera stable key; an entry stays after its last session closed. */
+  camera_sessions: Record<string, MeetingCameraSessionsT>;
+  program_camera: {
+    /** Age of the camera picture on air at the read; null without one. */
+    current_ms: number | null;
+    max_ms: number;
+    max_10s_ms: number;
+    /** Time the picture on air was older than 250 ms, summed. */
+    stale_total_ms: number;
+  };
+  vcam_raw_connects: number;
+  ticks_without_camera_layer: number;
+};
+
+/** Why a meeting helper process ended. */
+export type MeetingHelperExitReasonT =
+  /** After stop() or the bridge shutdown. */
+  | "stopped"
+  /** On its own while it was running. */
+  | "crashed"
+  /** Killed by the bridge after its control channel was lost. */
+  | "control_channel_lost"
+  /** Before it was reported running. */
+  | "start_failed";
+
+/** Top-level `continuity` of the status: the bridge's own counters. */
+export type MeetingContinuityT = {
+  /** Helper processes since the bridge started. */
+  helper_process: {
+    starts: number;
+    exits: Record<MeetingHelperExitReasonT, number>;
+  };
+};
+
+/**
+ * GET /meeting/continuity (local only): the bridge's counters and a fresh
+ * read of the helper's; `helper` is null while no helper runs or when the
+ * read failed (`helper_error`).
+ */
+export type MeetingContinuityDiagnosticsT = MeetingContinuityT & {
+  helper: MeetingHelperContinuityT | null;
+  helper_error?: string;
+};
+
 export type MeetingStatusT = {
   platform?: NodeJS.Platform;
   manager: MeetingHelperManagerStatusT;
@@ -116,6 +174,7 @@ export type MeetingStatusT = {
         program_revision?: number;
         camera_permission_status?: string;
         screen_capture?: MeetingScreenCaptureStatusT;
+        continuity?: MeetingHelperContinuityT;
       })
     | null;
   engineError?: string;
@@ -131,6 +190,7 @@ export type MeetingStatusT = {
   camera_permission_status: string | null;
   /** Geometry of the running engine; null while it is not running. */
   program_format: MeetingProgramFormatT | null;
+  continuity?: MeetingContinuityT;
 };
 
 export type MeetingStatusEventT = {
