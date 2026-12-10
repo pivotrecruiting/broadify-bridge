@@ -403,3 +403,128 @@ describe("status-publish-policy", () => {
     expect(decision.reason).toBe("unchanged");
   });
 });
+
+describe("status-publish-policy with a running macOS camera (audit MGR-V6, CMD-V10)", () => {
+  // The shape of a macOS state.get with an open camera, as the bridge
+  // publishes it: per-stream counters, the helper's event ring and the
+  // continuity counters move on every 2 s poll.
+  const pollStatus = (poll: number, overrides: Record<string, unknown> = {}) =>
+    makeStatus({
+      engine: {
+        active_camera_index: 0,
+        camera_running: true,
+        rendered_frames: 100 + poll * 60,
+        cameras_open: [
+          {
+            camera_index: 0,
+            stable_key: "0x1420000046d0825",
+            frames: 1842 + poll * 60,
+            last_frame_age_ms: 31 + (poll % 3),
+            pending: false,
+          },
+        ],
+        helper_events: {
+          seq: 12 + poll,
+          events: [{ seq: 12 + poll, line: { type: "x" } }],
+        },
+        continuity: {
+          camera_sessions: {
+            "0x1420000046d0825": {
+              session_token: "1a2b3c4d-1",
+              opens: 1,
+              closes: 0,
+            },
+          },
+          program_camera: {
+            current_ms: 20 + (poll % 5),
+            max_ms: 40 + poll,
+            max_10s_ms: 40,
+            stale_total_ms: poll,
+          },
+          vcam_raw_connects: 1,
+          ticks_without_camera_layer: poll,
+        },
+        ...overrides,
+      },
+      continuity: {
+        helper_process: {
+          starts: 1,
+          exits: {
+            stopped: 0,
+            crashed: 0,
+            control_channel_lost: 0,
+            start_failed: 0,
+          },
+        },
+      },
+    });
+
+  it("projects only counters apart as the same status", () => {
+    expect(projectStableStatus(pollStatus(1))).toBe(
+      projectStableStatus(pollStatus(2)),
+    );
+    const projection = projectStableStatus(pollStatus(1));
+    expect(projection).not.toContain("last_frame_age_ms");
+    expect(projection).not.toContain("helper_events");
+    expect(projection).not.toContain("continuity");
+    expect(projection).toContain("0x1420000046d0825");
+  });
+
+  it("still publishes a change of the open cameras at once", () => {
+    const decision = decideStatusPublish({
+      status: pollStatus(2, {
+        cameras_open: [
+          {
+            camera_index: 0,
+            stable_key: "0x1420000046d0825",
+            frames: 9,
+            last_frame_age_ms: 1,
+            pending: false,
+          },
+          {
+            camera_index: 1,
+            stable_key: "0x8020000005ac8514",
+            frames: 0,
+            last_frame_age_ms: null,
+            pending: true,
+          },
+        ],
+      }),
+      force: false,
+      lastProjection: projectStableStatus(pollStatus(1)),
+      lastPublishedAt: 10_000,
+      now: 12_000,
+    });
+    expect(decision).toMatchObject({
+      publish: true,
+      reason: "projection_changed",
+    });
+  });
+
+  it("keeps the 6 s floor while only counters move", () => {
+    // Pinned: the web app mirrors this value (MEETING_STATUS_PUBLISH_INTERVAL_MS
+    // in lib/meeting/meeting-status-liveness.ts) and reads the state after
+    // 12 s without a status. Changing it needs the web app first.
+    expect(STATUS_METRICS_PUBLISH_INTERVAL_MS).toBe(6000);
+    let lastProjection: string | null = null;
+    let lastPublishedAt: number | null = null;
+    const published: number[] = [];
+    for (let poll = 0; poll <= 15; poll += 1) {
+      const now = 10_000 + poll * 2000;
+      const decision = decideStatusPublish({
+        status: pollStatus(poll),
+        force: false,
+        lastProjection,
+        lastPublishedAt,
+        now,
+      });
+      if (decision.publish) {
+        published.push(now - 10_000);
+        lastProjection = decision.projection;
+        lastPublishedAt = now;
+      }
+    }
+    // Every poll published before (2 s); now every third, never less often.
+    expect(published).toEqual([0, 6000, 12_000, 18_000, 24_000, 30_000]);
+  });
+});
