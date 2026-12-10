@@ -803,8 +803,8 @@ class AvFoundationCameraSource final : public CameraSource {
         cameraId = programCameraId_;
       }
       if (cameraId.empty()) {
-        // No lastError_ here: the caller is the program loop, and lastError_
-        // carries the error of the control call that runs beside it.
+        // No lastError_ here: the caller is the program loop, and this path
+        // must not overwrite the error of a control call beside it.
         return false;
       }
     }
@@ -1936,7 +1936,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Ends the running attempt (camera_reopen_policy.h): reopened ends the
   // job, a failure leaves it with the next backoff and its error as the
-  // sticky error (lastError_ stays the control calls').
+  // sticky error (lastError_ is not touched here).
   void finishReopenAttempt(bool reopened, const std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
     reopenJobs_.finishAttempt(reopened, std::chrono::steady_clock::now());
@@ -2053,7 +2053,7 @@ class AvFoundationCameraSource final : public CameraSource {
           if (commit.becomesProgram) {
             programCameraId_ = job.cameraId;
           }
-          // lastError_ stays: it is the error of the control calls.
+          // lastError_ stays: the reopen worker never writes it.
           stickyError_.clear();
           stickyErrorAtMs_ = 0;
         }
