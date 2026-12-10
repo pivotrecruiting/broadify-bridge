@@ -339,13 +339,36 @@ CameraCapturePlan planProgramCamera(MeetingState &state, const Options &options,
   return planCameraCapture(input);
 }
 
-// A control call opened the program camera with `plan` (camera.start,
-// camera.select, camera.open_set, a re-plan): the plan and when.
-void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &plan) {
+// A control call left the program camera running with `plan` (camera.start,
+// camera.select, camera.open_set, a re-plan): the plan, and when it opened
+// the camera unless `opened` is false (an additive camera.open_set kept the
+// running program session as it was).
+void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &plan,
+                               bool opened = true) {
   std::lock_guard<std::mutex> lock(state.mutex);
   state.programCameraPlanned = true;
   state.programCameraPlan = plan;
-  state.programCameraOpenedAt = std::chrono::steady_clock::now();
+  if (opened) {
+    state.programCameraOpenedAt = std::chrono::steady_clock::now();
+  }
+}
+
+// Whether the program camera's device has another capture session than in
+// `sessionsBefore` (the backend's session ledger, camera_session_ledger.h):
+// the call in between opened it. True when the backend names no program
+// camera, since nothing then tells a kept session apart.
+bool programCameraSessionChanged(
+    const CameraSource &camera,
+    const std::map<std::string, CameraSessionCounts> &sessionsBefore) {
+  const std::string key = camera.activeCameraStableKey();
+  if (key.empty()) {
+    return true;
+  }
+  const std::map<std::string, CameraSessionCounts> sessionsAfter = camera.cameraSessions();
+  const auto before = sessionsBefore.find(key);
+  const auto after = sessionsAfter.find(key);
+  return before == sessionsBefore.end() || after == sessionsAfter.end() ||
+         before->second.sessionToken != after->second.sessionToken;
 }
 
 // The reason each camera of an open set gives on its own (its own plan), for
@@ -1337,9 +1360,13 @@ std::string handleRpc(const std::string &line,
     const std::vector<CameraInfo> &cameras = listed.get();
     const CameraCapturePlan plan = planProgramCamera(
         state, options, cameras, indices.empty() ? -1 : indices.front());
+    // The set is additive: a program camera it keeps running was not opened
+    // by this call, so its stall stays judged by camera.start (a user
+    // restart right after the set is not swallowed).
+    const std::map<std::string, CameraSessionCounts> sessionsBefore = camera.cameraSessions();
     const bool started = camera.startSet(indices, plan.width, plan.height, options.fps);
     if (started) {
-      rememberProgramCameraPlan(state, plan);
+      rememberProgramCameraPlan(state, plan, programCameraSessionChanged(camera, sessionsBefore));
       rememberCameraPlanReasons(state, options, cameras, indices);
       refreshCameraRotationIndex(state, cameras);
     }

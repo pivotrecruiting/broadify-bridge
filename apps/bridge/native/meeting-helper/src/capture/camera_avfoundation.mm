@@ -239,9 +239,21 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   std::vector<CameraInfo> listCameras() override {
+    return enumerateCameras(/*controlCall=*/true);
+  }
+
+ private:
+  // A control call's enumeration sets (or clears) lastError_; the reopen
+  // worker's leaves it alone, so the error a control call reports is its own
+  // (the worker reports through the sticky error and its events).
+  std::vector<CameraInfo> enumerateCameras(bool controlCall) {
     @autoreleasepool {
       if (!ensureAuthorization()) {
-        setError("Camera permission was not granted.", "denied");
+        if (controlCall) {
+          setError("Camera permission was not granted.", "denied");
+        } else {
+          setPermissionStatus("denied");
+        }
         return {};
       }
       NSArray<AVCaptureDevice *> *devices = BroadifyDiscoverVideoDevices();
@@ -278,10 +290,16 @@ class AvFoundationCameraSource final : public CameraSource {
         info.hasUhdMode = cameraHasUhdMode(candidates);
         cameras.push_back(info);
       }
-      setError("", "authorized");
+      if (controlCall) {
+        setError("", "authorized");
+      } else {
+        setPermissionStatus("authorized");
+      }
       return cameras;
     }
   }
+
+ public:
 
   // Records the program camera for the next start while nothing runs. While
   // a camera runs the pointer only moves to an OPEN camera (seamless cut);
@@ -390,7 +408,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
   bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
                 uint32_t height, uint32_t fps) override {
-    return openCameraSet(cameraIndices, width, height, fps, /*endUnrequestedJobs=*/true);
+    return openCameraSet(cameraIndices, width, height, fps, CameraSetCall::Set);
   }
 
   // Additive set (camera_set_plan.h): open streams that already run as
@@ -400,9 +418,10 @@ class AvFoundationCameraSource final : public CameraSource {
   // whose size or device changed is closed first and opened again. New
   // sessions start in parallel, so the call takes as long as the slowest
   // camera, not the sum. A camera set (startSet) ends the reopen jobs of the
-  // present devices it does not ask for; a re-plan (reopen) ends none.
+  // present devices it does not ask for; a re-plan (reopen) ends none. The
+  // jobs that stay open at this call's size (CameraReopenJobs::beginCameraSet).
   bool openCameraSet(const std::vector<int> &cameraIndices, uint32_t width,
-                     uint32_t height, uint32_t fps, bool endUnrequestedJobs) {
+                     uint32_t height, uint32_t fps, CameraSetCall call) {
     @autoreleasepool {
       if (cameraIndices.empty()) {
         setError("No cameras requested.");
@@ -438,13 +457,11 @@ class AvFoundationCameraSource final : public CameraSource {
       int programBefore = -1;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (endUnrequestedJobs) {
-          std::vector<std::string> presentIds;
-          for (const CameraInfo &camera : cameras) {
-            presentIds.push_back(camera.cameraId);
-          }
-          reopenJobs_.endUnrequested(requestedIds, presentIds);
+        std::vector<std::string> presentIds;
+        for (const CameraInfo &camera : cameras) {
+          presentIds.push_back(camera.cameraId);
         }
+        reopenJobs_.beginCameraSet(call, requestedIds, presentIds, width, height, fps);
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -482,9 +499,11 @@ class AvFoundationCameraSource final : public CameraSource {
       std::string openError;
       for (int index : toOpen) {
         const CameraInfo *camera = findCamera(cameras, index);
-        auto stream = openStream(camera->cameraIndex, camera->cameraId, width, height, fps);
+        std::string error;
+        auto stream =
+            openStream(camera->cameraIndex, camera->cameraId, width, height, fps, error);
         if (stream == nullptr) {
-          openError = lastError();
+          openError = error;
           continue;
         }
         opened.push_back(stream);
@@ -548,7 +567,7 @@ class AvFoundationCameraSource final : public CameraSource {
   // no-op when nothing changed. Program camera first so it stays the
   // program. The set is read after a running reopen attempt ended, so a
   // camera it just brought back stays; a camera whose attempt failed has no
-  // session to re-plan and keeps its job.
+  // session to re-plan and keeps its job, which now opens at the new size.
   bool reopen(uint32_t width, uint32_t height, uint32_t fps) override {
     const ControlOpen control(*this, {{}, /*wholeSet=*/true});
     std::vector<int> indices;
@@ -565,7 +584,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
       }
     }
-    return openCameraSet(indices, width, height, fps, /*endUnrequestedJobs=*/false);
+    return openCameraSet(indices, width, height, fps, CameraSetCall::Replan);
   }
 
   // Asynchronous recovery of ONE camera by its device id (stall from the
@@ -585,7 +604,8 @@ class AvFoundationCameraSource final : public CameraSource {
         cameraId = programCameraId_;
       }
       if (cameraId.empty()) {
-        setErrorLocked("Requested camera is not open.");
+        // No lastError_ here: the caller is the program loop, and lastError_
+        // carries the error of the control call that runs beside it.
         return false;
       }
     }
@@ -736,6 +756,9 @@ class AvFoundationCameraSource final : public CameraSource {
     return true;
   }
 
+  // The error of the last control call (the control server answers a failed
+  // call with it). Only control calls write it; the reopen worker and the
+  // program loop report through the sticky error and helper events.
   std::string lastError() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return lastError_;
@@ -743,7 +766,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Sticky: a runtime error, disconnect, stall or failed (re)open stays
   // visible in state.get until a successful (re)open or stop, unlike
-  // lastError(), which every camera enumeration clears.
+  // lastError(), which every control call's camera enumeration clears.
   std::string stickyLastError() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return stickyError_;
@@ -1176,14 +1199,16 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Opens a camera device into a new stream. The stream receives frames
   // from now on (registered by token) but is not part of streams_ until the
-  // caller commits it.
+  // caller commits it. A failure returns nullptr with its reason in `error`
+  // and leaves lastError_ alone: control calls and the reopen worker open
+  // concurrently (per-device holds), so each caller reports its own error.
   std::shared_ptr<CameraStream> openStream(int cameraIndex,
                                            const std::string &cameraId,
                                            uint32_t width, uint32_t height,
-                                           uint32_t fps) {
+                                           uint32_t fps, std::string &error) {
     AVCaptureDevice *device = findDeviceByUniqueId(cameraId);
     if (device == nil) {
-      setError("Requested camera device was not found.");
+      error = "Requested camera device was not found.";
       return nullptr;
     }
 
@@ -1191,16 +1216,15 @@ class AvFoundationCameraSource final : public CameraSource {
     AVCaptureDeviceInput *input =
         [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputError];
     if (input == nil) {
-      setError(inputError != nil
-                   ? [[inputError localizedDescription] UTF8String]
-                   : "Could not create camera input.");
+      error = inputError != nil ? [[inputError localizedDescription] UTF8String]
+                                : "Could not create camera input.";
       return nullptr;
     }
 
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
     session.sessionPreset = AVCaptureSessionPresetHigh;
     if (![session canAddInput:input]) {
-      setError("Camera input cannot be added to capture session.");
+      error = "Camera input cannot be added to capture session.";
       return nullptr;
     }
     [session addInput:input];
@@ -1234,7 +1258,7 @@ class AvFoundationCameraSource final : public CameraSource {
           @(kCVPixelFormatType_32BGRA)
     };
     if (![session canAddOutput:output]) {
-      setError("Camera output cannot be added to capture session.");
+      error = "Camera output cannot be added to capture session.";
       return nullptr;
     }
     [session addOutput:output];
@@ -1388,10 +1412,13 @@ class AvFoundationCameraSource final : public CameraSource {
   // stay open as warm standbys.
   bool openAndTakeProgram(const CameraInfo &camera, uint32_t width, uint32_t height,
                           uint32_t fps, bool awaitFirstFrame) {
-    auto stream = openStream(camera.cameraIndex, camera.cameraId, width, height, fps);
+    std::string openError;
+    auto stream =
+        openStream(camera.cameraIndex, camera.cameraId, width, height, fps, openError);
     if (stream == nullptr) {
       std::lock_guard<std::mutex> lock(mutex_);
-      setStickyErrorLocked(lastError_);
+      lastError_ = openError;
+      setStickyErrorLocked(openError);
       return false;
     }
     startStreams({stream});
@@ -1705,12 +1732,12 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   // Ends the running attempt (camera_reopen_policy.h): reopened ends the
-  // job, a failure leaves it with the next backoff and its error.
+  // job, a failure leaves it with the next backoff and its error as the
+  // sticky error (lastError_ stays the control calls').
   void finishReopenAttempt(bool reopened, const std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
     reopenJobs_.finishAttempt(reopened, std::chrono::steady_clock::now());
     if (!error.empty()) {
-      lastError_ = error;
       setStickyErrorLocked(error);
     }
     reopenCv_.notify_all();
@@ -1734,7 +1761,7 @@ class AvFoundationCameraSource final : public CameraSource {
           return;
         }
       }
-      const std::vector<CameraInfo> cameras = listCameras();
+      const std::vector<CameraInfo> cameras = enumerateCameras(/*controlCall=*/false);
       const CameraInfo *camera = findCameraById(cameras, job.cameraId);
       if (camera == nullptr) {
         // Unplugged: wait for the connect notification (or the next backoff).
@@ -1768,12 +1795,10 @@ class AvFoundationCameraSource final : public CameraSource {
         closeStream(stream);
       }
 
-      auto stream = openStream(camera->cameraIndex, camera->cameraId, job.width,
-                               job.height, job.fps);
       std::string error;
-      if (stream == nullptr) {
-        error = lastError();
-      } else {
+      auto stream = openStream(camera->cameraIndex, camera->cameraId, job.width,
+                               job.height, job.fps, error);
+      if (stream != nullptr) {
         startStreams({stream});
         if (!waitForFirstFrame(stream, kFirstFrameTimeout)) {
           closeStream(stream);
@@ -1825,7 +1850,7 @@ class AvFoundationCameraSource final : public CameraSource {
           if (commit.becomesProgram) {
             programCameraId_ = job.cameraId;
           }
-          lastError_.clear();
+          // lastError_ stays: it is the error of the control calls.
           stickyError_.clear();
           stickyErrorAtMs_ = 0;
         }

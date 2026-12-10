@@ -88,7 +88,11 @@ wartet auf das erste Bild und uebernimmt sie dann; eine Programmkamera folgt dem
 Programmplatz (`camera_reopen_policy.h`), eine PiP-Kamera uebernimmt das Programm nie.
 Events wie unter Windows: `camera_reopen_scheduled`, `camera_reopen_attempt`,
 `camera_reopen_success`, `camera_reopen_failure`. Der Fehler steht bis zum Erfolg oder zum
-Stopp sticky in `state.get.camera_last_error` / `camera_last_error_at`.
+Stopp sticky in `state.get.camera_last_error` / `camera_last_error_at`. Der Reopen-Worker
+schreibt nur diesen Sticky-Fehler. `state.get.last_error` und die Fehlerantwort eines
+Steuerbefehls nennen nur den Fehler eines Steuerbefehls: ein gescheitertes `camera.start`
+antwortet mit dem Fehler seines eigenen Oeffnens, auch wenn daneben ein Versuch einer anderen
+Kamera laeuft.
 
 ### Bildstand-Ueberwachung (`pipeline/camera_stall_watch.h`)
 
@@ -120,7 +124,9 @@ Ueberwachung: Programm-, PiP- und Standby-Kamera, je Geraet. Ob ein neues Bild k
   Programmkamera bleibt der Neustart durch den Nutzer; die Flagge bleibt, bis ein Bild
   kommt. Eine Kamera, die ein Steuerbefehl vor weniger als 1,5 s geoeffnet hat, beurteilt
   `camera.start` noch nicht: ein zweites `camera.start` direkt nach dem Neustart antwortet
-  idempotent und oeffnet nicht noch einmal.
+  idempotent und oeffnet nicht noch einmal. Ein `camera.open_set`, das die laufende
+  Programmkamera unveraendert laesst (additiv), zaehlt nicht als Oeffnen: ein `camera.start`
+  der stehenden Programmkamera direkt danach startet sie neu.
 - Waehrend der Wiederherstellung haelt die Schleife das letzte Bild. Die Kamera bleibt
   `camera_running`, die Kamera-Ebene verschwindet nicht
   (`continuity.ticks_without_camera_layer` bleibt 0), nur
@@ -146,7 +152,9 @@ Windows-Backend wird erst nach einer Messung am Geraet umgebaut.
 - Uebernimmt ein Steuerbefehl eine Session fuer das Geraet, endet dessen Auftrag. Ein
   Kamerasatz beendet die Auftraege der angeschlossenen Geraete, die er nicht anfordert.
   Ein abgezogenes Geraet behaelt seinen Auftrag, denn kein Satz kann es benennen. Ein
-  Neuplanen beendet keinen Auftrag.
+  Neuplanen beendet keinen Auftrag. Jeder Auftrag, der bleibt, oeffnet in der Groesse des
+  letzten Satzes oder Neuplanens (z. B. 1080p, sobald Keying an ist); das Format waehlt der
+  Versuch beim Oeffnen.
 - Ein gescheiterter Versuch hinterlaesst immer den Auftrag mit dem naechsten Backoff. Die
   Kamera bleibt laufend gemeldet, ihr letztes Bild bleibt im Programm.
 - Hat die Kamera seit dem Auftrag wieder ein Bild geliefert, endet der Auftrag ohne
@@ -284,7 +292,8 @@ Kamera-Labor `--camera-lab`).
 - Bildstand-Wiederherstellung, Aufwach-Schonfrist und die Auftragsregeln im
   macOS-Backend wurden nicht am Geraet geprueft. In ctest laufen die echte
   Programmschleife mit der Test-Kamera und die reinen Regeln; `camera_avfoundation.mm`
-  wird nur gebaut.
+  wird nur gebaut. Dazu gehoert, dass `reopen` die Regel "Neuplanen" waehlt
+  (`CameraSetCall::Replan`) und dass der Fehler eines Oeffnens beim eigenen Aufruf bleibt.
 - Ein Kamerasatz oder ein Neuplanen wartet einen laufenden Reopen-Versuch jeder Kamera
   ab, `camera.start` und `camera.select` nur einen Versuch derselben Kamera. Ein Versuch
   dauert bis zu 20 s (`startRunning`) plus 4 s auf das erste Bild. So lange steht der
