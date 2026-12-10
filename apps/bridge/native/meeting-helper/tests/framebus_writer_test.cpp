@@ -57,7 +57,10 @@ int main() {
     fail("the first writer could not write");
   }
 
-  framebus_writer_t *second = framebus_writer_open(name.c_str(), 16u, 4u, 30u, 3u);
+  // Smaller than the held segment: its view fits the held mapping, so on
+  // Windows only the existing-mapping check refuses it (a larger view would
+  // fail in MapViewOfFile anyway).
+  framebus_writer_t *second = framebus_writer_open(name.c_str(), 4u, 4u, 30u, 3u);
 #if defined(_WIN32)
   if (second != nullptr) {
     fail("Windows: a held mapping of the name was opened again");
@@ -66,7 +69,7 @@ int main() {
     fail("Windows: the refused open changed the held segment");
   }
 #else
-  if (second == nullptr || readerWidth(name) != 16u) {
+  if (second == nullptr || readerWidth(name) != 4u) {
     fail("POSIX: the name was not taken over by a fresh segment");
   }
   framebus_writer_close(second);
