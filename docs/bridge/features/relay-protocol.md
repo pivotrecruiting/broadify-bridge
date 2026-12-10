@@ -206,6 +206,14 @@ Codec aus. Alle drei Felder:
 `recording_upload` (optional, ADR-0011) – die Bridge kann fertige
 H.264/HEVC-Aufnahmen zur Plattform hochladen; nur dann sendet die Web-App
 `meeting_recording_upload_configure` (Payload strikt `{ enabled }`).
+`engine_stop_guard` (optional, seit Dez 2026, alle Plattformen) –
+`meeting_engine_stop` nimmt `refuse_if_recording`; nur dann sendet die Web-App
+das Feld (siehe [meeting_engine_stop](#meeting_engine_stop)).
+`camera_set` (optional, seit Dez 2026) – `"additive"` unter macOS: eine
+Änderung des Kamerasatzes lässt Kameras, die im Satz bleiben, weiterlaufen
+(ADR-0012). Fehlt unter Windows, wo jede Änderung alle Kameras schließt und
+neu öffnet, und auf älteren Bridges. Die Plattform dazu steht in
+`data.platform` (oben), nicht in `capabilities.meeting`.
 
 #### mode_activate
 Die Web-App meldet den gewählten Modus; die Bridge stellt Studio-Verbindungen
@@ -256,6 +264,39 @@ Antwortdaten enthalten `output1`, `output2` und additive Diagnostics:
 
 Mögliche DeckLink-Zustände: `ok`, `unsupported_platform`, `helper_missing`,
 `api_unavailable`, `no_devices`.
+
+#### meeting_engine_stop
+Beendet die Meeting-Engine. Eine laufende Aufnahme wird dabei abgeschlossen.
+Policy unverändert: Side Effect, Klasse Fast, Lane `meeting.engine`.
+
+Payload strikt. Bis Dez 2026 war sie leer; jede ältere Bridge lehnt ein
+unbekanntes Feld mit `Invalid payload for meeting_engine_stop` ab. Seit
+`capabilities.meeting.engine_stop_guard` gibt es ein optionales Feld:
+
+```json
+{ "type": "command", "requestId": "<uuid>", "command": "meeting_engine_stop", "payload": { "refuse_if_recording": true } }
+```
+
+- Ohne Feld oder mit `false`: Verhalten wie bisher, kein Unterschied.
+- Mit `true`: Die Bridge fragt den Helper, ob er aufnimmt, und stoppt nur,
+  wenn er das verneint. Läuft keine Engine, stoppt sie wie bisher.
+
+Abgelehnt (`success: false`, die Engine läuft weiter) mit `errorCode`:
+- `meeting_recording_active` – der Helper nimmt auf.
+- `meeting_recording_unknown` – der Helper hat nicht geantwortet.
+
+Die Web-App fragt nach einer Ablehnung nach und sendet den Stopp dann ohne
+das Feld. Details und Grenze:
+[Meeting Status Contract](./meeting-status-contract.md#meeting_engine_stop-mit-refuse_if_recording).
+
+#### meeting_get_state / meeting_status: `engine_stale`
+Jeder Meeting-Status trägt seit Dez 2026 `engine_stale` (boolean, additiv).
+`true` heißt: Die Engine läuft, aber der Helper ließ sich für diesen Snapshot
+nicht lesen. `engine`, `framebus`, `keyer`, `recording` und `virtualCamera`
+sind dann die des letzten gelesenen Stands (höchstens 15 s alt, sonst leer),
+`engineError` nennt den Grund. Vorher meldete die Bridge in diesem Fall
+`engine: null`. `engine: null` mit `engine_stale: false` heißt: keine Engine.
+Details: [Meeting Status Contract](./meeting-status-contract.md#stand-unbekannt-engine_stale).
 
 #### meeting_media_delete
 Löscht einen Inhalt (Präsentation oder Video) aus der lokalen Medienbibliothek
@@ -329,7 +370,9 @@ betroffen.
 auf Verlangen (Ergebnis zusaetzlich `opened: boolean`); `meeting_camera_start`
 wechselt unter macOS warm, und ein fehlgeschlagener Wechsel laesst die
 bisherige Kamera auf Sendung (`camera_start_failed` / `camera_select_failed`
-mit Grund). `meeting_camera_open_set` ist additiv. `meeting_camera_pip_set` und
+mit Grund). `meeting_camera_open_set` ist unter macOS additiv
+(`capabilities.meeting.camera_set: "additive"`); unter Windows schliesst es
+alle Kameras und oeffnet den Satz neu. `meeting_camera_pip_set` und
 `meeting_camera_open_set` loesen jetzt einen Status-Push aus. Neue Fehlercodes:
 `auto_director_microphone_denied` (`meeting_camera_auto_director`). Neue
 additive Felder in `meeting_status.engine`: `active_camera_stable_key`,
