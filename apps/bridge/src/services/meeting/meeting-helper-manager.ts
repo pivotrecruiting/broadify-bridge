@@ -898,8 +898,10 @@ export class MeetingHelperManager {
   /**
    * Helper sections of the last good status read, for `engine_stale`. Tied to
    * the client they were read through, so they never outlive their engine
-   * run: every start creates a new client. `failingSince` is the time of the
-   * first failed read after them.
+   * run: every start creates a new client. Dropped when a state change is
+   * announced (a command that succeeded, a camera or screen event of the
+   * helper): they describe the engine before it. `failingSince` is the time
+   * of the first failed read after them.
    */
   private lastHelperRead: {
     client: MeetingHelperClient;
@@ -1877,6 +1879,7 @@ export class MeetingHelperManager {
       // every backoff cycle and would flood the relay).
       if (CAMERA_STATUS_EVENT_TYPES.has(parsed.type ?? "")) {
         logger.info(`[MeetingHelper] ${line}`);
+        this.lastHelperRead = null;
         void this.publishStatus(parsed.type ?? "camera_status", true);
         // A fresh stall (not the periodic reopen re-trigger) also emits one
         // error event so the webapp can raise a single toast per episode.
@@ -1896,6 +1899,7 @@ export class MeetingHelperManager {
       // status poll (consumeHelperEvents) and take the same path here.
       if (SCREEN_CAPTURE_STATUS_EVENT_TYPES.has(parsed.type ?? "")) {
         logger.info(`[MeetingHelper] ${line}`);
+        this.lastHelperRead = null;
         void this.publishStatus(parsed.type ?? "screen_capture_status", true);
         if (parsed.type === "screen_capture_error") {
           const code =
@@ -2034,6 +2038,10 @@ export class MeetingHelperManager {
   }
 
   requestStatusPublish(reason: string): void {
+    // The announced change outdates the kept helper sections now, not only
+    // when the coalesced publish runs: a read that fails in between must not
+    // report the state before the change.
+    this.lastHelperRead = null;
     this.pendingPublishReasons.add(reason);
     if (this.publishCoalesceTimer) {
       return;

@@ -1796,6 +1796,8 @@ describe("meeting-helper-manager", () => {
         type FakeClientT = ReturnType<typeof createFakeClient>;
         type StatusInternalsT = LivenessInternalsT & {
           publishStatus: (reason: string, force: boolean) => Promise<void>;
+          handleStdoutLine: (line: string, logger: typeof mockLogger) => void;
+          stdoutConnected: boolean;
         };
 
         const requestFailed = () =>
@@ -1888,6 +1890,88 @@ describe("meeting-helper-manager", () => {
           readable = false;
           now.mockReturnValue(1_100_000);
           await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
+        });
+
+        it("drops the kept sections when a command announces a state change", async () => {
+          jest.useFakeTimers();
+          try {
+            const { manager } = armRunningManager(
+              jest
+                .fn()
+                .mockResolvedValueOnce({ camera_running: true })
+                .mockImplementation(requestFailed),
+            );
+            await manager.getFullStatus();
+
+            manager.requestStatusPublish("program_update");
+
+            // At once, not only when the coalesced publish runs.
+            await expect(manager.getFullStatus()).resolves.toMatchObject({
+              engine: null,
+              recording: null,
+              engine_stale: true,
+              engineError: "state.get failed",
+            });
+            await jest.advanceTimersByTimeAsync(150);
+            expect(lastStatusEvent()).toMatchObject({
+              reason: "program_update",
+              status: { engine: null, engine_stale: true },
+            });
+          } finally {
+            jest.useRealTimers();
+          }
+        });
+
+        it.each(["camera_stalled", "screen_capture_started"])(
+          "drops the kept sections on the helper event %s",
+          async (type) => {
+            const { manager, internals } = armRunningManager(
+              jest
+                .fn()
+                .mockResolvedValueOnce({ camera_running: true })
+                .mockImplementation(requestFailed),
+            );
+            await manager.getFullStatus();
+
+            (internals as StatusInternalsT).handleStdoutLine(
+              JSON.stringify({ type }),
+              mockLogger,
+            );
+
+            await expect(manager.getFullStatus()).resolves.toMatchObject({
+              engine: null,
+              engine_stale: true,
+            });
+          },
+        );
+
+        it("keeps the sections of the read that delivered a helper event", async () => {
+          // Stdout not connected (macOS): the event arrives inside state.get,
+          // so the same read already shows the engine after it.
+          const { manager, internals } = armRunningManager(
+            jest
+              .fn()
+              .mockResolvedValueOnce({
+                camera_running: true,
+                helper_events: {
+                  seq: 1,
+                  events: [{ seq: 1, line: { type: "camera_recovered" } }],
+                },
+              })
+              .mockImplementation(requestFailed),
+          );
+          (internals as StatusInternalsT).stdoutConnected = false;
+          const publishStatus = jest.spyOn(
+            internals as StatusInternalsT,
+            "publishStatus",
+          );
+          await manager.getFullStatus();
+          expect(publishStatus).toHaveBeenCalledWith("camera_recovered", true);
+
+          await expect(manager.getFullStatus()).resolves.toMatchObject({
+            engine: { camera_running: true },
+            engine_stale: true,
+          });
         });
 
         it("never reports the sections of an earlier engine run", async () => {
