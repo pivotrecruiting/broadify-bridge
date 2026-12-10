@@ -122,6 +122,11 @@ Wenn bei laufender Kamera laenger als ca. 1500 ms kein neuer Frame ankommt,
 setzt sie `camera_stalled:true` in `state.get`, emittiert einmal
 `camera_stalled` mit `age_ms` und triggert denselben Reopen-Pfad. Der naechste
 Kameraframe loescht den Zustand und emittiert `camera_recovered`.
+**Heute loest der Bildstand keinen Reopen aus** (Audit MAC-4, WIN-V1), weder unter
+Windows noch unter macOS (`recoverCamera`, auch nicht fuer die PiP-Kamera): es kommt
+nur `camera_stalled`. Festgehalten in `frame_pipeline_stall_test` und
+`frame_pipeline_loop_test`; siehe Abschnitt "Test-Kamera" in
+`docs/bridge/features/meeting-camera-lifecycle.md`.
 
 Unter macOS (ADR-0012) laeuft derselbe Bildstand-Reopen ueber `recoverCamera`:
 die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
