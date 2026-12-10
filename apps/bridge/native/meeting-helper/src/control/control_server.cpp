@@ -73,6 +73,32 @@ std::string nullableJsonBool(const std::optional<bool> &value) {
   return *value ? "true" : "false";
 }
 
+// continuity of state.get (docs/bridge/features/meeting-status-contract.md):
+// capture sessions per device, the age of the program's camera picture,
+// raw-stream connects of the virtual camera and ticks without a camera
+// picture. All monotonic; read without the state lock.
+std::string continuityJson(const CameraSource &camera, const ContinuityCounters &counters) {
+  static_assert(ProgramCameraAgeMeter::kRecentSeconds == 10u, "max_10s_ms");
+  std::ostringstream out;
+  out << "{\"camera_sessions\":{";
+  bool first = true;
+  for (const auto &[stableKey, sessions] : camera.cameraSessions()) {
+    out << (first ? "" : ",") << "\"" << jsonEscape(stableKey) << "\":{\"session_token\":\""
+        << jsonEscape(sessions.sessionToken) << "\",\"opens\":" << sessions.opens
+        << ",\"closes\":" << sessions.closes << "}";
+    first = false;
+  }
+  const ProgramCameraAgeMeter::Snapshot age = counters.programCamera.snapshot(nowNs());
+  out << "},\"program_camera\":{\"current_ms\":"
+      << (age.currentMs ? std::to_string(*age.currentMs) : std::string("null"))
+      << ",\"max_ms\":" << age.maxMs << ",\"max_10s_ms\":" << age.maxRecentMs
+      << ",\"stale_total_ms\":" << age.staleTotalMs
+      << "},\"vcam_raw_connects\":" << counters.vcamRawConnects.load(std::memory_order_relaxed)
+      << ",\"ticks_without_camera_layer\":"
+      << counters.ticksWithoutCameraLayer.load(std::memory_order_relaxed) << "}";
+  return out.str();
+}
+
 // Compact projection of the active program state for the meeting_status push:
 // only the parsed on/off + identity fields that other control clients need to
 // mirror "which button is active" and geometry. Deliberately excludes
@@ -822,6 +848,7 @@ std::string handleRpc(const std::string &line,
     const ScreenCaptureCapabilities screenCapabilities = screen.capabilities();
     const std::string screenLastError = screen.stickyLastError();
     const uint64_t screenLastErrorAtMs = screen.stickyLastErrorAtMs();
+    const std::string continuity = continuityJson(camera, state.continuity);
     std::lock_guard<std::mutex> lock(state.mutex);
     std::ostringstream result;
     result << "{\"bridge_running\":true,"
@@ -838,6 +865,7 @@ std::string handleRpc(const std::string &line,
            // from and every open stream with its frame counters (additive).
            << "\"active_camera_stable_key\":" << nullableJsonString(camera.activeCameraStableKey()) << ","
            << "\"cameras_open\":" << cameraStreamStatusToJson(camera.openCameraStatus()) << ","
+           << "\"continuity\":" << continuity << ","
            << "\"auto_director_enabled\":" << (state.autoDirectorEnabled ? "true" : "false") << ","
            << "\"keyer_enabled\":" << (state.keyerEnabled ? "true" : "false") << ","
            << "\"pipeline_mode\":\"" << jsonEscape(state.pipelineMode) << "\","
@@ -1092,6 +1120,7 @@ std::string handleRpc(const std::string &line,
     previewFrames.clear();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = false;
+    state.cameraWanted = false;
     state.cameraStalled = false;
     state.pipCameraStalled = false;
     state.activeCameraIndex = -1;

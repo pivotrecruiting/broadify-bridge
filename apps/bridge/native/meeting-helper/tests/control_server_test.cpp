@@ -5,6 +5,7 @@
 #include "util/helper_event_log.h"
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
+#include "util/json_utils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +52,9 @@ using broadify::meeting::RecordingStatus;
 using broadify::meeting::StubScreenCaptureSource;
 using broadify::meeting::SyntheticCameraDevice;
 using broadify::meeting::SyntheticCameraSource;
+using broadify::meeting::extractIntField;
+using broadify::meeting::extractObjectField;
+using broadify::meeting::extractStringField;
 using broadify::meeting::handleRpc;
 using broadify::meeting::recordingStatusJson;
 using broadify::meeting::runControlServer;
@@ -1499,6 +1503,67 @@ int main() {
                                "\"stable_key\":\"nope\",\"open_fails\":true}"),
                   "\"code\":\"invalid_params\"")) {
       fail("camera.synthetic.fault accepted an unknown camera");
+    }
+  }
+
+  // state.get continuity: every capture session of a device is counted when
+  // it opens and when it closes, a new session gets a new token, the entry
+  // stays after the close, and reading changes nothing. Without a program
+  // loop no camera picture is on air and no tick is counted.
+  {
+    SyntheticCameraSource sessionCamera(twoCameras());
+    DirectRpc rpc(sessionCamera, Options{});
+    const auto continuity = [&rpc] {
+      return extractObjectField(rpc("{\"id\":\"c0\",\"method\":\"state.get\"}"),
+                                "continuity");
+    };
+    const auto cameraA = [](const std::string &counters) {
+      return extractObjectField(extractObjectField(counters, "camera_sessions"),
+                                "camera-a-key");
+    };
+    if (continuity() !=
+        "{\"camera_sessions\":{},\"program_camera\":{\"current_ms\":null,\"max_ms\":0,"
+        "\"max_10s_ms\":0,\"stale_total_ms\":0},\"vcam_raw_connects\":0,"
+        "\"ticks_without_camera_layer\":0}") {
+      fail("state.get continuity of a fresh helper is not empty");
+    }
+    (void)rpc("{\"id\":\"c1\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string started = continuity();
+    const std::string firstToken = extractStringField(cameraA(started), "session_token");
+    if (firstToken.empty() || extractIntField(cameraA(started), "opens", -1) != 1 ||
+        extractIntField(cameraA(started), "closes", -1) != 0 ||
+        contains(started, "camera-b-key")) {
+      fail("continuity did not count the opened camera session");
+    }
+    if (continuity() != started) {
+      fail("reading state.get changed the continuity counters");
+    }
+    // Stop and start again: one close, one open, a new token.
+    (void)rpc("{\"id\":\"c2\",\"method\":\"camera.stop\"}");
+    const std::string stopped = continuity();
+    if (extractStringField(cameraA(stopped), "session_token") != firstToken ||
+        extractIntField(cameraA(stopped), "opens", -1) != 1 ||
+        extractIntField(cameraA(stopped), "closes", -1) != 1) {
+      fail("continuity did not count the closed camera session");
+    }
+    (void)rpc("{\"id\":\"c3\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string restarted = continuity();
+    const std::string secondToken = extractStringField(cameraA(restarted), "session_token");
+    if (secondToken.empty() || secondToken == firstToken ||
+        extractIntField(cameraA(restarted), "opens", -1) != 2 ||
+        extractIntField(cameraA(restarted), "closes", -1) != 1) {
+      fail("continuity kept the token of a closed session");
+    }
+    // The recovery reopen of the backend (a device error): the same.
+    if (!sessionCamera.recoverCamera(sessionCamera.activeCameraIndex(), 1280u, 720u, 30u)) {
+      fail("the test camera did not recover");
+    }
+    const std::string recovered = continuity();
+    const std::string thirdToken = extractStringField(cameraA(recovered), "session_token");
+    if (thirdToken.empty() || thirdToken == secondToken ||
+        extractIntField(cameraA(recovered), "opens", -1) != 3 ||
+        extractIntField(cameraA(recovered), "closes", -1) != 2) {
+      fail("continuity did not count the recovery reopen");
     }
   }
 

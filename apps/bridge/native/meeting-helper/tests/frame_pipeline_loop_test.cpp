@@ -9,6 +9,7 @@
 #include "pipeline/frame_pipeline.h"
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
+#include "util/json_utils.h"
 
 #include <array>
 #include <atomic>
@@ -36,6 +37,9 @@ using broadify::meeting::PreviewFrameStore;
 using broadify::meeting::StubScreenCaptureSource;
 using broadify::meeting::SyntheticCameraDevice;
 using broadify::meeting::SyntheticCameraSource;
+using broadify::meeting::extractIntField;
+using broadify::meeting::extractObjectField;
+using broadify::meeting::extractStringField;
 using std::chrono::milliseconds;
 using std::chrono::steady_clock;
 
@@ -266,6 +270,77 @@ int main() {
   }
   if (!stalledFlags() || !shows(store, kCameraBNewModeColor)) {
     fail("the stalled camera's last frame did not stay in the program");
+  }
+
+  // state.get continuity over the real loop. Since the stall began the
+  // program has shown camera B's last picture: its age and the time it was
+  // held (older than 250 ms) grew with the stall.
+  const auto continuity = [&] {
+    return extractObjectField(rpc("{\"id\":\"4\",\"method\":\"state.get\"}"),
+                              "continuity");
+  };
+  const auto programCamera = [](const std::string &counters, const char *field) {
+    return extractIntField(extractObjectField(counters, "program_camera"), field, -1);
+  };
+  const auto sessionToken = [](const std::string &counters, const char *stableKey) {
+    return extractStringField(
+        extractObjectField(extractObjectField(counters, "camera_sessions"), stableKey),
+        "session_token");
+  };
+  const std::string held = continuity();
+  if (programCamera(held, "current_ms") < 3000 || programCamera(held, "max_ms") < 3000 ||
+      programCamera(held, "max_10s_ms") < 3000 ||
+      programCamera(held, "stale_total_ms") < 3000 ||
+      extractIntField(held, "ticks_without_camera_layer", -1) != 0) {
+    fail("continuity did not show the held picture of the stalled camera");
+  }
+  // The backend reopens the stalled program camera (its recovery): a new
+  // session, but the same picture stays on air and the held time goes on.
+  if (!camera.recoverCamera(camera.activeCameraIndex(), options.width, options.height,
+                            options.fps)) {
+    fail("the test camera did not reopen camera B");
+  }
+  std::this_thread::sleep_for(milliseconds(300));
+  const std::string reopenedB = continuity();
+  if (sessionToken(reopenedB, "camera-b").empty() ||
+      sessionToken(reopenedB, "camera-b") == sessionToken(held, "camera-b") ||
+      programCamera(reopenedB, "current_ms") < programCamera(held, "current_ms") + 250 ||
+      programCamera(reopenedB, "stale_total_ms") <
+          programCamera(held, "stale_total_ms") + 250) {
+    fail("continuity started over with the reopen of the stalled camera");
+  }
+  // Camera A delivers again and the program cuts to it: a fresh picture,
+  // while the held time and the lifetime maximum go on from where they were.
+  if (!camera.updateDevice("camera-a",
+                           [](SyntheticCameraDevice &script) { script.delivering = true; })) {
+    fail("camera A is not scriptable");
+  }
+  (void)rpc("{\"id\":\"5\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a\"}");
+  if (!waitUntil([&] { return shows(store, kCameraAColor); }, milliseconds(2000)) ||
+      !waitUntil([&] { return programCamera(continuity(), "current_ms") < 250; },
+                 milliseconds(2000))) {
+    fail("the cut to camera A did not bring a fresh picture");
+  }
+  const std::string cut = continuity();
+  if (programCamera(cut, "stale_total_ms") < programCamera(reopenedB, "stale_total_ms") ||
+      programCamera(cut, "max_ms") < programCamera(reopenedB, "max_ms")) {
+    fail("continuity started over with the cut");
+  }
+  // The backend drops every camera without a camera.stop (a device gone, a
+  // failed set): ticks without a camera picture while one is wanted.
+  camera.stop();
+  if (!waitUntil([&] { return extractIntField(continuity(), "ticks_without_camera_layer", -1) >= 5; },
+                 milliseconds(2000)) ||
+      continuity().find("\"current_ms\":null") == std::string::npos) {
+    fail("continuity did not count ticks without the wanted camera");
+  }
+  // After camera.stop no camera is wanted: the count stands still.
+  (void)rpc("{\"id\":\"6\",\"method\":\"camera.stop\"}");
+  std::this_thread::sleep_for(milliseconds(100));
+  const int ticksAfterStop = extractIntField(continuity(), "ticks_without_camera_layer", -1);
+  std::this_thread::sleep_for(milliseconds(300));
+  if (extractIntField(continuity(), "ticks_without_camera_layer", -1) != ticksAfterStop) {
+    fail("continuity counted ticks after camera.stop");
   }
 
   stopLoop();

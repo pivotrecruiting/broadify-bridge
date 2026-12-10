@@ -764,6 +764,8 @@ struct KeyerRuntimeStats {
 
 struct PipelineRuntimeState {
   bool cameraRunning = false;
+  // MeetingState::cameraWanted.
+  bool cameraWanted = false;
   bool screenRunning = false;
   bool keyerEnabled = false;
   bool framebusRunning = false;
@@ -2023,6 +2025,7 @@ void runFramePipeline(const Options &options,
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = camera.isRunning();
+      state.cameraWanted = state.cameraWanted || state.cameraRunning;
       state.activeCameraIndex = camera.activeCameraIndex();
       state.screenCapture.running = screenStatus.running;
       state.screenCapture.pickerPending = screenStatus.pickerPending;
@@ -2039,6 +2042,7 @@ void runFramePipeline(const Options &options,
         lastScreenRunning = screenStatus.running;
       }
       runtime.cameraRunning = state.cameraRunning;
+      runtime.cameraWanted = state.cameraWanted;
       runtime.screenRunning = screenStatus.running;
       runtime.keyerEnabled = state.keyerEnabled;
       runtime.framebusRunning = state.framebusRunning;
@@ -2374,6 +2378,14 @@ void runFramePipeline(const Options &options,
       hasNewScreenFrame = hasNewScreenFrame && screenWanted;
       const bool hasCameraFrame = runtime.cameraRunning && !latestCameraFrame.rgba.empty();
       const auto cameraCopyEnd = std::chrono::steady_clock::now();
+      // Continuity (state.get): the camera picture this tick puts on air,
+      // and a tick without one while a camera is wanted.
+      const bool cameraPictureShown = hasCameraFrame && snapshot.cameraRender.enabled;
+      state.continuity.programCamera.noteTick(
+          nowNs(), cameraPictureShown ? latestCameraFrame.timestampNs : 0u);
+      if (!cameraPictureShown && runtime.cameraWanted && snapshot.cameraRender.enabled) {
+        state.continuity.ticksWithoutCameraLayer.fetch_add(1u, std::memory_order_relaxed);
+      }
       const VideoFrame *frameForCompositor = nullptr;
       std::shared_ptr<const PairedKeyerFrame> selectedPair;
       KeyerSettings keyerSettings;
