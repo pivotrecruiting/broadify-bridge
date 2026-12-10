@@ -1502,6 +1502,175 @@ int main() {
     }
   }
 
+  // --- Pinned defects -------------------------------------------------------
+  // Each block asserts TODAY's behaviour of the control server over the test
+  // camera (macOS rules, capture/camera_synthetic.h). None of it is wanted:
+  // the fix package for the named audit findings inverts the check.
+  Options landscapeOptions;
+  landscapeOptions.width = 1280;
+  landscapeOptions.height = 720;
+  landscapeOptions.fps = 30;
+  Options uhdPortraitOptions;
+  uhdPortraitOptions.width = 1080;
+  uhdPortraitOptions.height = 1920;
+  uhdPortraitOptions.fps = 30;
+  uhdPortraitOptions.cameraUhdPortraitMaxFps = 30;
+  const std::string openBoth =
+      "{\"id\":\"s1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
+      "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}";
+
+  // Pinned (MAC-V6, CTRL-V2, S-MULTI-4); inverted by the fix package: the
+  // same camera.open_set sent again after a cut (a reload, a second client)
+  // moves the program back to its first camera, although no device changed.
+  {
+    SyntheticCameraSource pinCamera(twoCameras());
+    DirectRpc rpc(pinCamera, landscapeOptions);
+    (void)rpc(openBoth);
+    (void)rpc("{\"id\":\"s2\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-b-key\"}");
+    if (pinCamera.activeCameraStableKey() != "camera-b-key") {
+      fail("pin MAC-V6: the cut to camera B did not happen");
+    }
+    const auto before = pinCamera.counters();
+    (void)rpc(openBoth);
+    if (pinCamera.activeCameraStableKey() != "camera-a-key" ||
+        !contains(rpc("{\"id\":\"s3\",\"method\":\"state.get\"}"),
+                  "\"active_camera_stable_key\":\"camera-a-key\"") ||
+        pinCamera.counters().opens != before.opens ||
+        pinCamera.counters().closes != before.closes) {
+      fail("pin MAC-V6: a repeated open_set kept the program on camera B "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (CTRL-10, MAC-V3); inverted by the fix package: a failed
+  // camera.open_set drops the camera that runs. (a) The requested camera is
+  // listed but does not open: the running camera is closed anyway and
+  // nothing is on air. (b) No requested camera resolves: the backend keeps
+  // its camera, but the state says no camera runs.
+  {
+    SyntheticCameraSource pinCamera(twoCameras());
+    DirectRpc rpc(pinCamera, landscapeOptions);
+    const auto setOpenFails = [&pinCamera](bool fails) {
+      if (!pinCamera.updateDevice("camera-b-key", [fails](SyntheticCameraDevice &device) {
+            device.openFails = fails;
+          })) {
+        fail("unknown test camera");
+      }
+    };
+    (void)rpc("{\"id\":\"s4\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setOpenFails(true);
+    const std::string failed = rpc(
+        "{\"id\":\"s5\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
+        "\"camera_stable_keys\":[\"camera-b-key\"]}");
+    if (!contains(failed, "\"code\":\"camera_start_failed\"") || pinCamera.isRunning() ||
+        sessions(pinCamera.counters().closes, "camera-a-key") != 1 ||
+        !contains(rpc("{\"id\":\"s6\",\"method\":\"state.get\"}"), "\"camera_running\":false")) {
+      fail("pin CTRL-10: a failed open_set kept the running camera "
+           "(the fix package inverts this check)");
+    }
+    setOpenFails(false);
+    (void)rpc("{\"id\":\"s7\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string unresolved = rpc(
+        "{\"id\":\"s8\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
+        "\"camera_stable_keys\":[\"missing-key\"]}");
+    const std::string afterUnresolved = rpc("{\"id\":\"s9\",\"method\":\"state.get\"}");
+    if (!contains(unresolved, "\"code\":\"camera_start_failed\"") || !pinCamera.isRunning() ||
+        !contains(afterUnresolved, "\"camera_running\":false") ||
+        !contains(afterUnresolved, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\"")) {
+      fail("pin MAC-V3: a failed open_set no longer reports the running camera as off "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (CTRL-12, MAC-2; cluster "Camera identity by enumeration index");
+  // inverted by the fix package: after the device list changes order, a cut
+  // by stable key resolves to the new index, and the session under that
+  // index holds the other device. Asked for camera A, the program shows B.
+  {
+    SyntheticCameraSource pinCamera(twoCameras());
+    DirectRpc rpc(pinCamera, landscapeOptions);
+    (void)rpc(openBoth);  // A opened under index 0, B under index 1
+    pinCamera.setDeviceOrder({"camera-b-key", "camera-a-key"});
+    const std::string cut = rpc(
+        "{\"id\":\"s10\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a-key\"}");
+    if (!contains(cut, "\"program_index\":1") ||
+        pinCamera.activeCameraStableKey() != "camera-b-key") {
+      fail("pin CTRL-12: the cut after a reorder hit the requested camera "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (S-KEYER-2, S-KEYER-5, CTRL-5; cluster "Close-before-open on any
+  // size/fps re-plan"); inverted by the fix package: keyer.configure and
+  // camera.rotation.set close the running program camera and open it again.
+  {
+    SyntheticCameraSource pinCamera(twoCameras(std::vector<uint32_t>{30u}));
+    DirectRpc rpc(pinCamera, uhdPortraitOptions);
+    (void)rpc("{\"id\":\"s11\",\"method\":\"camera.start\",\"camera_index\":0}");
+    const auto closesOfA = [&pinCamera] {
+      return sessions(pinCamera.counters().closes, "camera-a-key");
+    };
+    const auto opensOfA = [&pinCamera] {
+      return sessions(pinCamera.counters().opens, "camera-a-key");
+    };
+    // Rotation of the program camera: 4K upright -> 1080p turned -> 4K.
+    const std::string turned = rpc(
+        "{\"id\":\"s12\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\","
+        "\"rotation\":90}");
+    if (!contains(turned, "\"reopened\":true") || closesOfA() != 1 || opensOfA() != 2) {
+      fail("pin S-KEYER-5: camera.rotation.set did not reopen the camera "
+           "(the fix package inverts this check)");
+    }
+    (void)rpc("{\"id\":\"s13\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\","
+              "\"rotation\":0}");
+    // Keying on the 4K camera: 1080p.
+    const std::string keyed =
+        rpc("{\"id\":\"s14\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    if (!contains(keyed, "\"camera_reopened\":true") || closesOfA() != 3 || opensOfA() != 4) {
+      fail("pin S-KEYER-2: keyer.configure did not reopen the camera "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (CTRL-V1, MGR-2, MAC-V4, CTRL-4; cluster "Resume/unlock hook
+  // sends camera.reopen"); inverted by the fix package: camera.reopen asks
+  // the backend to reopen although the program camera delivers fresh
+  // frames, and when the plan changed since the camera was opened the fresh
+  // session is closed and opened again.
+  {
+    SyntheticCameraSource pinCamera(twoCameras(std::vector<uint32_t>{30u}));
+    DirectRpc rpc(pinCamera, uhdPortraitOptions);
+    (void)rpc("{\"id\":\"s15\",\"method\":\"camera.start\",\"camera_index\":0}");
+    // Keying on lowers the camera to 1080p, keying off leaves it there.
+    (void)rpc("{\"id\":\"s16\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    (void)rpc("{\"id\":\"s17\",\"method\":\"keyer.configure\",\"enabled\":false}");
+    const auto streams = pinCamera.openCameraStatus();
+    if (streams.size() != 1u || streams[0].frames == 0u || streams[0].lastFrameAgeMs < 0 ||
+        streams[0].lastFrameAgeMs >= 1000) {
+      fail("pin CTRL-V1: the program camera did not deliver fresh frames");
+    }
+    const auto before = pinCamera.counters();
+    const std::string reopened =
+        rpc("{\"id\":\"s18\",\"method\":\"camera.reopen\"}");
+    const auto after = pinCamera.counters();
+    if (!contains(reopened, "\"reopened\":true") ||
+        after.reopenCalls != before.reopenCalls + 1 ||
+        sessions(after.closes, "camera-a-key") != sessions(before.closes, "camera-a-key") + 1 ||
+        sessions(after.opens, "camera-a-key") != sessions(before.opens, "camera-a-key") + 1 ||
+        after.lastOpenWidth != 3840u) {
+      fail("pin CTRL-V1: camera.reopen left a fresh camera alone "
+           "(the fix package inverts this check)");
+    }
+    // At an unchanged plan the backend is asked all the same (the macOS
+    // rules keep the session; the Windows backend reopens the program camera
+    // on every call, which only a device run shows).
+    (void)rpc("{\"id\":\"s19\",\"method\":\"camera.reopen\"}");
+    if (pinCamera.counters().reopenCalls != after.reopenCalls + 1) {
+      fail("pin CTRL-V1: camera.reopen did not reach the backend for a fresh camera "
+           "(the fix package inverts this check)");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }
