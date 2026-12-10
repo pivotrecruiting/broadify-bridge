@@ -201,15 +201,22 @@ meeting-helper.exe --camera-lab --event-log %USERPROFILE%\broadify-messungen\kam
 
 `--event-log` schreibt dieselben Zeilen in eine Datei; der Ordner muss schon existieren.
 `--width`, `--height` und `--fps` setzen
-das Format beim Oeffnen (Standard 1920x1080 bei 30 fps).
+das Format beim Oeffnen (Standard 1920x1080 bei 30 fps). Mit `--synthetic-cameras` laeuft das
+Labor auf den Test-Kameras, ohne Formatwechsel, zweiten Leser und Benachrichtigungen; es oeffnet
+dann kein Geraet:
+
+```bash
+printf '\nn\n\n' | apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper.app/Contents/MacOS/BroadifyMeetingHelper \
+  --camera-lab --synthetic-cameras
+```
 
 | Schritt | Zeilen | Was sie zeigen |
 | --- | --- | --- |
 | Start | `start` | Format, ob Formatwechsel und zweiter Leser auf dieser Plattform gehen. Erst Enter oeffnet etwas |
-| Geraeteliste | `devices` (Runde 0, 1, ...), `devices_compare` | stable keys und Reihenfolge. Nach jedem Umstecken (gleicher oder anderer Port, iPhone dazu) Enter fuer eine neue Runde, verglichen mit Runde 0; `n` und Enter geht weiter |
-| Erstes Bild | `first_frame` (drei je Kamera), `first_frame_summary` | Dauer von `start()` (`open_ms`), Zeit bis zum ersten Bild (`first_frame_ms`, Grenze 10 s), gemeldetes Format |
-| Formatwechsel (macOS) | `format_change` je Wechsel | in der laufenden Sitzung: 1080p mit 25, 50, 60 und 30 fps, dann 4K und zurueck. Groesste Luecke (`max_gap_ms`), normale Luecke davor (`baseline_gap_ms`), Zeit bis zum Bild in der neuen Groesse, Dauer des Aufrufs |
-| Zweiter Leser (Windows) | `second_reader` | HRESULTs von Quelle, Leser und erstem Lesen des zweiten Lesers; was der erste Leser waehrenddessen und danach lieferte |
+| Geraeteliste | `devices` (Runde 0, 1, ...), `devices_compare` | stable keys und Reihenfolge. Nach jedem Umstecken (gleicher oder anderer Port, iPhone dazu) Enter fuer eine neue Runde, verglichen mit Runde 0; `n` und Enter listet ein letztes Mal und geht weiter. Gemessen werden die Kameras dieser letzten Runde |
+| Erstes Bild | `first_frame` (drei je Kamera), `first_frame_summary` | Dauer von `start()` (`open_ms`), Zeit bis zum ersten Bild (`first_frame_ms`, Grenze 10 s), gemeldetes Format. `not listed`: die Kamera fehlt inzwischen in der Liste |
+| Formatwechsel (macOS) | `format_change` je Wechsel | in der laufenden Sitzung: 1080p mit 25, 50, 60 und 30 fps, dann 4K und zurueck. Groesste Luecke (`max_gap_ms`), normale Luecke davor (`baseline_gap_ms`), Zeit bis zum ersten Bild in der neuen Groesse (`first_new_size_ms`, `null` ohne Groessenwechsel), Dauer des Aufrufs. Gelesen wird mindestens 3 s, laenger solange der Aufruf laeuft oder eine Luecke offen ist, hoechstens 10 s; eine dann noch offene Luecke steht in `open_gap_ms` (untere Grenze). `sessions_opened` / `sessions_closed`: hat das Backend die Kamera dabei neu geoeffnet, ist die Luecke kein Wechsel in der Sitzung |
+| Zweiter Leser (Windows) | `second_reader` | HRESULTs von Quelle, Leser und erstem Lesen des zweiten Lesers; was der erste Leser waehrenddessen und danach lieferte; Sitzungen auf und zu |
 | Beobachtung | `observe` (Benachrichtigungen, Luecken ueber 250 ms), `observe_summary` | alle Kameras offen. Deckel zu, Sperre, Aufwachen, dann Enter. Je Kamera: groesste Luecke, Zeit bis zum ersten Bild nach der letzten Benachrichtigung, Sitzungen auf und zu |
 
 - Formatwechsel nur unter macOS: Das Labor setzt Format und Bilddauer des Geraets wie das Backend
@@ -220,13 +227,18 @@ das Format beim Oeffnen (Standard 1920x1080 bei 30 fps).
 - Benachrichtigungen nur unter macOS: Schlaf, Aufwachen, Bildschirm aus und an, Sitzungswechsel,
   Sperre, Fehler, Unterbrechung, Start und Stopp jeder Capture-Sitzung, Kameras an und ab. Unter
   Windows stehen nur die eigenen Fehlerzeilen des Backends (`camera_capture_error`) dazwischen.
+- Das Labor oeffnet jede Kamera ueber ihren stable key: die Position kommt aus einer frischen
+  Liste, und wo das Backend die laufende Kamera nennt (macOS), wird sie geprueft
+  (`another camera streams: ...`). Die Beobachtung oeffnet die Kameras an ihren Positionen von
+  jetzt.
 - Das Backend arbeitet wie im Meeting. macOS oeffnet eine Kamera nach einem Laufzeitfehler selbst
-  wieder; das zeigen `sessions_opened` und `sessions_closed`. Die Bildstand-Wiederherstellung der
-  Programmschleife laeuft im Labor nicht.
+  wieder; das zeigen `sessions_opened` und `sessions_closed` bei Formatwechsel, zweitem Leser und
+  Beobachtung. Die Bildstand-Wiederherstellung der Programmschleife laeuft im Labor nicht.
 - Die Zeilen enthalten Geraetenamen und Geraete-IDs. Sie bleiben auf dem Rechner und kommen nie
   ins Repository.
-- Stand: Das Labor ist nie an einem Geraet gelaufen. Die Logik laeuft in ctest
-  (`camera_lab_test`) auf der Test-Kamera; die Windows-Datei kompiliert nur die CI.
+- Stand: Das Labor ist nie an einem Geraet gelaufen, nur einmal mit `--synthetic-cameras`. Die
+  Logik laeuft in ctest (`camera_lab_test`) auf der Test-Kamera; die Windows-Datei kompiliert nur
+  die CI.
 
 ### Messskript Kontinuitaet
 

@@ -61,8 +61,9 @@ Jede Regel wird durch Zaehler und Tests belegt, nicht durch Eindruck.
    Sitzung, zweiter Leser, Schlaf und Aufwachen). Nur nach dem Go des Owners, mit geschlossener
    installierter App. Die Ergebnisse liegen ausserhalb des Repositorys.
 4. **Vertrag.** `docs/bridge/features/meeting-continuity-contract.md` nennt je Ausloeser die
-   erlaubten Zaehler-Deltas, den Beleg (CI echter Code, CI nur Test-Kamera, nur Geraet), den Test
-   und den Stand heute. Jeder PR einer Stufe aktualisiert den Stand. Ein PR, der eine Zeile
+   erlaubten Zaehler-Deltas, den Beleg (CI echter Code, CI nur Test-Kamera, nur Geraet; "kein
+   Beleg", wo es nur Code-Lesen gibt), den Test und den Stand heute. Eine Zeile ohne Test oder
+   Messung ist ungeprueft. Jeder PR einer Stufe aktualisiert den Stand. Ein PR, der eine Zeile
    verschlechtert, wird nicht gemergt.
 
 ## Alternativen
