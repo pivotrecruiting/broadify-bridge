@@ -105,7 +105,8 @@ Local commits only; nothing is pushed.
     through `setProgramCamera`; that writer goes with the auto-director in stage 9c.) The reopen worker
     enumerates without touching it (`enumerateCameras(false)`), reports failures through the sticky error only
     and no longer clears `lastError_` on success; the program loop's `recoverCamera` no longer writes it.
-    So a failed `start(A)` answers with A's own error, and the sticky error it sets is A's.
+    So a failed `start(A)` answers with A's own error even while a reopen attempt of another camera runs, and
+    the sticky error it sets is A's (with the auto-director on, a cut in between can still clear it).
     Sticky semantics unchanged (set by a failed open or attempt, cleared by a successful (re)open or stop).
     No new lock. Compiled only; no pure seam exists for the backend's threads.
   - Size of a job that survives a re-plan: chosen fix is to retarget, not a comment. `beginCameraSet` gives
