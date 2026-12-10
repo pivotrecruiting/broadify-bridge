@@ -7,6 +7,9 @@ have to run on every pull request into `dev`. Today `.github/workflows/pgm-windo
 compiled by a release build. The later stages change the Windows camera backend, which cannot be compiled on the
 development machine; this workflow is their only compile before a device session.
 
+Review round: pin that no job or step drops out of pull request runs unnoticed, and say plainly what a pull request
+run does not compile and when no run starts at all.
+
 Local commits only; nothing is pushed. No source change, `release.yml` and `test-release.yml` stay untouched.
 
 ## Context
@@ -38,24 +41,29 @@ Local commits only; nothing is pushed. No source change, `release.yml` and `test
    No job gets an `if`. One step does: the upload of the unsigned `pgm-helper.exe` is skipped for pull requests
    (the run only reports; code from a fork must not end up as a downloadable helper of this repository; a manual
    run on the branch still provides the exe).
-4. **Contract test.** `scripts/pgm-helper-windows-contract.test.cjs` pins the trigger, the shared path list, the
-   concurrency group, "no secrets, no `pull_request_target`, hosted runners only" and the upload condition.
-   `scripts/pgm-helper-windows-release-contract.test.cjs` finds the path list by its anchored key.
+4. **Contract test.** `scripts/pgm-helper-windows-contract.test.cjs` pins the trigger (nothing narrows it: no
+   `types`, no ignore list), the shared path list, the concurrency group, "no secrets, no `pull_request_target`,
+   hosted runners only" and the upload condition. It also pins that nothing but that upload asks for the event, the
+   ref or the branches, as an expression or from the environment: a job or step that is left out of pull request
+   runs has to be named in the test. `scripts/pgm-helper-windows-release-contract.test.cjs` finds the path list by
+   its anchored key.
 5. **Docs.** `docs/bridge/features/pgm-live-preview-windows.md`: triggers, what holds for pull request runs, where
-   the unsigned exe comes from.
+   the unsigned exe comes from, which native code no pull request job compiles, and that a pull request with a merge
+   conflict gets no run.
 
 ## Acceptance criteria
 1. The workflow parses as YAML; the parsed `on.pull_request` is `{branches: [dev], paths: <the 34 entries of
    on.push.paths>}`; `on.push`, `on.workflow_dispatch`, `permissions`, `concurrency`, `defaults`, `env` and every job
    are identical to the base commit except for the `if` of the upload step.
-2. `npm run test:release-contracts` passes; the new test fails on the base workflow.
+2. `npm run test:release-contracts` passes; the new test fails on the base workflow, and it fails when a job or
+   step gets an event condition or the trigger gets a further filter.
 3. No expression in the workflow reads `secrets.`, no job uses a runner other than `windows-2022` / `macos-15`.
 4. `release.yml`, `test-release.yml` and all sources are unchanged.
 5. `npm run lint`, `npm run build:protocol`, `npm run build:bridge`, `npm run test:jest` and the native ctest of the
    meeting helper pass as on the base commit.
 
 ## Review
-- Round: 1/3
+- Round: 2/3
 - Verdict: PASS (all criteria met; checks below run on the development machine, outputs recorded)
 - Must-fix (open): none
 - Notes (non-blocking):
@@ -65,6 +73,16 @@ Local commits only; nothing is pushed. No source change, `release.yml` and `test
   - If a job of this workflow ever becomes a required status check, the path filter has to go first: a pull request
     that touches none of the paths never reports the check.
   - A pull request from a `feature/pgm-win-*` branch gets two runs (push and pull request).
+  - Not every native component is compiled for a pull request. No job builds the Windows virtual camera DLL
+    (`vcam-helper/windows`: `media_source.cpp`, `media_stream.cpp`, `raw_frame_client.cpp`, `dllmain.cpp`; only
+    `shm_frame_reader.cpp` and `vcam_log.cpp` are compiled, by a test of the meeting helper), the display helper, the
+    ATEM USB helper, the DeckLink helper, the FrameBus addon, the macOS camera extension or the PGM helper on macOS.
+    The release build (`dist:win`, `dist:mac:arm64`) is their first compile. A pull request that breaks only
+    `media_source.cpp` starts a run (its path matches) and still ends green.
+  - A pull request with a merge conflict gets no run and no check, which looks like "no path matched". Merge `dev`
+    into the branch or start the workflow by hand on the branch
+    (`gh workflow run pgm-windows-native.yml --ref <branch>`); the manual run tests the branch head, not the merge
+    result.
 - Handoff to human (if any): the workflow has not run on the hosted service in this form (nothing is pushed). The
   first pull request that touches one of the paths shows whether the alias in the trigger is accepted and how long
   the cold caches take.
@@ -76,4 +94,7 @@ Local commits only; nothing is pushed. No source change, `release.yml` and `test
 - [ ] Browser-verified (if UI-affecting): n/a
 - [x] Before/after: with the base workflow the new contract test fails ("The input did not match ...
   paths: &trigger_paths"); with the change it passes. js-yaml: `on.pull_request` = `{branches: [dev], paths: 34
-  entries equal to on.push.paths}`, everything else equal to the base commit except the `if` of the upload step
+  entries equal to on.push.paths}`, everything else equal to the base commit except the `if` of the upload step.
+  Ten in-memory mutants of the workflow (event condition on a job, on a step, through `github.event`,
+  `github.head_ref`, `github.ref` and `GITHUB_EVENT_NAME`; `types` and `paths-ignore` on the trigger; upload without
+  its condition) each turn the contract test red; eight of them passed before the review round
