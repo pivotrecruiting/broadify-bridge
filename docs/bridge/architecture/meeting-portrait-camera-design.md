@@ -202,8 +202,9 @@ Geprüft in dieser Reihenfolge, der erste zutreffende gilt:
 ### 3.4 Freischaltung und Host-Tor
 
 - Fähigkeit `camera_uhd_portrait?: { fps: number[] }` (v1 `[25, 30]`), nur unter macOS, nur wenn `isMeetingUhdHost`
-  (Apple Silicon, ≥ 16 GB) und bis zum Gerätetest nur mit `BRIDGE_MEETING_UHD=1` (derselbe Schalter wie das
-  4K-Programm, ein Gerätetest für beide 4K-Kamerawege). Fehlt sonst. Setzt `program_portrait` voraus.
+  (Apple Silicon, ≥ 16 GB): dasselbe Tor wie das 4K-Programm (bis zur Freigabe am 2026-12-09 zusätzlich dessen
+  Schalter `BRIDGE_MEETING_UHD=1`; ein Gerätetest für beide 4K-Kamerawege, noch offen). Fehlt sonst. Setzt
+  `program_portrait` voraus.
 - Helper-Option `--camera-uhd-portrait-max-fps <n>` (`common/options.{h,cpp}`), von der Bridge auf das Maximum von
   `camera_uhd_portrait.fps` gesetzt, sonst nicht übergeben (= aus). Der Helper erfährt so nicht die Gründe des Tors,
   nur ob und bis wohin; `upscale_reason: "host"` heißt „Option fehlt" und deckt alle Tor-Gründe ab.
@@ -442,7 +443,7 @@ Helper (nativ, `apps/bridge/native/meeting-helper`):
 | nur Bildrate | Flag, 1920×1080@60 an 1920×1080@50 → Erfolg | Erfolg (Gegenprobe) |
 | ohne Engine | Flag, Engine gestoppt → Erfolg | Erfolg (Gegenprobe) |
 | Ebenen folgen der Engine | `meeting-command-handler.test.ts`: Engine 3840×2160@30, `meeting_graphics_configure_outputs` 1920×1080@30 → Ebenen 3840×2160@30, `data` sagt es | 1920×1080 |
-| Fähigkeiten | `meeting-capabilities.test.ts`: `graphics_format_guard` überall; `camera_rotation` nur darwin; `camera_uhd_portrait` nur darwin + Host + Schalter | Felder fehlen |
+| Fähigkeiten | `meeting-capabilities.test.ts`: `graphics_format_guard` überall; `camera_rotation` nur darwin; `camera_uhd_portrait` nur darwin + Host (bis zur Freigabe am 2026-12-09 auch Schalter) | Felder fehlen |
 | Plan | `camera_capture_plan_test.cpp`: Tabelle 3.1 und jeder Grund aus 3.2 (u. a. 1080×1920@30, `uhd_fps [25,30]` → 3840×2160; @60 → 1920×1080 `camera_fps`; `[]` → `camera_size`; ohne Option → `host`; Keying → `keyer`; Drehung 90 → 1920×1080 ohne Grund; Querformat → Programmgröße) | Funktion fehlt |
 | Plan im Helper | `control_server_test.cpp` mit Stub-Kamera (meldet `uhdFps [30]`): `camera.start` bei 1080×1920@30 und Option 30 fordert 3840×2160 an | fordert 1920×1080 an |
 | Keying senkt die Kamera | `control_server_test.cpp`: Stub läuft in 4K, `keyer.configure enabled:true` → `camera.reopen` mit 1920×1080 vor dem Einschalten, `camera_reopened: true` | kein Neuöffnen |
@@ -453,7 +454,7 @@ Helper (nativ, `apps/bridge/native/meeting-helper`):
 | Passung | `program_geometry_test.cpp`: Hochkant in Querformat → contain 0,5625, x 656,25; Querformat in Hochformat → cover 1,778; gleiche Seiten → 1,0; Faktoren aus 6 | Funktion fehlt; Plan-Test: heute cover für Hochkant-Bild |
 | Skalierer | `metal_camera_scaler_test.mm`: Faktor 1 identisch zum heutigen Weg; Faktor 1,78 gleich einer CPU-Referenz (Catmull-Rom) bis 1/255; Schalter `bilinear` gibt das heutige Bild | bilinear |
 | Speicher der Drehung | `meeting-camera-rotation-store.test.ts`: Laden/Speichern, 0 entfernt, 32 Einträge, kaputte Datei → leer | – |
-| Drehung einspielen | `meeting-helper-manager.test.ts`: Start mit gespeicherter Drehung ruft `camera.rotation.set` vor `running`; Absturz-Neustart ebenso; Option `--camera-uhd-portrait-max-fps 30` nur mit Schalter + Host | fehlt |
+| Drehung einspielen | `meeting-helper-manager.test.ts`: Start mit gespeicherter Drehung ruft `camera.rotation.set` vor `running`; Absturz-Neustart ebenso; Option `--camera-uhd-portrait-max-fps 30` nur mit Host (bis zur Freigabe am 2026-12-09 auch Schalter) | fehlt |
 | Befehl | `relay-command-allowlist.test.ts`, `relay-command-policy.test.ts`, Handler: `meeting_camera_rotation_set` strikt, ungültige Drehung abgelehnt, ohne Engine `applied: false` | Befehl fehlt |
 
 Befehle: `npm run lint`, `npm run test:jest`, `npm run build:protocol`, `npm run build:bridge`,
@@ -461,8 +462,9 @@ Befehle: `npm run lint`, `npm run test:jest`, `npm run build:protocol`, `npm run
 
 ## 9. Gerätetest (erst nach Go des Auftraggebers)
 
-Voraussetzungen wie im 4K-Entwurf (Abschnitt 8): Zeitfenster, RC-App geschlossen, eigene Bridge-Identität, für C mit
-`BRIDGE_MEETING_UHD=1`. Kamera-Projekt-Bildrate gleich Programm-Bildrate (50 zu 50), sonst Doppelbilder.
+Voraussetzungen wie im 4K-Entwurf (Abschnitt 8): Zeitfenster, RC-App geschlossen, eigene Bridge-Identität (für C ist
+seit der Freigabe am 2026-12-09 kein Schalter mehr nötig). Kamera-Projekt-Bildrate gleich Programm-Bildrate (50 zu
+50), sonst Doppelbilder.
 
 | Teil | Aufbau | Auftraggeber tut | Wir messen |
 |---|---|---|---|

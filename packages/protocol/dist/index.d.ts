@@ -584,8 +584,8 @@ export type MeetingCapabilitiesT = {
      * camera delivers 4K at the program frame rate (`meeting_camera_list`
      * `uhd_fps`), the rate is one of `fps` and keying is off; the 9:16 strip is
      * then reduced instead of enlarged. macOS on Apple Silicon with at least
-     * 16 GB, released with `program_formats.uhd` (BRIDGE_MEETING_UHD=1) until
-     * the device test; absent elsewhere and on older bridges. v1 `fps` [25, 30].
+     * 16 GB, the same gate as `program_formats.uhd`; absent elsewhere and on
+     * older bridges. v1 `fps` [25, 30].
      */
     camera_uhd_portrait?: {
         fps: number[];

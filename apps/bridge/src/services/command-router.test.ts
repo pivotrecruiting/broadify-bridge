@@ -1,4 +1,5 @@
 import { commandRouter } from "./command-router.js";
+import { currentMeetingHost, isMeetingUhdHost } from "./meeting/meeting-capabilities.js";
 import type { RelayCommand } from "./relay-command-allowlist.js";
 import { StreamDeckManager } from "./streamdeck/stream-deck-manager.js";
 import { VirtualStreamDeck } from "./streamdeck/virtual-stream-deck.js";
@@ -271,6 +272,10 @@ describe("command-router", () => {
         win32: ["h264"],
       };
       const fps = process.platform === "darwin" ? [25, 30, 50, 60] : [25, 30];
+      // 4K (ADR-0010 addendum, released 2026-12-09): `uhd` and the 4K
+      // portrait capture on an Apple Silicon Mac with at least 16 GB, so
+      // they depend on the machine running the test.
+      const uhdHost = process.platform === "darwin" && isMeetingUhdHost(currentMeetingHost());
       expect(result.data).toMatchObject({
         capabilities: expect.objectContaining({
           meeting: {
@@ -281,9 +286,9 @@ describe("command-router", () => {
               max_height: 1080,
               fps,
               keyer_max_fps: 30,
-              // 4K (ADR-0010 addendum): reported on every platform; uhd only
-              // with BRIDGE_MEETING_UHD=1, which the test environment lacks.
+              // Reported on every platform.
               keyer_max_height: 1080,
+              ...(uhdHost ? { uhd: { width: 3840, height: 2160, fps: [25, 30] } } : {}),
             },
             recording_probe: "done",
             recording: {
@@ -299,8 +304,9 @@ describe("command-router", () => {
             recording_upload: false,
             graphics_format_guard: true,
             // Camera rotation is macOS only in v1; the 4K portrait capture
-            // needs BRIDGE_MEETING_UHD=1 like the 4K program.
+            // has the gate of the 4K program.
             ...(process.platform === "darwin" ? { camera_rotation: true } : {}),
+            ...(uhdHost ? { camera_uhd_portrait: { fps: [25, 30] } } : {}),
           },
         }),
       });
