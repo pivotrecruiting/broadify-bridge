@@ -106,6 +106,7 @@ set(MEETING_HELPER_SOURCES
   src/keyer/modnet_keyer.cpp
   src/keyer/openvino_keyer.cpp
   src/keyer/ort_session_options_policy.cpp
+  src/lab/camera_lab.cpp
   src/main.cpp
   src/pipeline/compositor_input_selection.cpp
   src/pipeline/frame_pipeline.cpp
@@ -504,6 +505,13 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/camera_synthetic_test.cpp
     src/capture/camera_synthetic.cpp
   )
+  # The camera lab's measuring and reporting (--camera-lab) on the
+  # synthetic camera; the device probes are not linked.
+  add_executable(camera_lab_test
+    tests/camera_lab_test.cpp
+    src/lab/camera_lab.cpp
+    src/capture/camera_synthetic.cpp
+  )
   # Continuity counters of state.get: capture sessions per device and the
   # age of the program's camera picture (header-only).
   add_executable(continuity_counters_test
@@ -709,6 +717,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_set_plan_test
     camera_warm_switch_test
     camera_synthetic_test
+    camera_lab_test
     continuity_counters_test
     latest_frame_slot_test
     guarded_frame_slot_test
@@ -799,13 +808,13 @@ if(MEETING_HELPER_BUILD_TESTS)
   # The real program loop (runFramePipeline) on a thread with the synthetic
   # camera, driven through handleRpc: the helper's sources without main.cpp
   # and without anything that reaches a device (the camera and screen capture
-  # backends, src/recorder, src/live with the program stream, src/macos), the
-  # recorder and stream stubs in their place. Built without the ONNX
+  # backends, src/recorder, src/live with the program stream, src/macos,
+  # src/lab), the recorder and stream stubs in their place. Built without the ONNX
   # Runtime/OpenVINO defines like matting_backend_test; the CPU compositor is
   # forced so the run is the same with and without a GPU.
   set(FRAME_PIPELINE_LOOP_TEST_SOURCES ${MEETING_HELPER_SOURCES})
   list(FILTER FRAME_PIPELINE_LOOP_TEST_SOURCES EXCLUDE REGEX
-    "^src/(main\\.cpp|live/|macos/|recorder/|capture/(avfoundation_capture_format|camera_(avfoundation|mediafoundation|stub)|screen_capture_(sck|wgc))\\.)"
+    "^src/(main\\.cpp|lab/|live/|macos/|recorder/|capture/(avfoundation_capture_format|camera_(avfoundation|mediafoundation|stub)|screen_capture_(sck|wgc))\\.)"
   )
   list(APPEND FRAME_PIPELINE_LOOP_TEST_SOURCES
     tests/frame_pipeline_loop_test.cpp
