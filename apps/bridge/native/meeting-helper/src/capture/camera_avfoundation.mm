@@ -599,8 +599,8 @@ class AvFoundationCameraSource final : public CameraSource {
   // whose size or device changed is closed first and opened again. New
   // sessions start in parallel, so the call takes as long as the slowest
   // camera, not the sum. A camera set (startSet) ends the reopen jobs of the
-  // present devices it does not ask for; a re-plan (reopen) ends none
-  // (CameraReopenJobs::beginCameraSet).
+  // present devices it does not ask for; a re-plan (reopen) ends none. The
+  // jobs that stay open at this call's size (CameraReopenJobs::beginCameraSet).
   bool openCameraSet(const std::vector<int> &cameraIndices, uint32_t width,
                      uint32_t height, uint32_t fps, CameraSetCall call) {
     @autoreleasepool {
@@ -642,7 +642,7 @@ class AvFoundationCameraSource final : public CameraSource {
         for (const CameraInfo &camera : cameras) {
           presentIds.push_back(camera.cameraId);
         }
-        reopenJobs_.beginCameraSet(call, requestedIds, presentIds);
+        reopenJobs_.beginCameraSet(call, requestedIds, presentIds, width, height, fps);
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -746,7 +746,7 @@ class AvFoundationCameraSource final : public CameraSource {
   // no-op when nothing changed. Program camera first so it stays the
   // program. The set is read after a running reopen attempt ended, so a
   // camera it just brought back stays; a camera whose attempt failed has no
-  // session to re-plan and keeps its job.
+  // session to re-plan and keeps its job, which now opens at the new size.
   bool reopen(uint32_t width, uint32_t height, uint32_t fps) override {
     const ControlOpen control(*this, {{}, /*wholeSet=*/true});
     std::vector<int> indices;

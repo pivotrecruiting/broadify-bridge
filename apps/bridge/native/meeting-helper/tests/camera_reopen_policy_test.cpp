@@ -158,7 +158,8 @@ bool testReopenJobs() {
   // (keyer.configure, camera.rotation.set, recapture) asks only for the
   // cameras that have a session: it ends no job, so a present camera whose
   // attempt failed (no session) keeps its next attempt, and so does an
-  // unplugged one. A set ends the job of a present device it drops.
+  // unplugged one. A set ends the job of a present device it drops. Every
+  // job that stays opens at the call's size.
   {
     CameraReopenJobs calls;
     for (const char *cameraId : {"cam-b", "cam-unplugged"}) {
@@ -168,12 +169,16 @@ bool testReopenJobs() {
       job.fps = 30u;
       calls.schedule(job, t0);
     }
-    calls.beginCameraSet(CameraSetCall::Replan, {"cam-a"}, {"cam-a", "cam-b"});
+    calls.beginCameraSet(CameraSetCall::Replan, {"cam-a"}, {"cam-a", "cam-b"}, 1920u, 1080u,
+                         30u);
     ok &= expect(calls.has("cam-b") && calls.has("cam-unplugged"),
                  "a re-plan ends no job, also not one of a failed present camera");
     std::vector<std::string> attempted;
     for (const auto at : {t0 + milliseconds(500), t0 + milliseconds(500)}) {
       const auto job = calls.takeDue(at);
+      ok &= expect(job.has_value() && job->width == 1920u && job->height == 1080u &&
+                       job->fps == 30u,
+                   "a job that stays after a re-plan opens at the re-plan's size");
       if (job.has_value()) {
         attempted.push_back(job->cameraId);
       }
@@ -181,9 +186,13 @@ bool testReopenJobs() {
     }
     ok &= expect(lists(attempted, "cam-b") && lists(attempted, "cam-unplugged"),
                  "both jobs are attempted after the re-plan");
-    calls.beginCameraSet(CameraSetCall::Set, {"cam-a"}, {"cam-a", "cam-b"});
+    calls.beginCameraSet(CameraSetCall::Set, {"cam-a"}, {"cam-a", "cam-b"}, 1280u, 720u, 25u);
     ok &= expect(!calls.has("cam-b") && calls.has("cam-unplugged"),
                  "a set ends the job of a present device it drops, not of an unplugged one");
+    const auto kept = calls.takeDue(t0 + seconds(10));
+    ok &= expect(kept.has_value() && kept->cameraId == "cam-unplugged" && kept->width == 1280u &&
+                     kept->height == 720u && kept->fps == 25u,
+                 "a job that stays after a set opens at the set's size");
   }
 
   // A camera that delivered after its job was scheduled is not reopened.

@@ -102,7 +102,8 @@ struct CameraControlHold {
 // - A control call that commits a session for a device ends its job. A
 //   camera set ends the jobs of the present devices it does not ask for; an
 //   absent (unplugged) device keeps its job, since no set can name it. A
-//   re-plan of the open cameras in another size ends no job.
+//   re-plan of the open cameras in another size ends no job. Every job that
+//   stays opens at the size of the last set or re-plan.
 // - A failed attempt always leaves its job with the next backoff, so a camera
 //   under recovery is never left without a pending job.
 // - While a device has a job or a control call opens it, an open of it is
@@ -208,14 +209,23 @@ class CameraReopenJobs {
   void end(const std::string &cameraId) { jobs_.erase(cameraId); }
 
   // A camera set or a re-plan (`call`) opens `requested` out of the
-  // `present` devices. A set ends the jobs of the present devices it does
-  // not ask for (endUnrequested). A re-plan ends none: it asks only for the
-  // cameras that have a session, and a camera whose attempt failed has none,
-  // so it would lose its next attempt.
+  // `present` devices at width x height @ fps. A set ends the jobs of the
+  // present devices it does not ask for (endUnrequested). A re-plan ends
+  // none: it asks only for the cameras that have a session, and a camera
+  // whose attempt failed has none, so it would lose its next attempt. Every
+  // job that stays takes the call's size: a recovering camera comes back at
+  // the size of the set (e.g. 1080p once keying is on), its format chosen
+  // when the attempt opens it.
   void beginCameraSet(CameraSetCall call, const std::vector<std::string> &requested,
-                      const std::vector<std::string> &present) {
+                      const std::vector<std::string> &present, uint32_t width,
+                      uint32_t height, uint32_t fps) {
     if (call == CameraSetCall::Set) {
       endUnrequested(requested, present);
+    }
+    for (auto &job : jobs_) {
+      job.second.width = width;
+      job.second.height = height;
+      job.second.fps = fps;
     }
   }
 
