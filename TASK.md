@@ -36,7 +36,8 @@ Local commits only; nothing is pushed.
 2. **Program counters** `state/continuity_counters.h` in `MeetingState`: `ProgramCameraAgeMeter` (one writer, the
    loop; `current_ms` at the read, maxima and sum as of the last tick; 10 one-second buckets for the 10 s
    maximum), raw-stream connects (`VcamClientCounter`), ticks without a camera picture. `MeetingState::cameraWanted`
-   is latched by the loop when a camera runs and cleared by `camera.stop`.
+   is latched by the loop when a camera runs and cleared when `camera.stop` begins; `MeetingState::cameraStopping`
+   keeps the loop from latching it again while the backend blocks in its stop.
 3. **state.get** gets `continuity`, built before the state lock.
 4. **Status dedupe**: `frames`, `last_frame_age_ms`, `helper_events`, `continuity` are volatile keys. The 6 s floor
    stays (web: `lib/meeting/meeting-status-liveness.ts`).
@@ -55,7 +56,8 @@ Local commits only; nothing is pushed.
 3. `frame_pipeline_loop_test`: after the stall the picture age, maxima and held time are above 3 s; a reopen of the
    stalled camera gives a new token while age and held time grow on; a cut to a delivering camera leaves held time
    and maximum where they were; a backend that drops its cameras counts ticks without a camera picture,
-   `camera.stop` stops that count.
+   `camera.stop` stops that count; a `camera.stop` whose backend takes its lock late and blocks after it stopped
+   running (as macOS and Windows do) counts no tick.
 4. `raw_frame_server_test`: five stream clients are five connects; the disarmed 503 answer is none.
 5. Jest: a realistic macOS poll that differs only in counters is the same projection; a change of the open cameras
    still publishes; polls every 2 s publish exactly every 6 s; the manager counts starts and exits by reason
@@ -65,8 +67,11 @@ Local commits only; nothing is pushed.
    contracts pass. No command, capability or error code changes; old and new web apps behave as today.
 
 ## Review
-- Round: 0/3
+- Round: 1/3
 - Verdict: (pending)
+- Must-fix (resolved, round 1): `ticks_without_camera_layer` rose on every `camera.stop` with a device backend,
+  because `cameraWanted` was cleared only after the blocking backend stop. Now cleared before it, and
+  `cameraStopping` closes the window in which the loop could latch it again before the backend stops running.
 - Must-fix (open):
 - Notes (non-blocking):
 - Handoff to human (if any):

@@ -167,7 +167,8 @@ Geprueft: Programmbild nach `open_set` und nach einem Schnitt, die Speicher-Rege
 Leser, ein Formatwechsel der Programmkamera mitten im Strom (andere Bildgroesse, das
 Programm zeigt die neuen Bilder), der Haenger von Programm- und PiP-Kamera und die
 Kontinuitaets-Zaehler von `state.get` (Bildalter ueber Haenger, Neuoeffnen und Schnitt,
-Takte ohne Kamerabild; siehe `meeting-status-contract.md`).
+Takte ohne Kamerabild, keine Takte waehrend eines blockierenden `camera.stop`; siehe
+`meeting-status-contract.md`).
 
 ### Festgehaltene Fehler (heutiges Verhalten)
 
