@@ -116,6 +116,9 @@ struct MeetingState {
   // the program loop only, cleared by the camera's next frame or when no
   // camera runs. state.get: camera_stalled.
   bool cameraStalled = false;
+  // When a control call last opened the program camera: camera.start judges
+  // its stall only from kCameraStallWindow on.
+  std::chrono::steady_clock::time_point programCameraOpenedAt{};
   int activeCameraIndex = -1;
   // Conference: a second open camera drawn as picture-in-picture (-1 = off).
   int pipCameraIndex = -1;

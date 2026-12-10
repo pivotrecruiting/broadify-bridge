@@ -1745,6 +1745,41 @@ int main() {
     }
   }
 
+  // camera.start restarts a stalled program camera (the program loop's
+  // flag, kept until a frame comes). A camera.start right after that
+  // restart, before the new session's first frame, does not restart it
+  // again; one stall window later it does.
+  {
+    SyntheticCameraSource stallCamera(twoCameras());
+    DirectRpc rpc(stallCamera, landscapeOptions);
+    setDelivering(stallCamera, "camera-a-key", false);
+    const std::string start =
+        "{\"id\":\"s20\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}";
+    (void)rpc(start);
+    const auto opensOfA = [&stallCamera] {
+      return sessions(stallCamera.counters().opens, "camera-a-key");
+    };
+    // The loop's flag, and an open older than one stall window.
+    const auto stalledSince = [&rpc](std::chrono::milliseconds openedAgo) {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().cameraStalled = true;
+      rpc.state().programCameraOpenedAt = std::chrono::steady_clock::now() - openedAgo;
+    };
+    const int opensBefore = opensOfA();
+    stalledSince(std::chrono::milliseconds(2000));
+    const std::string restarted = rpc(start);
+    const std::string repeated = rpc(start);
+    if (!contains(restarted, "\"reopened\":true") || !contains(repeated, "\"reopened\":false") ||
+        opensOfA() != opensBefore + 1) {
+      std::cerr << restarted << "\n" << repeated << std::endl;
+      fail("a camera.start right after the restart of a stalled camera restarted it again");
+    }
+    stalledSince(std::chrono::milliseconds(1500));
+    if (!contains(rpc(start), "\"reopened\":true") || opensOfA() != opensBefore + 2) {
+      fail("a camera still stalled one window after its restart was not restarted");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }

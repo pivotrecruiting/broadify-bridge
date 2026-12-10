@@ -339,10 +339,13 @@ CameraCapturePlan planProgramCamera(MeetingState &state, const Options &options,
   return planCameraCapture(input);
 }
 
+// A control call opened the program camera with `plan` (camera.start,
+// camera.select, camera.open_set, a re-plan): the plan and when.
 void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &plan) {
   std::lock_guard<std::mutex> lock(state.mutex);
   state.programCameraPlanned = true;
   state.programCameraPlan = plan;
+  state.programCameraOpenedAt = std::chrono::steady_clock::now();
 }
 
 // The reason each camera of an open set gives on its own (its own plan), for
@@ -997,10 +1000,14 @@ std::string handleRpc(const std::string &line,
     }
     // A stalled program camera (the program loop's flag, set until it
     // delivers a frame again) is opened again: camera.start is the restart.
+    // A camera opened less than one stall window ago is not judged yet: a
+    // restart answers before the new session's first frame, and a repeated
+    // camera.start (other clients' connection flows) must not restart it.
     bool cameraStalled = false;
     {
       std::lock_guard<std::mutex> lock(state.mutex);
-      cameraStalled = state.cameraStalled;
+      const auto openedFor = std::chrono::steady_clock::now() - state.programCameraOpenedAt;
+      cameraStalled = state.cameraStalled && openedFor >= kCameraStallWindow;
     }
     if (!cameraStalled && activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
       // Same camera again: no reopen (connection flows of other clients
