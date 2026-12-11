@@ -45,8 +45,8 @@ adapter. The supervisor keeps the operator's desired config in memory while the
 session is active and only reconnects when that desired config still exists and
 shutdown has not begun.
 
-State machine:
-- `connected -> disconnected|error`: unsolicited drop. Bridge closes the old
+State machine (adapter status as the supervisor sees it):
+- `connected -> disconnected|error`: unsolicited drop. Bridge releases the old
   adapter first, creates a fresh adapter, then reconnects with exponential
   backoff.
 - `connected -> connecting`: passive self-heal window. ATEM IP can recover
@@ -78,6 +78,35 @@ Join semantics:
 `attempt`, `nextRetryAt`, and optional `lastError`. Auto-reconnect failures stay
 on `connecting` plus `reconnect.lastError`; they do not emit `engine_error`.
 
+## Reported status while the supervisor recovers
+
+What the bridge reports is not always what the adapter says. While the
+supervisor owns the recovery, the engine is `connecting`: the bridge is working
+on it and the operator has nothing to do.
+
+- A background attempt (startup restore, session reconnect) that fails: the
+  adapters report `error` before their connect rejects. The bridge reports
+  `connecting` and puts the reason in `error` and `reconnect.lastError`.
+- A session that came up and is lost (`disconnected` or `error` from the
+  adapter): reported as `connecting` with the reason of the loss in `error`,
+  then with `reconnect` once the first retry is scheduled. There is no
+  `disconnected` between two attempts: the supervisor releases the adapter
+  without resetting the state.
+- Neither publishes `engine_error` nor broadcasts `engine.error`.
+
+`error` as a status remains for what the operator has to act on: a manual
+`engine_connect` that failed. `disconnected` remains for a manual disconnect
+and for a startup restore that gave up.
+
+A manual disconnect during a connect that is still in flight wins: when the
+abandoned attempt fails later (for example the ATEM adapter's 10 s connect
+timeout), its error is not written into the state and counts as no failed
+attempt. The `engine_connect` command that started the attempt still returns
+that late error to its caller.
+
+`connectedSince` is cleared whenever the reported status is not `connected`,
+so a recovered session starts a new timestamp.
+
 ## Mode-driven startup restore
 
 The persisted startup connect is no longer scheduled in `startServer()`. The
@@ -90,14 +119,10 @@ pending, while any connect is in flight, or while the engine is not
 `disconnected`. Repeated activations (reload, second client, relay replay)
 therefore never arm a second restore.
 
-Error events are gated on the mode: while the persisted restore is running
-(`startupRestoreActive`, spanning all five supervisor attempts) and no
-studio/conference mode has been activated, an adapter error state is logged at
-info and **not** published as `engine_error`. The local state, the WebSocket
-`engine.error` broadcast and `engine_status` are unchanged. A manual
-`engine_connect` clears the flag, so operator-initiated failures are always
-published, and once a Studio/Conference mode is active the restore failures
-are published too.
+A failed restore attempt publishes no `engine_error`, whatever mode is active:
+it is a background attempt and stays on `connecting` (see above). A manual
+`engine_connect` is the operator's own action, so its failure is always
+published.
 
 The same supervisor also observes vMix adapter drops. vMix polling failures that
 move the adapter to `error` are therefore auto-reconnected through the same

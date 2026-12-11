@@ -38,8 +38,9 @@ export class EngineStateStore {
       this.connectedSince = Date.now();
     }
 
-    // Clear connection timestamp on disconnect
-    if (updates.status === "disconnected" || updates.status === "error") {
+    // Clear the connection timestamp whenever the engine is not connected:
+    // a drop the supervisor reconnects is reported as "connecting".
+    if (updates.status && updates.status !== "connected") {
       this.connectedSince = null;
     }
 

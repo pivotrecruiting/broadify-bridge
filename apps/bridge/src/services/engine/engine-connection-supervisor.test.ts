@@ -28,6 +28,9 @@ const createSupervisor = () => {
       events.push("close");
       status = "disconnected";
     }),
+    release: jest.fn(async () => {
+      events.push("release");
+    }),
   };
   const supervisor = new EngineConnectionSupervisor({
     driver,
@@ -82,16 +85,17 @@ describe("EngineConnectionSupervisor", () => {
 
     supervisor.handleSessionStatus("connected", "disconnected");
 
-    expect(events).toEqual(["open", "close"]);
+    expect(events).toEqual(["open", "release"]);
+    expect(driver.close).not.toHaveBeenCalled();
     await Promise.resolve();
     await jest.advanceTimersByTimeAsync(1001);
-    expect(events).toEqual(["open", "close", "open"]);
+    expect(events).toEqual(["open", "release", "open"]);
     await jest.advanceTimersByTimeAsync(2000);
-    expect(events).toEqual(["open", "close", "open", "open"]);
+    expect(events).toEqual(["open", "release", "open", "open"]);
     await jest.advanceTimersByTimeAsync(4000);
-    expect(events).toEqual(["open", "close", "open", "open", "open"]);
+    expect(events).toEqual(["open", "release", "open", "open", "open"]);
     await jest.advanceTimersByTimeAsync(8000);
-    expect(events).toEqual(["open", "close", "open", "open", "open", "open"]);
+    expect(events).toEqual(["open", "release", "open", "open", "open", "open"]);
   });
 
   it("stays passive during self-heal and takes over after the grace period", async () => {
@@ -101,10 +105,11 @@ describe("EngineConnectionSupervisor", () => {
     supervisor.handleSessionStatus("connected", "connecting");
     setStatus("connecting");
     await jest.advanceTimersByTimeAsync(SELF_HEAL_GRACE_MS - 1);
-    expect(driver.close).not.toHaveBeenCalled();
+    expect(driver.release).not.toHaveBeenCalled();
 
     await jest.advanceTimersByTimeAsync(1);
-    expect(events).toEqual(["open", "close"]);
+    expect(events).toEqual(["open", "release"]);
+    expect(driver.close).not.toHaveBeenCalled();
   });
 
   it("manual disconnect cancels a pending retry", async () => {
@@ -194,6 +199,22 @@ describe("EngineConnectionSupervisor", () => {
     await jest.advanceTimersByTimeAsync(1000);
 
     expect(driver.close).not.toHaveBeenCalled();
+    expect(driver.release).not.toHaveBeenCalled();
     expect(driver.open).toHaveBeenCalledTimes(1);
+  });
+
+  it("supervises from a connect until a disconnect or a shutdown", async () => {
+    const { supervisor } = createSupervisor();
+    expect(supervisor.isSupervising()).toBe(false);
+
+    await supervisor.connect(config, "manual");
+    expect(supervisor.isSupervising()).toBe(true);
+
+    await supervisor.disconnect();
+    expect(supervisor.isSupervising()).toBe(false);
+
+    await supervisor.connect(config, "manual");
+    supervisor.beginShutdown();
+    expect(supervisor.isSupervising()).toBe(false);
   });
 });

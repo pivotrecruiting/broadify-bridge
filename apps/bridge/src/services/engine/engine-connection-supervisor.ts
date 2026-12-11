@@ -16,7 +16,14 @@ type TimerT = ReturnType<typeof setTimeout>;
 type EngineConnectionSupervisorDepsT = {
   driver: {
     open(config: EngineConnectConfig, origin?: EngineConnectOriginT): Promise<void>;
+    /** End the session for good: close the adapter and reset the state. */
     close(): Promise<void>;
+    /**
+     * Close the adapter of a session the supervisor reconnects. The reported
+     * state stays as it is: between two attempts the engine is connecting,
+     * not disconnected.
+     */
+    release(): Promise<void>;
   };
   getStatus: () => EngineStatusT;
   onReconnectStateChange: (info: EngineReconnectInfoT | null) => void;
@@ -117,6 +124,14 @@ export class EngineConnectionSupervisor {
     this.cancelPending();
   }
 
+  /**
+   * True while a desired config exists and no shutdown began: a lost session
+   * is reconnected and a failed background attempt is retried.
+   */
+  isSupervising(): boolean {
+    return this.desired !== null && !this.shutdownRequested;
+  }
+
   cancelPending(): void {
     this.sessionScheduler.cancel();
     this.startupScheduler.cancel();
@@ -141,7 +156,7 @@ export class EngineConnectionSupervisor {
       (next === "disconnected" || next === "error")
     ) {
       this.sessionScheduler.cancel();
-      void this.deps.driver.close();
+      void this.deps.driver.release();
       this.scheduleSessionReconnect(this.generation);
     }
   }
@@ -189,7 +204,7 @@ export class EngineConnectionSupervisor {
 
   private async startSessionReconnect(generation: number): Promise<void> {
     this.sessionScheduler.cancel();
-    void this.deps.driver.close();
+    void this.deps.driver.release();
     if (!this.desired || this.shutdownRequested || generation !== this.generation) {
       return;
     }

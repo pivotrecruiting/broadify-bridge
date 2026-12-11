@@ -456,9 +456,11 @@ Wichtige Bridge-Events:
 
 - `engine_status`: Engine-Snapshot inklusive Macro-Katalog und Runtime.
 - `engine_macro_execution`: Lifecycle-Update fuer `pending`, `running`, `waiting`, `completed`, `stopped`, `failed`.
-- `engine_error`: Engine-Fehler. Fehler des persistierten Startup-Restores
-  werden nur gesendet, wenn ein Studio-/Conference-Modus per `mode_activate`
-  aktiviert wurde; manuelle Connects immer.
+- `engine_error`: Engine-Fehler, auf den der Anwender reagieren muss: ein
+  fehlgeschlagener manueller Connect. Hintergrund-Versuche (Startup-Restore,
+  Wiederverbinden nach einem Abbruch) senden kein `engine_error`; sie bleiben
+  auf `engine_status` mit `status: connecting` und dem Grund in `error` /
+  `reconnect.lastError`.
 - `engine_status_snapshot`: Snapshot beim Resync nach `bridge_auth_ok`.
 - `meeting_status`: autoritativer Meeting-Live-Zustand; Envelope und Status-Form siehe [Meeting Status Contract](./meeting-status-contract.md).
 - `meeting_error`: Meeting-/Helper-Fehler mit stabilem Fehlercode.

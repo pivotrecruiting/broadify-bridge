@@ -480,70 +480,122 @@ describe("EngineAdapterService", () => {
         return adapter;
       });
 
-    it("does not publish engine_error for a failing startup restore when no Studio/Conference mode is active", async () => {
+    const publishedEngineStatuses = (): string[] =>
+      mockPublishBridgeEvent.mock.calls
+        .map(([event]) => event as { event: string; data?: { status?: string } })
+        .filter((event) => event.event === "engine_status")
+        .map((event) => event.data?.status ?? "");
+
+    const publishedEngineErrors = (): unknown[] =>
+      mockPublishBridgeEvent.mock.calls.filter(
+        ([event]) => (event as { event: string }).event === "engine_error",
+      );
+
+    it("reports a drop the supervisor reconnects as connecting, never as disconnected or error", async () => {
+      const adapter1 = new FakeAdapter();
+      const { service, broadcasts } = createServiceWithAdapters(
+        [adapter1, ...createFailingRestoreAdapters(2)],
+        { random: () => 0.5 },
+      );
+      await service.connect({ type: "atem", ip: "192.168.178.70", port: 9910 });
+      mockPublishBridgeEvent.mockClear();
+      broadcasts.length = 0;
+
+      adapter1.emitState({
+        status: "error",
+        type: "atem",
+        ip: "192.168.178.70",
+        port: 9910,
+        error: "Socket closed",
+        errorCode: EngineErrorCode.NETWORK_ERROR,
+        macros: [],
+      });
+      // Let the released adapter finish closing before the first retry is due.
+      await jest.advanceTimersByTimeAsync(500);
+
+      expect(service.getState()).toMatchObject({
+        status: "connecting",
+        error: "Socket closed",
+        reconnect: { attempt: 1 },
+      });
+
+      // Two failed attempts (1 s, then 2 s later), each reporting an error state first.
+      await jest.advanceTimersByTimeAsync(500 + 2000);
+
+      expect(service.getState()).toMatchObject({
+        status: "connecting",
+        reconnect: { attempt: 3, lastError: "Connection timeout" },
+      });
+      expect(publishedEngineStatuses()).not.toContain("disconnected");
+      expect(publishedEngineStatuses()).not.toContain("error");
+      expect(new Set(publishedEngineStatuses())).toEqual(new Set(["connecting"]));
+      expect(publishedEngineErrors()).toHaveLength(0);
+      expect(
+        broadcasts.some((entry) => entry.message.type === "engine.error"),
+      ).toBe(false);
+    });
+
+    it("keeps a failing startup restore on connecting and publishes no engine_error", async () => {
       const loadPersistedConnection = jest.fn().mockResolvedValue({
         type: "atem",
         ip: "192.168.178.70",
         port: 9910,
       });
       const { service, broadcasts } = createServiceWithAdapters(
-        createFailingRestoreAdapters(5),
+        createFailingRestoreAdapters(3),
         {
           loadPersistedConnection,
           setTimeoutFn: setTimeout,
           clearTimeoutFn: clearTimeout,
-          isStudioRestoreActive: () => false,
         },
       );
 
       service.startPersistedAutoConnect();
-      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 4000 + 8000 + 100);
+      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 100);
 
-      expect(
-        mockPublishBridgeEvent.mock.calls.filter(
-          ([event]) => (event as { event: string }).event === "engine_error",
-        ),
-      ).toHaveLength(0);
-      expect(mockLogger.info).toHaveBeenCalledWith(
-        expect.stringContaining("no Studio/Conference mode active"),
-      );
-      // The local UI still sees the state; only the relay bridge event is held back.
+      expect(service.getState()).toMatchObject({
+        status: "connecting",
+        reconnect: { attempt: 3, lastError: "Connection timeout" },
+      });
+      expect(publishedEngineStatuses()).not.toContain("error");
+      expect(publishedEngineErrors()).toHaveLength(0);
       expect(
         broadcasts.some((entry) => entry.message.type === "engine.error"),
-      ).toBe(true);
-      expect(service.getStatus()).toBe("disconnected");
+      ).toBe(false);
     });
 
-    it("publishes engine_error for a failing startup restore when a Studio/Conference mode is active", async () => {
-      const loadPersistedConnection = jest.fn().mockResolvedValue({
-        type: "atem",
-        ip: "192.168.178.70",
-        port: 9910,
-      });
-      const { service } = createServiceWithAdapters(createFailingRestoreAdapters(5), {
-        loadPersistedConnection,
-        setTimeoutFn: setTimeout,
-        clearTimeoutFn: clearTimeout,
-        isStudioRestoreActive: () => true,
-      });
+    it("a manual disconnect during a connect is not overwritten by the attempt's late failure", async () => {
+      const adapter = new FakeAdapter();
+      let rejectConnect: (error: Error) => void;
+      adapter.connectImpl = () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectConnect = reject;
+        });
+      const { service } = createServiceWithAdapters([adapter]);
 
-      service.startPersistedAutoConnect();
-      await jest.advanceTimersByTimeAsync(3000 + 100);
+      const connecting = service.connect({ type: "atem", ip: "192.168.178.70", port: 9910 });
+      const settled = connecting.catch((error: unknown) => error);
+      await Promise.resolve();
+      await Promise.resolve();
+      await service.disconnect();
+      mockPublishBridgeEvent.mockClear();
 
-      expect(mockPublishBridgeEvent).toHaveBeenCalledWith({
-        event: "engine_error",
-        data: {
-          code: EngineErrorCode.CONNECTION_TIMEOUT,
-          message: "Connection timeout",
-        },
-      });
+      // Like the ATEM adapter's connect timer firing after the disconnect.
+      rejectConnect!(
+        new EngineError(EngineErrorCode.CONNECTION_TIMEOUT, "Connection timeout"),
+      );
+      await settled;
+
+      expect(service.getState()).toMatchObject({ status: "disconnected" });
+      expect(service.getState().error).toBeUndefined();
+      expect(publishedEngineErrors()).toHaveLength(0);
+      expect(service.getConnectionStats().failedAttempts).toBe(0);
     });
 
-    it("publishes engine_error for a failing manual connect even without an active mode", async () => {
+    it("publishes engine_error for a failing manual connect", async () => {
       const { service } = createServiceWithAdapters(createFailingRestoreAdapters(1), {
         setTimeoutFn: setTimeout,
         clearTimeoutFn: clearTimeout,
-        isStudioRestoreActive: () => false,
       });
 
       await expect(
@@ -559,7 +611,7 @@ describe("EngineAdapterService", () => {
       });
     });
 
-    it("publishes engine_error again once a manual connect joins the startup restore", async () => {
+    it("publishes engine_error once the operator connects by hand during a failing restore", async () => {
       const adapters = createFailingRestoreAdapters(5);
       const loadPersistedConnection = jest.fn().mockResolvedValue({
         type: "atem",
@@ -570,7 +622,6 @@ describe("EngineAdapterService", () => {
         loadPersistedConnection,
         setTimeoutFn: setTimeout,
         clearTimeoutFn: clearTimeout,
-        isStudioRestoreActive: () => false,
       });
 
       service.startPersistedAutoConnect();
@@ -1080,31 +1131,41 @@ describe("EngineAdapterService", () => {
         execution: expect.objectContaining({ runId: "run-1" }),
       }),
     });
+    // The supervisor reconnects this loss: it is reported as connecting with
+    // its reason, not as an error the operator has to act on.
     expect(mockPublishBridgeEvent).toHaveBeenCalledWith({
-      event: "engine_error",
-      data: {
-        code: "engine_error",
-        message: "dial failed",
-      },
+      event: "engine_status",
+      data: expect.objectContaining({
+        status: "connecting",
+        error: "dial failed",
+      }),
     });
+    expect(mockPublishBridgeEvent).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "engine_error" }),
+    );
+    await service.disconnect();
   });
 
   it("publishes engine_error with the adapter's EngineErrorCode", async () => {
     const { service, adapter, broadcasts } = createService();
+    adapter.connectImpl = async () => {
+      adapter.emitState({
+        status: "error",
+        type: "atem",
+        ip: "10.0.0.10",
+        port: 9910,
+        error: "timed out",
+        errorCode: EngineErrorCode.CONNECTION_TIMEOUT,
+        macros: [],
+        macroExecution: null,
+        lastCompletedMacroExecution: null,
+      });
+      throw new EngineError(EngineErrorCode.CONNECTION_TIMEOUT, "timed out");
+    };
 
-    await service.connect({ type: "atem", ip: "10.0.0.10", port: 9910 });
-
-    adapter.emitState({
-      status: "error",
-      type: "atem",
-      ip: "10.0.0.10",
-      port: 9910,
-      error: "timed out",
-      errorCode: EngineErrorCode.CONNECTION_TIMEOUT,
-      macros: [],
-      macroExecution: null,
-      lastCompletedMacroExecution: null,
-    });
+    await expect(
+      service.connect({ type: "atem", ip: "10.0.0.10", port: 9910 }),
+    ).rejects.toMatchObject({ code: EngineErrorCode.CONNECTION_TIMEOUT });
 
     expect(mockPublishBridgeEvent).toHaveBeenCalledWith({
       event: "engine_error",

@@ -88,20 +88,22 @@ in `ModeActivationState` geführt (`apps/bridge/src/services/mode/`).
   outputs_configured` veröffentlicht, weil jetzt – anders als beim Start –
   Clients verbunden sind.
 
-## `engine_error` nur bei aktivem Modus
-`EngineAdapterService` merkt sich, ob gerade der persistierte Startup-Restore
-läuft (`startupRestoreActive`, über alle Supervisor-Retries hinweg). Schlägt
-der Restore fehl und ist kein Studio-/Conference-Modus aktiviert
-(`ModeActivationState.isStudioRestoreActive()`), wird **kein** `engine_error`
-Bridge-Event gesendet, sondern eine Info-Zeile geloggt:
-`[Engine] Startup restore failed, no Studio/Conference mode active; engine_error not published: …`.
-Lokaler Engine-State und WebSocket-Broadcast (`engine.error`) bleiben
-unverändert, ebenso `engine_status`.
+## Kein `engine_error` für Hintergrund-Versuche
+Ein fehlgeschlagener Versuch des persistierten Restores ist kein Fehler, auf
+den der Anwender reagieren muss: Die Bridge bleibt auf `connecting` und meldet
+den Grund in `engine_status` (`error`, `reconnect.lastError`). Es gibt dafür
+weder ein `engine_error`-Bridge-Event noch den WebSocket-Broadcast
+`engine.error`, unabhängig vom aktiven Modus. Dasselbe gilt für das
+Wiederverbinden nach einem Abbruch (siehe
+`docs/bridge/features/engine-connection-lifecycle.md`).
 
-Weiterhin veröffentlicht werden Fehler
-- manueller Connects (`engine_connect`), auch wenn sie einen laufenden Restore
-  „joinen",
-- des Restores, sobald `studio` oder `conference` aktiviert wurde.
+Das frühere Tor „`engine_error` nur bei aktivem Studio-/Conference-Modus"
+(`startupRestoreActive`, `isStudioRestoreActive`) ist damit entfallen: Der
+Feldbefund aus rc.19 (Fehler-Toasts im Meeting) kann nicht mehr auftreten,
+weil Hintergrund-Versuche gar kein `engine_error` mehr senden.
+
+Weiterhin als `engine_error` veröffentlicht werden Fehler manueller Connects
+(`engine_connect`).
 
 ## Kein DeckLink-Fallback für Display-Targets
 `selectOutputAdapter()` wirft für `video_hdmi` ohne auffindbaren Port einen
@@ -132,7 +134,7 @@ beim Start.
 - `apps/bridge/src/services/mode/mode-activation-state.test.ts`
 - `apps/bridge/src/services/command-router.test.ts` (`mode_activate`, Capability)
 - `apps/bridge/src/services/command-router-security.test.ts` (Schema)
-- `apps/bridge/src/services/engine-adapter.test.ts` (Idempotenz, `engine_error`-Gating)
+- `apps/bridge/src/services/engine-adapter.test.ts` (Idempotenz, kein `engine_error` für Hintergrund-Versuche)
 - `apps/bridge/src/services/graphics/graphics-runtime-init-service.test.ts` (Laden vs. Anwenden)
 - `apps/bridge/src/services/graphics/graphics-manager.test.ts` (`applyPersistedOutput`)
 - `apps/bridge/src/services/graphics/graphics-output-adapter-factory.test.ts` (kein DeckLink-Fallback)
