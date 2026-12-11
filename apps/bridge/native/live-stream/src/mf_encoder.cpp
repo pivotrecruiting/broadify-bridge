@@ -505,6 +505,12 @@ class Session : public std::enable_shared_from_this<Session> {
     fail("events", hr);
   }
 
+  /** The session gave up after kMaxConsecutiveErrors (or an event failure): every enqueue() fails from now on. */
+  bool failed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failed_;
+  }
+
  private:
   struct Input {
     ComPtr<IMFSample> sample;
@@ -542,12 +548,6 @@ class Session : public std::enable_shared_from_this<Session> {
   bool stopRequested() {
     std::lock_guard<std::mutex> lock(mutex_);
     return stop_;
-  }
-
-  /** The session gave up after kMaxConsecutiveErrors (or an event failure): every enqueue() fails from now on. */
-  bool failed() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return failed_;
   }
 
   // Tries the candidates in policy order; the first one that configures wins.
