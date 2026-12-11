@@ -1,5 +1,7 @@
 #pragma once
 
+#include "capture/camera_session_ledger.h"
+
 #include <cstdint>
 #include <chrono>
 #include <map>
@@ -75,6 +77,9 @@ struct CameraStreamStatus {
   uint64_t frames = 0;
   int64_t lastFrameAgeMs = -1;
   bool pending = false;
+  // Capture time (VideoFrame::timestampNs) of the newest frame, 0 before the
+  // first: the program loop's stall watch. Not in the JSON.
+  uint64_t latestFrameNs = 0;
 };
 
 struct VideoFrame {
@@ -169,6 +174,10 @@ class CameraSource {
   // Every open (and pending) camera stream with its frame counters; empty on
   // backends that do not report per-camera streams.
   virtual std::vector<CameraStreamStatus> openCameraStatus() const { return {}; }
+  // Stable keys of the cameras an open is pending for (a reopen job waits or
+  // runs, a control call opens them): the program loop's stall watch does not
+  // count them meanwhile. Empty on backends without reopen jobs.
+  virtual std::vector<std::string> pendingCameraOpens() const { return {}; }
 
   // --- Recovery -------------------------------------------------------------
   // Reopen ONE camera by its stable identity after a stall, a runtime error
@@ -223,6 +232,25 @@ class CameraSource {
   // microphone, keyed by camera index. Empty when audio capture is unsupported.
   // The auto-director cuts the program to the loudest speaker.
   virtual std::map<int, float> cameraAudioLevels() const { return {}; }
+
+  // --- Continuity (state.get continuity.camera_sessions) --------------------
+  // Capture sessions per device since the helper started.
+  std::map<std::string, CameraSessionCounts> cameraSessions() const {
+    return sessionLedger_.snapshot();
+  }
+
+ protected:
+  // A backend calls these when it takes hold of a capture session for a
+  // device and when it lets the session go (camera_session_ledger.h).
+  void noteCameraSessionOpened(const std::string &stableKey) {
+    sessionLedger_.noteOpened(stableKey);
+  }
+  void noteCameraSessionClosed(const std::string &stableKey) {
+    sessionLedger_.noteClosed(stableKey);
+  }
+
+ private:
+  CameraSessionLedger sessionLedger_;
 };
 
 std::unique_ptr<CameraSource> createCameraSource();

@@ -51,6 +51,10 @@ import {
   type MeetingRecordingProbeT,
 } from "./meeting-recording-probe.js";
 import type {
+  MeetingContinuityDiagnosticsT,
+  MeetingContinuityT,
+  MeetingHelperContinuityT,
+  MeetingHelperExitReasonT,
   MeetingHelperSectionsT,
   MeetingStatusT,
 } from "./meeting-status-types.js";
@@ -344,6 +348,18 @@ export function resolveMeetingHelperForwardedEnvArgs(
     }
   }
   return args;
+}
+
+/**
+ * `--stall-recovery 0|1` when `BROADIFY_MEETING_STALL_RECOVERY` overrides the
+ * helper's default (a camera that delivers no frames is reopened on macOS,
+ * only reported on Windows); nothing otherwise.
+ */
+export function resolveMeetingHelperStallRecoveryArgs(
+  environment: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const value = environment.BROADIFY_MEETING_STALL_RECOVERY;
+  return value === "0" || value === "1" ? ["--stall-recovery", value] : [];
 }
 
 /**
@@ -936,6 +952,13 @@ export class MeetingHelperManager {
   >();
   private shouldRestoreVirtualCamera = false;
   private keyerRestoreConfig: Record<string, unknown> | null = null;
+  // Helper processes since the bridge started (status `continuity`). The
+  // control-channel kill marks the exit it causes.
+  private readonly helperProcess: MeetingContinuityT["helper_process"] = {
+    starts: 0,
+    exits: { stopped: 0, crashed: 0, control_channel_lost: 0, start_failed: 0 },
+  };
+  private controlChannelKillPending = false;
   // Hardware-encoder probe of the recorder (ADR-0010). A result or a
   // definitive failure stays for the bridge run (`recordingProbeSettled`); a
   // transient failure is retried by later calls, for at most
@@ -1306,6 +1329,46 @@ export class MeetingHelperManager {
     return this.getStatus();
   }
 
+  /** The bridge's continuity counters; reading changes nothing. */
+  getContinuity(): MeetingContinuityT {
+    return {
+      helper_process: {
+        starts: this.helperProcess.starts,
+        exits: { ...this.helperProcess.exits },
+      },
+    };
+  }
+
+  /**
+   * GET /meeting/continuity: the bridge's counters and a fresh state.get of
+   * the helper's. Diagnostics only: a failed read is reported, it does not
+   * count against the control channel.
+   */
+  async getContinuityDiagnostics(): Promise<MeetingContinuityDiagnosticsT> {
+    const counters = this.getContinuity();
+    const client = this.client;
+    if (!client || this.state !== "running") {
+      return { ...counters, helper: null };
+    }
+    try {
+      const helper = (await client.getState()).continuity;
+      return {
+        ...counters,
+        // An older helper reports none.
+        helper:
+          helper && typeof helper === "object"
+            ? (helper as MeetingHelperContinuityT)
+            : null,
+      };
+    } catch (error: unknown) {
+      return {
+        ...counters,
+        helper: null,
+        helper_error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   async getFullStatus(): Promise<MeetingStatusT> {
     const client = this.client;
     if (!client || this.state !== "running") {
@@ -1437,6 +1500,7 @@ export class MeetingHelperManager {
       call: this.buildCallStatus(),
       content_source: meetingContentSourceState.snapshot(),
       program_format: manager.program_format,
+      continuity: this.getContinuity(),
     };
   }
 
@@ -1502,6 +1566,7 @@ export class MeetingHelperManager {
     // Stop polling now: the kill takes up to 3 s and the exit handler must
     // be the one to classify the crash and schedule the restart.
     this.stopStatusPolling();
+    this.controlChannelKillPending = true;
     this.killProcess();
   }
 
@@ -1606,6 +1671,7 @@ export class MeetingHelperManager {
         "--event-log",
         resolveHelperEventLogPath(),
         ...resolveMeetingHelperCameraUhdPortraitArgs(),
+        ...resolveMeetingHelperStallRecoveryArgs(),
         ...resolveMeetingHelperForwardedEnvArgs(),
       ];
 
@@ -1643,29 +1709,7 @@ export class MeetingHelperManager {
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      this.process = child;
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        this.handleStdoutChunk(chunk, logger);
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        // warn, not debug: stderr is where the C++ helper prints crashes and
-        // assertion failures - at debug level they were invisible in
-        // production logs (WP-2.7).
-        logger.warn(`[MeetingHelper] ${chunk.toString().trimEnd()}`);
-      });
-      child.on("exit", (code, signal) => {
-        logger.info(
-          `[Meeting] Helper exited (code ${code ?? "null"}, signal ${signal ?? "null"})`,
-        );
-        this.handleProcessExit(code);
-      });
-      child.on("error", (error) => {
-        this.lastError = error.message;
-        this.state = "error";
-        publishMeetingErrorEvent("spawn_failed", error.message);
-        this.readyRejecter?.(error);
-      });
+      this.watchHelperProcess(child, logger);
 
       const client = new MeetingHelperClient(controlSocketPath);
       if (!useLaunchServices) {
@@ -1721,6 +1765,37 @@ export class MeetingHelperManager {
       this.killProcess();
       return this.getStatus();
     }
+  }
+
+  /**
+   * Takes over a spawned helper process: counts the start, forwards its
+   * output and routes its end through handleProcessExit.
+   */
+  private watchHelperProcess(child: ChildProcess, logger: LoggerT): void {
+    this.process = child;
+    this.helperProcess.starts += 1;
+    this.controlChannelKillPending = false;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      this.handleStdoutChunk(chunk, logger);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      // warn, not debug: stderr is where the C++ helper prints crashes and
+      // assertion failures - at debug level they were invisible in
+      // production logs (WP-2.7).
+      logger.warn(`[MeetingHelper] ${chunk.toString().trimEnd()}`);
+    });
+    child.on("exit", (code, signal) => {
+      logger.info(
+        `[Meeting] Helper exited (code ${code ?? "null"}, signal ${signal ?? "null"})`,
+      );
+      this.handleProcessExit(code);
+    });
+    child.on("error", (error) => {
+      this.lastError = error.message;
+      this.state = "error";
+      publishMeetingErrorEvent("spawn_failed", error.message);
+      this.readyRejecter?.(error);
+    });
   }
 
   private waitForReady(): Promise<ReadyEventT> {
@@ -2162,6 +2237,8 @@ export class MeetingHelperManager {
     // the child is the LaunchServices `open` wrapper, which reports code 0
     // even when the helper behind it was SIGKILLed.
     const crashed = wasRunning && !this.stopping && !this.shutdownRequested;
+    this.helperProcess.exits[this.helperExitReason(crashed)] += 1;
+    this.controlChannelKillPending = false;
     if (this.state !== "stopped") {
       if (crashed) {
         this.state = "error";
@@ -2198,6 +2275,19 @@ export class MeetingHelperManager {
       ).attempts;
       this.scheduleRestart();
     }
+  }
+
+  /** Why the helper process ended; read before the exit changes the state. */
+  private helperExitReason(crashed: boolean): MeetingHelperExitReasonT {
+    if (crashed) {
+      return this.controlChannelKillPending
+        ? "control_channel_lost"
+        : "crashed";
+    }
+    // The exit of a stop can also arrive after stop() has finished.
+    return this.stopping || this.shutdownRequested || this.state === "stopped"
+      ? "stopped"
+      : "start_failed";
   }
 
   private clearRestartTimer(): void {

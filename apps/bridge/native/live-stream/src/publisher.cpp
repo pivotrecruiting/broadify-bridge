@@ -1,4 +1,5 @@
 #include "live_stream/publisher.h"
+#include "live_stream/viewer_reap.h"
 
 #include "helper_common/helper_event_log.h"
 #include "helper_common/json_utils.h"
@@ -39,6 +40,18 @@ std::string stateName(rtc::PeerConnection::State state) {
     case rtc::PeerConnection::State::Closed: return "closed";
   }
   return "unknown";
+}
+
+ViewerConnection viewerConnection(rtc::PeerConnection::State state) {
+  switch (state) {
+    case rtc::PeerConnection::State::New:
+    case rtc::PeerConnection::State::Connecting: return ViewerConnection::Connecting;
+    case rtc::PeerConnection::State::Connected: return ViewerConnection::Connected;
+    case rtc::PeerConnection::State::Disconnected: return ViewerConnection::Disconnected;
+    case rtc::PeerConnection::State::Failed:
+    case rtc::PeerConnection::State::Closed: return ViewerConnection::Ended;
+  }
+  return ViewerConnection::Ended;
 }
 
 /** Payload type of the best H.264 entry in the offered media (packetization-mode=1 preferred). */
@@ -89,6 +102,8 @@ struct WebRtcPublisher::Viewer {
   // Written by libdatachannel's callbacks on its own threads while the send
   // path, the stats and the reaper read them: atomic, not guarded by mutex_.
   std::atomic<rtc::PeerConnection::State> state{rtc::PeerConnection::State::Connecting};
+  // When `state` last changed (creation until the first change): the reaper's disconnect grace.
+  std::atomic<uint64_t> stateSinceNs{0};
   std::atomic<bool> videoOpen{false};
   std::atomic<bool> audioOpen{false};
 };
@@ -131,6 +146,7 @@ std::string WebRtcPublisher::addViewer(const ViewerOfferRequest &request, bool a
   auto viewer = std::make_shared<Viewer>();
   viewer->id = request.viewerId;
   viewer->createdNs = steadyNs();
+  viewer->stateSinceNs.store(viewer->createdNs);
   viewer->pc = std::make_shared<rtc::PeerConnection>(config);
   std::weak_ptr<Viewer> weak = viewer;
 
@@ -209,6 +225,7 @@ std::string WebRtcPublisher::addViewer(const ViewerOfferRequest &request, bool a
   const std::string eventType = eventType_;
   viewer->pc->onStateChange([weak, viewerId, eventType](rtc::PeerConnection::State state) {
     if (auto v = weak.lock()) {
+      v->stateSinceNs.store(steadyNs());
       v->state.store(state);
     }
     emitHelperEvent("{\"type\":\"" + eventType + "\",\"viewer_id\":\"" + jsonEscape(viewerId) + "\",\"state\":\"" + stateName(state) + "\"}");
@@ -353,11 +370,7 @@ size_t WebRtcPublisher::reapDead() {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t now = steadyNs();
     auto it = std::remove_if(viewers_.begin(), viewers_.end(), [&](const std::shared_ptr<Viewer> &v) {
-      const rtc::PeerConnection::State state = v->state.load();
-      const bool failed = state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed;
-      const bool neverConnected = state == rtc::PeerConnection::State::Connecting && now - v->createdNs > 15'000'000'000ULL;
-      const bool stale = state == rtc::PeerConnection::State::Disconnected && now - v->createdNs > 10'000'000'000ULL;
-      if (failed || neverConnected || stale) {
+      if (viewerReapDue(viewerConnection(v->state.load()), v->createdNs, v->stateSinceNs.load(), now)) {
         dead.push_back(v);
         return true;
       }

@@ -18,3 +18,4 @@ bekommt die alte den Status „abgelöst durch ADR-NNNN“.
 | [0010](0010-meeting-aufnahmeformat-und-faehigkeiten.md) | Meeting: Aufnahmeformat und Fähigkeiten | akzeptiert (Fähigkeitsmodell und macOS-Codecs umgesetzt; Windows-HEVC, 4K, 50/60 fps folgen; 4K ohne Keying unter macOS umgesetzt, am Gerät nicht gemessen, seit 2026-12-09 ohne Schalter freigegeben, Nachträge 2026-11-24 und 2026-12-09; Grafik-Formatwächter, Hochformat aus 4K und Kameradrehung als Entwurf, Nachtrag 2026-11-26) |
 | [0011](0011-aufnahme-upload-zur-plattform.md) | Aufnahme-Upload zur Plattform | akzeptiert |
 | [0012](0012-kamera-warmer-wechsel-und-select.md) | Meeting-Kamera: additiver Satz, warmer Wechsel, `camera.select` oeffnet | akzeptiert (macOS; Windows-Aufnahmepfad unveraendert) |
+| [0013](0013-kamera-kontinuitaet.md) | Kamera-Kontinuitaet: Regeln und Nachweis | akzeptiert (Regeln und Nachweis; Umsetzung in Stufen) |

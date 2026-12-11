@@ -1,10 +1,12 @@
 #include "capture/camera_source.h"
+#include "capture/camera_synthetic.h"
 #include "capture/screen_capture_source.h"
 #include "common/options.h"
 #include "common/output_rate.h"
 #include "control/control_server.h"
 #include "keyer/matting_backend.h"
 #include "keyer/modnet_keyer.h"
+#include "lab/camera_lab.h"
 #if BROADIFY_ENABLE_OPENVINO && defined(_WIN32)
 #include "keyer/openvino_keyer.h"
 #endif
@@ -44,6 +46,7 @@
 #include <cstdio>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <vector>
 #include <fstream>
 #include <future>
@@ -449,6 +452,56 @@ int runKeyerSelfTest(const Options &options) {
 }
 #endif  // BROADIFY_ENABLE_MODNET
 
+// Standalone camera lab (--camera-lab): opens the real cameras without the
+// bridge and prints JSON lines (lab/camera_lab.h); the prompts go to stderr.
+// Ctrl+C ends it at once, the system then releases the cameras. With
+// --synthetic-cameras it runs on the test cameras without probes: no device
+// is ever opened.
+int runCameraLab(const Options &options) {
+  std::signal(SIGINT, SIG_DFL);
+  std::signal(SIGTERM, SIG_DFL);
+  const CaptureRequestSize size = captureRequestSize(options);
+  std::unique_ptr<CameraSource> camera =
+      options.syntheticCameras
+          ? std::unique_ptr<CameraSource>(std::make_unique<SyntheticCameraSource>())
+          : createCameraSource();
+  std::unique_ptr<CameraLabProbes> probes = options.syntheticCameras
+                                                ? std::make_unique<CameraLabProbes>()
+                                                : createCameraLabProbes();
+  CameraLabIo io;
+  io.now = [] { return std::chrono::steady_clock::now(); };
+  io.sleep = [](std::chrono::milliseconds duration) { std::this_thread::sleep_for(duration); };
+  io.emit = printEvent;
+  io.ask = [](const std::string &prompt) {
+    return std::async(std::launch::async, [prompt]() -> std::optional<std::string> {
+      std::cerr << "\n" << prompt << std::endl;
+      std::string line;
+      if (!std::getline(std::cin, line)) {
+        return std::nullopt;
+      }
+      return line;
+    });
+  };
+  CameraLab lab(*camera, *probes, std::move(io),
+                CameraLabMode{size.width, size.height, options.fps});
+#if defined(__APPLE__)
+  // The camera permission prompt and the workspace notifications need the
+  // main run loop, so the lab runs beside it.
+  initializeMacosApplication();
+  std::atomic<bool> labRunning{true};
+  int result = 1;
+  std::thread worker([&lab, &labRunning, &result] {
+    result = lab.run();
+    labRunning.store(false);
+  });
+  runMacosApplicationLoop(labRunning);
+  worker.join();
+  return result;
+#else
+  return lab.run();
+#endif
+}
+
 std::wstring asciiToWide(const std::string &value) {
   return std::wstring(value.begin(), value.end());
 }
@@ -730,6 +783,9 @@ int main(int argc, char **argv) {
     return 1;
 #endif
   }
+  if (options.cameraLab) {
+    return runCameraLab(options);
+  }
   if (!options.run) {
     std::cerr << "meeting-helper requires --run" << std::endl;
     return 2;
@@ -754,7 +810,11 @@ int main(int argc, char **argv) {
 #endif
 
   MeetingState state;
-  std::unique_ptr<CameraSource> camera = createCameraSource();
+  // --synthetic-cameras: scripted cameras, no device is ever opened.
+  std::unique_ptr<CameraSource> camera =
+      options.syntheticCameras
+          ? std::unique_ptr<CameraSource>(std::make_unique<SyntheticCameraSource>())
+          : createCameraSource();
   std::unique_ptr<ScreenCaptureSource> screen =
       createScreenCaptureSource(options.parentPid);
   PreviewFrameStore previewFrames;
@@ -846,7 +906,10 @@ int main(int argc, char **argv) {
   // advertises and delivers the 16:9 virtual-camera geometry derived from it
   // (vcamOutputGeometry).
   const RawFrameStreamGeometry vcamGeometry{previewGeometry.width, previewGeometry.height, previewFps};
-  std::thread vcamRaw(runRawFrameServer, options.vcamFramePort, vcamGeometry, std::ref(previewFrames), std::ref(state), std::ref(g_running));
+  std::promise<void> vcamRawBindSettled;
+  std::future<void> vcamRawBindSettledFuture = vcamRawBindSettled.get_future();
+  std::thread vcamRaw(runRawFrameServer, options.vcamFramePort, vcamGeometry, std::ref(previewFrames), std::ref(state), std::ref(g_running),
+                      [&vcamRawBindSettled]() { vcamRawBindSettled.set_value(); });
   std::thread vcamShmLifecycle([&options, &state, &vcamShm
 #if defined(_WIN32)
                                 , &vcamShmPublisher
@@ -995,6 +1058,11 @@ int main(int argc, char **argv) {
       &programStream);
 
   controlListeningFuture.wait();
+  // "ready" comes after the raw-frame port is bound or given up (a busy port
+  // is retried for a few seconds): the bridge aborts the engine start on
+  // vcam_raw_bind_failed only when that event precedes "ready". The control
+  // server answers meanwhile.
+  vcamRawBindSettledFuture.wait();
 
   std::ostringstream ready;
   ready << "{\"type\":\"ready\",\"framebus\":\"" << jsonEscape(options.framebusName)

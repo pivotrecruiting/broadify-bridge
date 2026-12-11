@@ -90,9 +90,36 @@ int main() {
 
   const std::string sessions = publisher.sessionsJson();
   if (sessions.find("\"viewer_id\":\"viewer-1\"") == std::string::npos || sessions.find("\"state\":\"connected\"") == std::string::npos) fail("sessions json");
+  if (publisher.reapDead() != 0) fail("a connected viewer was reaped");
   publisher.removeViewer("viewer-1");
   if (publisher.viewerCount() != 0) fail("viewer not removed");
   browser->close();
+
+  // A browser that closes its side (tab closed): libdatachannel reports
+  // `disconnected` and closes the connection right after, so the reaper frees
+  // the slot at once; the disconnect grace never holds a closed tab's viewer.
+  auto closingBrowser = std::make_shared<rtc::PeerConnection>(config);
+  auto closingTrack = closingBrowser->addTrack(video);
+  closingBrowser->setLocalDescription();
+  for (int i = 0; i < 100 && closingBrowser->gatheringState() != rtc::PeerConnection::GatheringState::Complete; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  auto closingOffer = closingBrowser->localDescription();
+  if (!closingOffer) fail("no offer of the closing browser");
+  request.viewerId = "viewer-2";
+  request.sdp = std::string(*closingOffer);
+  closingBrowser->setRemoteDescription(rtc::Description(publisher.addViewer(request, false, 3000), rtc::Description::Type::Answer));
+  for (int i = 0; i < 100 && closingBrowser->state() != rtc::PeerConnection::State::Connected; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  if (closingBrowser->state() != rtc::PeerConnection::State::Connected) fail("the closing browser did not connect");
+  closingBrowser->close();
+  bool reaped = false;
+  for (int i = 0; i < 100 && !reaped; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    reaped = publisher.reapDead() == 1;
+  }
+  if (!reaped || publisher.viewerCount() != 0) fail("the viewer of a closed browser was not reaped at once");
   std::cout << "webrtc_loopback_test passed (rtp packets: " << rtpPackets.load() << ")" << std::endl;
   return 0;
 }

@@ -1,9 +1,11 @@
 #include "control/control_server.h"
+#include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "helper_common/helper_event_log.h"
 #include "util/helper_event_log.h"
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
+#include "util/json_utils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -38,16 +41,20 @@ namespace {
 
 using broadify::meeting::CameraCaptureFormat;
 using broadify::meeting::CameraInfo;
-using broadify::meeting::CameraSource;
 using broadify::meeting::MeetingRecorder;
 using broadify::meeting::MeetingState;
 using broadify::meeting::Options;
+using broadify::meeting::PreviewFrame;
 using broadify::meeting::PreviewFrameStore;
 using broadify::meeting::RecordingCodec;
 using broadify::meeting::RecordingDiskSpace;
 using broadify::meeting::RecordingStatus;
 using broadify::meeting::StubScreenCaptureSource;
-using broadify::meeting::VideoFrame;
+using broadify::meeting::SyntheticCameraDevice;
+using broadify::meeting::SyntheticCameraSource;
+using broadify::meeting::extractIntField;
+using broadify::meeting::extractObjectField;
+using broadify::meeting::extractStringField;
 using broadify::meeting::handleRpc;
 using broadify::meeting::recordingStatusJson;
 using broadify::meeting::runControlServer;
@@ -61,164 +68,69 @@ bool contains(const std::string &value, const std::string &needle) {
   return value.find(needle) != std::string::npos;
 }
 
-class StubCameraSource final : public CameraSource {
+// One device of the test camera (capture/camera_synthetic.h); `uhdFps` as
+// the backend reads it from the device formats (unset = not read).
+SyntheticCameraDevice testCamera(const std::string &stableKey, const std::string &label,
+                                 std::optional<std::vector<uint32_t>> uhdFps = std::nullopt) {
+  SyntheticCameraDevice device;
+  device.stableKey = stableKey;
+  device.label = label;
+  device.uhdFps = std::move(uhdFps);
+  return device;
+}
+
+std::vector<SyntheticCameraDevice> twoCameras(
+    std::optional<std::vector<uint32_t>> uhdFps = std::nullopt) {
+  return {testCamera("camera-a-key", "Camera A", uhdFps),
+          testCamera("camera-b-key", "Camera B", uhdFps)};
+}
+
+// Sessions of one device in the test camera's counters.
+int sessions(const std::map<std::string, int> &counts, const std::string &stableKey) {
+  const auto entry = counts.find(stableKey);
+  return entry == counts.end() ? 0 : entry->second;
+}
+
+// Sets what a device reports as its active format (camera_format).
+void reportFormat(SyntheticCameraSource &camera, const std::string &stableKey,
+                  std::optional<CameraCaptureFormat> format) {
+  if (!camera.updateDevice(stableKey, [&format](SyntheticCameraDevice &device) {
+        device.activeFormat = format;
+      })) {
+    fail("unknown test camera");
+  }
+}
+
+void setDelivering(SyntheticCameraSource &camera, const std::string &stableKey,
+                   bool delivering) {
+  if (!camera.updateDevice(stableKey, [delivering](SyntheticCameraDevice &device) {
+        device.delivering = delivering;
+      })) {
+    fail("unknown test camera");
+  }
+}
+
+// handleRpc on a state of its own with the given test camera, no socket.
+class DirectRpc {
  public:
-  std::vector<CameraInfo> listCameras() override {
-    ++listCalls;
-    CameraInfo first;
-    first.cameraIndex = 0;
-    first.label = "Camera A";
-    first.cameraId = "camera-a-id";
-    first.stableKey = "camera-a-key";
-    first.backend = "stub";
-    first.available = true;
-    first.active = running_ && activeIndex_ == 0;
+  DirectRpc(SyntheticCameraSource &camera, const Options &options)
+      : camera_(camera), options_(options) {}
 
-    CameraInfo second;
-    second.cameraIndex = 1;
-    second.label = "Camera B";
-    second.cameraId = "camera-b-id";
-    second.stableKey = "camera-b-key";
-    second.backend = "stub";
-    second.available = true;
-    second.active = running_ && activeIndex_ == 1;
-    first.uhdFps = uhdFps;
-    second.uhdFps = secondWithoutUhd ? std::optional<std::vector<uint32_t>>(
-                                           std::vector<uint32_t>{})
-                                     : uhdFps;
-    return {first, second};
+  std::string operator()(const std::string &request) {
+    return handleRpc(request, state_, camera_, screen_, frames_, recorder_, nullptr, options_,
+                     running_);
   }
 
-  bool selectCamera(int cameraIndex) override {
-    activeIndex_ = cameraIndex;
-    return true;
-  }
-
-  bool start(int cameraIndex, uint32_t width, uint32_t height,
-             uint32_t fps) override {
-    ++startCalls;
-    startedIndices.push_back(cameraIndex);
-    lastWidth = width;
-    lastHeight = height;
-    lastFps = fps;
-    if (failNextStart) {
-      // Like a failed warm switch on macOS: the camera that was on air stays
-      // on air, nothing about the running state changes.
-      failNextStart = false;
-      liveError = "stub: camera delivered no frame";
-      return false;
-    }
-    running_ = true;
-    activeIndex_ = cameraIndex;
-    // Mirror the real backends: start() opens a capture session, so the camera
-    // becomes visible in activeCameraSet(). selectCamera() deliberately does NOT
-    // do this — it only moves the program pointer — which is what the
-    // switch-camera regression below exercises.
-    openSet_ = {cameraIndex};
-    return true;
-  }
-
-  bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
-                uint32_t height, uint32_t fps) override {
-    ++startSetCalls;
-    lastStartSetIndices = cameraIndices;
-    lastWidth = width;
-    lastHeight = height;
-    lastFps = fps;
-    if (cameraIndices.empty()) {
-      return false;
-    }
-    if (std::find(failStartSetWidths.begin(), failStartSetWidths.end(), width) !=
-        failStartSetWidths.end()) {
-      // Like macOS: the set is stopped before it is opened again.
-      running_ = false;
-      activeIndex_ = -1;
-      openSet_.clear();
-      return false;
-    }
-    openSet_ = cameraIndices;
-    running_ = true;
-    activeIndex_ = cameraIndices.front();
-    return true;
-  }
-
-  std::vector<int> activeCameraSet() const override { return openSet_; }
-
-  bool setProgramCamera(int cameraIndex) override {
-    programSelectIndex = cameraIndex;
-    activeIndex_ = cameraIndex;
-    return true;
-  }
-
-  void stop() override {
-    running_ = false;
-    activeIndex_ = -1;
-    openSet_.clear();
-  }
-
-  bool isRunning() const override { return running_; }
-  int activeCameraIndex() const override { return activeIndex_; }
-  bool copyLatestFrame(VideoFrame &) override { return false; }
-  std::string lastError() const override { return liveError; }
-  std::optional<CameraCaptureFormat> programCaptureFormat() const override {
-    return captureFormat;
-  }
-  std::string stickyLastError() const override { return stickyError; }
-  uint64_t stickyLastErrorAtMs() const override { return stickyErrorAtMs; }
-  std::string cameraPermissionStatus() const override { return "authorized"; }
-  std::string requestCameraPermission() override { return "authorized"; }
-  std::string microphonePermissionStatus() const override { return microphoneStatus; }
-  void setAudioLevelsEnabled(bool enabled) override { audioLevelsEnabled = enabled; }
-  std::string activeCameraStableKey() const override {
-    if (!running_) {
-      return "";
-    }
-    return activeIndex_ == 0 ? "camera-a-key" : activeIndex_ == 1 ? "camera-b-key" : "";
-  }
-  std::vector<broadify::meeting::CameraStreamStatus> openCameraStatus() const override {
-    std::vector<broadify::meeting::CameraStreamStatus> streams;
-    for (int index : openSet_) {
-      broadify::meeting::CameraStreamStatus status;
-      status.cameraIndex = index;
-      status.stableKey = index == 0 ? "camera-a-key" : "camera-b-key";
-      status.frames = 42u + static_cast<uint64_t>(index);
-      status.lastFrameAgeMs = index == 0 ? 33 : -1;
-      streams.push_back(status);
-    }
-    return streams;
-  }
-
-  std::string liveError;
-  // The next start() fails without touching the running state.
-  bool failNextStart = false;
-  bool audioLevelsEnabled = false;
-  std::string microphoneStatus = "authorized";
-  std::optional<CameraCaptureFormat> captureFormat;
-  // uhd_fps both stub cameras report (unset = backend without 4K discovery).
-  std::optional<std::vector<uint32_t>> uhdFps;
-  std::string stickyError;
-  uint64_t stickyErrorAtMs = 0;
-
-  // The second stub camera reports no 4K mode (a conference set of a 4K and
-  // a 1080p camera).
-  bool secondWithoutUhd = false;
-  // startSet fails for these widths (a set that cannot be opened at 1080p).
-  std::vector<uint32_t> failStartSetWidths;
-
-  int listCalls = 0;
-  int startCalls = 0;
-  int startSetCalls = 0;
-  int programSelectIndex = -1;
-  uint32_t lastWidth = 0;
-  uint32_t lastHeight = 0;
-  uint32_t lastFps = 0;
-  std::vector<int> startedIndices;
-  std::vector<int> lastStartSetIndices;
+  MeetingState &state() { return state_; }
 
  private:
-  bool running_ = false;
-  int activeIndex_ = -1;
-  std::vector<int> openSet_;
+  SyntheticCameraSource &camera_;
+  Options options_;
+  StubScreenCaptureSource screen_;
+  MeetingState state_;
+  PreviewFrameStore frames_;
+  MeetingRecorder recorder_;
+  std::atomic<bool> running_{true};
 };
 
 #if defined(_WIN32)
@@ -391,7 +303,16 @@ int main() {
     }
   }
 
-  StubCameraSource camera;
+  // Frame times and ages of the test camera follow this clock (ms), so
+  // cameras_open and the sticky error time are exact.
+  std::atomic<int64_t> clockMs{1'000'000};
+  const SyntheticCameraSource::Clock manualClock = [&clockMs] {
+    return std::chrono::steady_clock::time_point{} +
+           std::chrono::milliseconds(clockMs.load());
+  };
+  std::vector<SyntheticCameraDevice> cameras = twoCameras();
+  cameras.push_back(testCamera("camera-c-key", "Camera C"));
+  SyntheticCameraSource camera(cameras, manualClock);
   StubScreenCaptureSource screen;
   MeetingState state;
   PreviewFrameStore previewFrames;
@@ -459,13 +380,14 @@ int main() {
   const std::string first =
       rpc("{\"id\":\"1\",\"method\":\"camera.start\","
                         "\"camera_index\":0}");
-  if (!contains(first, "\"reopened\":true") || camera.startCalls != 1) {
+  if (!contains(first, "\"reopened\":true") || camera.counters().startCalls != 1) {
     stopServer();
     fail("first camera.start did not open camera 0");
   }
   // Landscape canvas: the camera is asked for exactly the canvas size.
-  if (camera.lastWidth != options.width || camera.lastHeight != options.height ||
-      camera.lastFps != options.fps) {
+  if (camera.counters().lastOpenWidth != options.width ||
+      camera.counters().lastOpenHeight != options.height ||
+      camera.counters().lastOpenFps != options.fps) {
     stopServer();
     fail("camera.start did not request the landscape canvas size");
   }
@@ -473,7 +395,7 @@ int main() {
   const std::string second =
       rpc("{\"id\":\"2\",\"method\":\"camera.start\","
                         "\"camera_index\":0}");
-  if (!contains(second, "\"reopened\":false") || camera.startCalls != 1) {
+  if (!contains(second, "\"reopened\":false") || camera.counters().startCalls != 1) {
     stopServer();
     fail("second camera.start was not idempotent");
   }
@@ -482,8 +404,8 @@ int main() {
   const std::string stable =
       rpc("{\"id\":\"4\",\"method\":\"camera.start\","
                         "\"camera_index\":1,\"stable_key\":\"camera-a-key\"}");
-  if (!contains(stable, "\"reopened\":true") || camera.startCalls != 2 ||
-      camera.startedIndices.back() != 0) {
+  if (!contains(stable, "\"reopened\":true") || camera.counters().startCalls != 2 ||
+      camera.counters().startedIndices.back() != 0) {
     stopServer();
     fail("stable_key did not take precedence over camera_index");
   }
@@ -495,15 +417,15 @@ int main() {
   const std::string selectedOpen =
       rpc("{\"id\":\"4a\",\"method\":\"camera.select\","
                           "\"camera_index\":1}");
-  if (!contains(selectedOpen, "\"opened\":true") || camera.startCalls != 3 ||
-      camera.startedIndices.back() != 1) {
+  if (!contains(selectedOpen, "\"opened\":true") || camera.counters().startCalls != 3 ||
+      camera.counters().startedIndices.back() != 1) {
     stopServer();
     fail("camera.select while running did not open the switched-to camera");
   }
   const std::string switched =
       rpc("{\"id\":\"4b\",\"method\":\"camera.start\","
                         "\"camera_index\":1}");
-  if (!contains(switched, "\"reopened\":false") || camera.startCalls != 3) {
+  if (!contains(switched, "\"reopened\":false") || camera.counters().startCalls != 3) {
     stopServer();
     fail("camera.start after an opening select was not idempotent");
   }
@@ -511,16 +433,16 @@ int main() {
   const std::string selectedSame =
       rpc("{\"id\":\"4a2\",\"method\":\"camera.select\","
                           "\"camera_index\":1}");
-  if (!contains(selectedSame, "\"opened\":false") || camera.startCalls != 3) {
+  if (!contains(selectedSame, "\"opened\":false") || camera.counters().startCalls != 3) {
     stopServer();
     fail("camera.select of the running program camera opened it again");
   }
   // A failed warm switch (the new camera never delivers) keeps the program
   // on the camera that was on air: no camera_running:false, no -1 pointer.
-  camera.failNextStart = true;
+  setDelivering(camera, "camera-c-key", false);
   const std::string failedSwitch =
       rpc("{\"id\":\"4a3\",\"method\":\"camera.start\","
-                          "\"camera_index\":0}");
+                          "\"camera_index\":2}");
   if (!contains(failedSwitch, "camera_start_failed") ||
       !contains(failedSwitch, "delivered no frame")) {
     stopServer();
@@ -535,14 +457,14 @@ int main() {
       fail("failed warm switch marked the running camera as stopped");
     }
   }
-  camera.failNextStart = true;
   const std::string failedSelect =
       rpc("{\"id\":\"4a5\",\"method\":\"camera.select\","
-                          "\"camera_index\":0}");
+                          "\"camera_index\":2}");
   if (!contains(failedSelect, "camera_select_failed") || camera.activeCameraIndex() != 1) {
     stopServer();
     fail("failed opening select did not answer camera_select_failed or moved the pointer");
   }
+  setDelivering(camera, "camera-c-key", true);
 
   // recording.start parses the codec of the recording format (ADR-0010). A
   // name this helper does not know is refused with the stable token before
@@ -585,7 +507,7 @@ int main() {
   const std::string defaulted =
       rpc("{\"id\":\"4d\",\"method\":\"camera.start\"}");
   if (!contains(defaulted, "\"reopened\":true") ||
-      camera.startedIndices.back() != 0) {
+      camera.counters().startedIndices.back() != 0) {
     stopServer();
     fail("index-less camera.start did not fall back to the first camera");
   }
@@ -834,16 +756,18 @@ int main() {
   const std::string openSet = rpc("{\"id\":\"7b\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0],"
       "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}");
   if (!contains(openSet, "\"ok\":true") ||
-      camera.lastStartSetIndices != std::vector<int>{0, 1}) {
+      camera.counters().lastStartSetIndices != std::vector<int>{0, 1}) {
     stopServer();
     fail("open_set did not resolve camera_stable_keys by device key");
   }
 
-  // Without stable keys the positional indices are used unchanged.
+  // Without stable keys the positional indices are used unchanged. Camera B
+  // delivers nothing yet, camera A its first frame (cameras_open below).
   (void)rpc("{\"id\":\"7c\",\"method\":\"camera.stop\"}");
+  setDelivering(camera, "camera-b-key", false);
   const std::string openSetIdx = rpc("{\"id\":\"7d\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0]}");
   if (!contains(openSetIdx, "\"ok\":true") ||
-      camera.lastStartSetIndices != std::vector<int>{1, 0}) {
+      camera.counters().lastStartSetIndices != std::vector<int>{1, 0}) {
     stopServer();
     fail("open_set without keys changed index behavior");
   }
@@ -852,7 +776,7 @@ int main() {
   const std::string programSelect = rpc("{\"id\":\"7e\",\"method\":\"camera.program_select\",\"camera_index\":0,"
       "\"stable_key\":\"camera-b-key\"}");
   if (!contains(programSelect, "\"ok\":true") ||
-      camera.programSelectIndex != 1) {
+      camera.counters().lastProgramSelectIndex != 1) {
     stopServer();
     fail("program_select did not prefer stable_key");
   }
@@ -869,14 +793,16 @@ int main() {
   // program comes from, every open stream with its counters, the PiP stall
   // flag and the microphone status.
   {
+    clockMs += 33;  // one frame interval minus a fraction: no second frame of A
     const std::string verifiable = rpc("{\"id\":\"7f1\",\"method\":\"state.get\"}");
     if (!contains(verifiable, "\"active_camera_stable_key\":\"camera-b-key\"") ||
-        !contains(verifiable, "\"cameras_open\":[{\"camera_index\":1,\"stable_key\":\"camera-b-key\",\"frames\":43,\"last_frame_age_ms\":null,\"pending\":false},{\"camera_index\":0,\"stable_key\":\"camera-a-key\",\"frames\":42,\"last_frame_age_ms\":33,\"pending\":false}]") ||
+        !contains(verifiable, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\",\"frames\":1,\"last_frame_age_ms\":33,\"pending\":false},{\"camera_index\":1,\"stable_key\":\"camera-b-key\",\"frames\":0,\"last_frame_age_ms\":null,\"pending\":false}]") ||
         !contains(verifiable, "\"pip_camera_stalled\":false") ||
         !contains(verifiable, "\"microphone_permission_status\":\"authorized\"")) {
       stopServer();
       fail("state.get did not report the verifiable active camera fields");
     }
+    setDelivering(camera, "camera-b-key", true);
     (void)rpc("{\"id\":\"7f2\",\"method\":\"camera.stop\"}");
     const std::string stopped = rpc("{\"id\":\"7f3\",\"method\":\"state.get\"}");
     if (!contains(stopped, "\"active_camera_stable_key\":null") ||
@@ -885,9 +811,9 @@ int main() {
       fail("state.get did not clear the active camera fields after camera.stop");
     }
     // camera.select while nothing runs only records the program camera.
-    const int startsBefore = camera.startCalls;
+    const int startsBefore = camera.counters().startCalls;
     const std::string recorded = rpc("{\"id\":\"7f4\",\"method\":\"camera.select\",\"camera_index\":1}");
-    if (!contains(recorded, "\"opened\":false") || camera.startCalls != startsBefore) {
+    if (!contains(recorded, "\"opened\":false") || camera.counters().startCalls != startsBefore) {
       stopServer();
       fail("camera.select while stopped opened a camera");
     }
@@ -921,19 +847,19 @@ int main() {
   // microphone refuses the director visibly instead of running deaf.
   {
     const std::string on = rpc("{\"id\":\"7f9\",\"method\":\"camera.auto_director\",\"enabled\":true}");
-    if (!contains(on, "\"auto_director\":true") || !camera.audioLevelsEnabled ||
+    if (!contains(on, "\"auto_director\":true") || !camera.audioLevelsEnabled() ||
         !contains(on, "\"microphone_permission_status\":\"authorized\"")) {
       stopServer();
       fail("auto_director on did not enable the camera audio levels");
     }
     const std::string off = rpc("{\"id\":\"7f10\",\"method\":\"camera.auto_director\",\"enabled\":false}");
-    if (!contains(off, "\"auto_director\":false") || camera.audioLevelsEnabled) {
+    if (!contains(off, "\"auto_director\":false") || camera.audioLevelsEnabled()) {
       stopServer();
       fail("auto_director off did not disable the camera audio levels");
     }
-    camera.microphoneStatus = "denied";
+    camera.setMicrophonePermission("denied");
     const std::string denied = rpc("{\"id\":\"7f11\",\"method\":\"camera.auto_director\",\"enabled\":true}");
-    if (!contains(denied, "auto_director_microphone_denied") || camera.audioLevelsEnabled) {
+    if (!contains(denied, "auto_director_microphone_denied") || camera.audioLevelsEnabled()) {
       stopServer();
       fail("auto_director with a denied microphone was not refused");
     }
@@ -944,20 +870,22 @@ int main() {
         fail("refused auto_director was still enabled in the state");
       }
     }
-    camera.microphoneStatus = "authorized";
+    camera.setMicrophonePermission("authorized");
   }
 
   // state.get reports the program camera's capture format, and null while
   // the backend has none to report (no camera running).
   {
-    camera.captureFormat = std::nullopt;
+    (void)rpc("{\"id\":\"7e0\",\"method\":\"camera.stop\"}");
     const std::string withoutFormat =
         rpc("{\"id\":\"7e\",\"method\":\"state.get\"}");
     if (!contains(withoutFormat, "\"camera_format\":null,")) {
       stopServer();
       fail("state.get did not report camera_format null without a format");
     }
-    camera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.00003, 60u, "half_rate"};
+    (void)rpc("{\"id\":\"7e1\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0]}");
+    reportFormat(camera, "camera-b-key",
+                 CameraCaptureFormat{1920u, 1080u, 30.00003, 60u, "half_rate", std::nullopt});
     const std::string withFormat =
         rpc("{\"id\":\"7f\",\"method\":\"state.get\"}");
     // Plus how the program draws it (ADR-0010 addendum 2026-11-26): the
@@ -973,20 +901,25 @@ int main() {
       stopServer();
       fail("state.get did not report the camera_format object");
     }
-    camera.captureFormat = std::nullopt;
+    reportFormat(camera, "camera-b-key", std::nullopt);
   }
 
   // state.get surfaces the STICKY camera error (survives a camera list),
   // while last_error stays the live value. Decoupling is the whole point of
   // the sticky field: the UI must keep showing "camera stopped" after a scan.
-  camera.stickyError = "device_removed (0x80070490)";
-  camera.stickyErrorAtMs = 123456u;
-  camera.liveError = "";  // e.g. just after a camera.list cleared the live one
+  (void)rpc("{\"id\":\"7g0\",\"method\":\"camera.stop\"}");
+  if (!camera.updateDevice("camera-c-key",
+                           [](SyntheticCameraDevice &device) { device.openFails = true; })) {
+    stopServer();
+    fail("camera C is not scriptable");
+  }
+  (void)rpc("{\"id\":\"7g1\",\"method\":\"camera.start\",\"camera_index\":2}");
+  (void)rpc("{\"id\":\"7g2\",\"method\":\"camera.list\"}");  // clears the live error
   const std::string stateGet =
       rpc("{\"id\":\"7g\",\"method\":\"state.get\"}");
   if (!contains(stateGet,
-                "\"camera_last_error\":\"device_removed (0x80070490)\"") ||
-      !contains(stateGet, "\"camera_last_error_at\":123456") ||
+                "\"camera_last_error\":\"Synthetic camera camera-c-key failed to open at 1280x720.\"") ||
+      !contains(stateGet, "\"camera_last_error_at\":" + std::to_string(clockMs.load())) ||
       !contains(stateGet, "\"screen_capture\":{\"running\":false") ||
       !contains(stateGet, "\"captured_frames\":") ||
       !contains(stateGet, "\"title\":null") ||
@@ -1092,7 +1025,7 @@ int main() {
   // for the landscape equivalent; capture devices have no portrait modes and
   // the compositor cover-fits the frame.
   {
-    StubCameraSource portraitCamera;
+    SyntheticCameraSource portraitCamera(twoCameras());
     StubScreenCaptureSource portraitScreen;
     MeetingState portraitState;
     PreviewFrameStore portraitPreviewFrames;
@@ -1111,8 +1044,9 @@ int main() {
         portraitRpc("{\"id\":\"p1\",\"method\":\"camera.start\","
                     "\"camera_index\":0}");
     if (!contains(portraitStart, "\"reopened\":true") ||
-        portraitCamera.lastWidth != 1920u ||
-        portraitCamera.lastHeight != 1080u || portraitCamera.lastFps != 30u) {
+        portraitCamera.counters().lastOpenWidth != 1920u ||
+        portraitCamera.counters().lastOpenHeight != 1080u ||
+        portraitCamera.counters().lastOpenFps != 30u) {
       fail("portrait camera.start did not request a landscape camera mode");
     }
     portraitScreen.capabilitiesOverride.supported = true;
@@ -1133,8 +1067,7 @@ int main() {
   // released up to 30 fps (ADR-0010 addendum 2026-11-26): the capture plan,
   // keying lowering the camera, recapture, rotation and the status fields.
   {
-    StubCameraSource uhdCamera;
-    uhdCamera.uhdFps = std::vector<uint32_t>{30u};
+    SyntheticCameraSource uhdCamera(twoCameras(std::vector<uint32_t>{30u}));
     StubScreenCaptureSource uhdScreen;
     MeetingState uhdState;
     PreviewFrameStore uhdPreviewFrames;
@@ -1151,7 +1084,8 @@ int main() {
                        uhdRunning);
     };
     auto cameraFormat = [&](uint32_t width, uint32_t height) {
-      uhdCamera.captureFormat = CameraCaptureFormat{width, height, 30.0, 30u, "exact"};
+      reportFormat(uhdCamera, "camera-a-key",
+                   CameraCaptureFormat{width, height, 30.0, 30u, "exact", std::nullopt});
       const std::string state = uhdRpc("{\"id\":\"u0\",\"method\":\"state.get\"}");
       const size_t begin = state.find("\"camera_format\":");
       return begin == std::string::npos ? std::string() : state.substr(begin, state.find('}', begin) - begin + 1u);
@@ -1159,8 +1093,8 @@ int main() {
 
     const std::string started =
         uhdRpc("{\"id\":\"u1\",\"method\":\"camera.start\",\"camera_index\":0}");
-    if (!contains(started, "\"reopened\":true") || uhdCamera.lastWidth != 3840u ||
-        uhdCamera.lastHeight != 2160u || uhdCamera.lastFps != 30u) {
+    if (!contains(started, "\"reopened\":true") || uhdCamera.counters().lastOpenWidth != 3840u ||
+        uhdCamera.counters().lastOpenHeight != 2160u || uhdCamera.counters().lastOpenFps != 30u) {
       fail("portrait camera.start did not request 4K from a camera with 4K at the program rate");
     }
     const std::string uhdFormat = cameraFormat(3840u, 2160u);
@@ -1176,13 +1110,19 @@ int main() {
       fail("camera_format did not report a smaller device picture as device");
     }
 
-    // Keying on: the camera is opened again at 1080p before keying runs.
-    const int startSetsBeforeKeying = uhdCamera.startSetCalls;
+    // Sessions of the program camera opened so far.
+    const auto programSessions = [&uhdCamera] {
+      return sessions(uhdCamera.counters().opens, "camera-a-key");
+    };
+    // Keying on: the camera is opened again at 1080p before keying runs
+    // (pinned separately below, S-KEYER-2).
+    const int sessionsBeforeKeying = programSessions();
     const std::string keyed = uhdRpc(
         "{\"id\":\"u2\",\"method\":\"keyer.configure\",\"enabled\":true}");
     if (!contains(keyed, "\"camera_reopened\":true") ||
-        uhdCamera.startSetCalls != startSetsBeforeKeying + 1 ||
-        uhdCamera.lastWidth != 1920u || uhdCamera.lastHeight != 1080u ||
+        programSessions() != sessionsBeforeKeying + 1 ||
+        uhdCamera.counters().lastOpenWidth != 1920u ||
+        uhdCamera.counters().lastOpenHeight != 1080u ||
         !contains(keyed, "\"settings\":{\"enabled\":true")) {
       fail("keyer.configure did not lower the 4K camera to 1080p before keying");
     }
@@ -1195,29 +1135,31 @@ int main() {
     const std::string unkeyed = uhdRpc(
         "{\"id\":\"u3\",\"method\":\"keyer.configure\",\"enabled\":false}");
     if (!contains(unkeyed, "\"camera_reopened\":false") ||
-        uhdCamera.startSetCalls != startSetsBeforeKeying + 1) {
+        programSessions() != sessionsBeforeKeying + 1) {
       fail("keyer.configure enabled:false opened the camera again");
     }
     // ... nor does a start of the same camera without recapture ...
-    const int startsBefore = uhdCamera.startCalls;
+    const int startsBefore = uhdCamera.counters().startCalls;
     const std::string again =
         uhdRpc("{\"id\":\"u4\",\"method\":\"camera.start\",\"camera_index\":0}");
-    if (!contains(again, "\"reopened\":false") || uhdCamera.startCalls != startsBefore ||
-        uhdCamera.startSetCalls != startSetsBeforeKeying + 1) {
+    if (!contains(again, "\"reopened\":false") ||
+        uhdCamera.counters().startCalls != startsBefore ||
+        programSessions() != sessionsBeforeKeying + 1) {
       fail("camera.start of the running camera without recapture opened it again");
     }
     // ... "Restart camera" (recapture) goes back to 4K.
     const std::string recaptured = uhdRpc(
         "{\"id\":\"u5\",\"method\":\"camera.start\",\"camera_index\":0,\"recapture\":true}");
-    if (!contains(recaptured, "\"reopened\":true") || uhdCamera.lastWidth != 3840u ||
-        uhdCamera.lastHeight != 2160u) {
+    if (!contains(recaptured, "\"reopened\":true") ||
+        uhdCamera.counters().lastOpenWidth != 3840u ||
+        uhdCamera.counters().lastOpenHeight != 2160u) {
       fail("camera.start with recapture did not open the camera in 4K again");
     }
-    const int startSetsAfterRecapture = uhdCamera.startSetCalls;
+    const int sessionsAfterRecapture = programSessions();
     const std::string unchanged = uhdRpc(
         "{\"id\":\"u6\",\"method\":\"camera.start\",\"camera_index\":0,\"recapture\":true}");
     if (!contains(unchanged, "\"reopened\":false") ||
-        uhdCamera.startSetCalls != startSetsAfterRecapture) {
+        programSessions() != sessionsAfterRecapture) {
       fail("camera.start with recapture reopened although the plan did not change");
     }
 
@@ -1232,11 +1174,12 @@ int main() {
       }
     }
     // 90 on the program camera: the plan becomes 1920x1080 (turned: exactly
-    // the canvas), so it is opened again.
+    // the canvas), so it is opened again (pinned separately below, S-KEYER-5).
     const std::string turned = uhdRpc(
         "{\"id\":\"r5\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":90}");
     if (!contains(turned, "\"ok\":true,\"stable_key\":\"camera-a-key\",\"rotation\":90,\"reopened\":true") ||
-        uhdCamera.lastWidth != 1920u || uhdCamera.lastHeight != 1080u) {
+        uhdCamera.counters().lastOpenWidth != 1920u ||
+        uhdCamera.counters().lastOpenHeight != 1080u) {
       fail("camera.rotation.set 90 did not reopen the program camera at 1920x1080");
     }
     {
@@ -1255,15 +1198,15 @@ int main() {
       fail("camera_format did not report the turned camera at factor 1");
     }
     // 270 keeps the same plan: no reopen. 0 goes back to 4K and drops the entry.
-    const int startSetsTurned = uhdCamera.startSetCalls;
+    const int sessionsTurned = programSessions();
     if (!contains(uhdRpc("{\"id\":\"r6\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":270}"),
                   "\"reopened\":false") ||
-        uhdCamera.startSetCalls != startSetsTurned) {
+        programSessions() != sessionsTurned) {
       fail("camera.rotation.set 270 reopened although the plan did not change");
     }
     if (!contains(uhdRpc("{\"id\":\"r7\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\",\"rotation\":0}"),
                   "\"reopened\":true") ||
-        uhdCamera.lastWidth != 3840u) {
+        uhdCamera.counters().lastOpenWidth != 3840u) {
       fail("camera.rotation.set 0 did not reopen the camera in 4K");
     }
     {
@@ -1273,28 +1216,28 @@ int main() {
       }
     }
     // A rotation of another camera does not touch the program camera.
-    const int startSetsOther = uhdCamera.startSetCalls;
+    const int sessionsOther = programSessions();
     if (!contains(uhdRpc("{\"id\":\"r8\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":90}"),
                   "\"reopened\":false") ||
-        uhdCamera.startSetCalls != startSetsOther) {
+        programSessions() != sessionsOther) {
       fail("camera.rotation.set of another camera reopened the program camera");
     }
 
     // Without the host option the same camera stays at 1080p: host.
     Options noHost = uhdOptions;
     noHost.cameraUhdPortraitMaxFps = 0;
-    StubCameraSource hostCamera;
-    hostCamera.uhdFps = std::vector<uint32_t>{30u};
+    SyntheticCameraSource hostCamera(twoCameras(std::vector<uint32_t>{30u}));
     MeetingState hostState;
     std::atomic<bool> hostRunning{true};
     (void)handleRpc("{\"id\":\"h1\",\"method\":\"camera.start\",\"camera_index\":0}",
                     hostState, hostCamera, uhdScreen, uhdPreviewFrames, uhdRecorder,
                     nullptr, noHost, hostRunning);
-    hostCamera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact"};
+    reportFormat(hostCamera, "camera-a-key",
+                 CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact", std::nullopt});
     const std::string hostStateJson =
         handleRpc("{\"id\":\"h2\",\"method\":\"state.get\"}", hostState, hostCamera,
                   uhdScreen, uhdPreviewFrames, uhdRecorder, nullptr, noHost, hostRunning);
-    if (hostCamera.lastWidth != 1920u ||
+    if (hostCamera.counters().lastOpenWidth != 1920u ||
         !contains(hostStateJson, "\"upscaled\":true,\"upscale_reason\":\"host\"")) {
       fail("portrait camera without the host option was not reported as host");
     }
@@ -1304,7 +1247,7 @@ int main() {
     landscape.width = 1920;
     landscape.height = 1080;
     landscape.fps = 30;
-    StubCameraSource turnedCamera;
+    SyntheticCameraSource turnedCamera(twoCameras());
     MeetingState turnedState;
     std::atomic<bool> turnedRunning{true};
     auto turnedRpc = [&](const std::string &request) {
@@ -1313,9 +1256,11 @@ int main() {
     };
     (void)turnedRpc("{\"id\":\"t1\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":270}");
     (void)turnedRpc("{\"id\":\"t2\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\"}");
-    turnedCamera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact"};
+    reportFormat(turnedCamera, "camera-b-key",
+                 CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact", std::nullopt});
     const std::string turnedJson = turnedRpc("{\"id\":\"t3\",\"method\":\"state.get\"}");
-    if (turnedCamera.lastWidth != 1920u || turnedCamera.lastHeight != 1080u ||
+    if (turnedCamera.counters().lastOpenWidth != 1920u ||
+        turnedCamera.counters().lastOpenHeight != 1080u ||
         !contains(turnedJson, "\"requested_width\":1920,\"requested_height\":1080,"
                               "\"rotation\":270,\"fit\":\"contain\",\"scale_factor\":0.563,"
                               "\"upscaled\":false,\"upscale_reason\":null")) {
@@ -1327,8 +1272,14 @@ int main() {
   // Review findings 2026-11-26: enumerations, a failed keyer reopen and the
   // reason of a conference camera.
   {
-    StubCameraSource reviewCamera;
-    reviewCamera.uhdFps = std::vector<uint32_t>{30u};
+    SyntheticCameraSource reviewCamera(twoCameras(std::vector<uint32_t>{30u}));
+    const auto failOpensAt = [&reviewCamera](std::vector<uint32_t> widths) {
+      if (!reviewCamera.updateDevice("camera-b-key", [&widths](SyntheticCameraDevice &device) {
+            device.openFailsAtWidths = widths;
+          })) {
+        fail("unknown test camera");
+      }
+    };
     StubScreenCaptureSource reviewScreen;
     MeetingState reviewState;
     PreviewFrameStore reviewPreviewFrames;
@@ -1351,7 +1302,7 @@ int main() {
     const std::string stored = reviewRpc(
         "{\"id\":\"v1\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":90}");
     if (!contains(stored, "\"ok\":true") || !contains(stored, "\"reopened\":false") ||
-        reviewCamera.listCalls != 0) {
+        reviewCamera.counters().listCalls != 0) {
       fail("camera.rotation.set without a running camera enumerated the cameras");
     }
     {
@@ -1370,27 +1321,27 @@ int main() {
         fail("camera.start did not apply the rotation stored before it");
       }
     }
-    if (reviewCamera.listCalls != 1) {
+    if (reviewCamera.counters().listCalls != 1) {
       fail("camera.start with a stable_key enumerated the cameras more than once");
     }
     // Starting the running camera again (connection flows of other clients)
     // enumerates nothing by index, once by stable_key.
     (void)reviewRpc("{\"id\":\"v3\",\"method\":\"camera.start\",\"camera_index\":1}");
-    if (reviewCamera.listCalls != 1) {
+    if (reviewCamera.counters().listCalls != 1) {
       fail("camera.start of the running camera by index enumerated the cameras");
     }
     (void)reviewRpc("{\"id\":\"v4\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\"}");
-    if (reviewCamera.listCalls != 2 || reviewCamera.startCalls != 1) {
+    if (reviewCamera.counters().listCalls != 2 || reviewCamera.counters().startCalls != 1) {
       fail("camera.start of the running camera by stable_key enumerated more than once or reopened");
     }
 
     // Keying on while an upright 4K camera runs, and the set cannot be
     // opened at 1080p: an error, keying stays off, the camera runs in 4K again.
     (void)reviewRpc("{\"id\":\"v5\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-b-key\",\"rotation\":0}");
-    if (reviewCamera.lastWidth != 3840u) {
+    if (reviewCamera.counters().lastOpenWidth != 3840u) {
       fail("camera.rotation.set 0 did not open the upright camera in 4K");
     }
-    reviewCamera.failStartSetWidths = {1920u};
+    failOpensAt({1920u});
     const std::string keyFailed = reviewRpc(
         "{\"id\":\"v6\",\"method\":\"keyer.configure\",\"enabled\":true}");
     if (!contains(keyFailed, "\"code\":\"camera_reopen_failed\"") ||
@@ -1405,12 +1356,12 @@ int main() {
         fail("a failed keyer reopen left keying on or the camera off");
       }
     }
-    if (!reviewCamera.isRunning() || reviewCamera.lastWidth != 3840u) {
+    if (!reviewCamera.isRunning() || reviewCamera.counters().lastOpenWidth != 3840u) {
       fail("a failed keyer reopen did not open the camera at its former size");
     }
     // Neither size opens any more: the error and the state say the camera
     // is off, keying stays off.
-    reviewCamera.failStartSetWidths = {1920u, 3840u};
+    failOpensAt({1920u, 3840u});
     const std::string dark = reviewRpc(
         "{\"id\":\"v7\",\"method\":\"keyer.configure\",\"enabled\":true}");
     if (!contains(dark, "\"code\":\"camera_reopen_failed\"") ||
@@ -1425,13 +1376,13 @@ int main() {
         fail("a camera off after a failed keyer reopen was not reported off");
       }
     }
-    reviewCamera.failStartSetWidths.clear();
+    failOpensAt({});
 
     // A conference set planned for its first camera (4K): the second camera
     // has no 4K mode and runs 1080p; in the program it is camera_size.
-    StubCameraSource setCamera;
-    setCamera.uhdFps = std::vector<uint32_t>{30u};
-    setCamera.secondWithoutUhd = true;
+    SyntheticCameraSource setCamera(
+        {testCamera("camera-a-key", "Camera A", std::vector<uint32_t>{30u}),
+         testCamera("camera-b-key", "Camera B", std::vector<uint32_t>{})});
     MeetingState setState;
     std::atomic<bool> setRunning{true};
     auto setRpc = [&](const std::string &request) {
@@ -1441,11 +1392,15 @@ int main() {
     (void)setRpc(
         "{\"id\":\"s1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
         "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}");
-    if (setCamera.lastWidth != 3840u || setCamera.listCalls != 1) {
+    if (setCamera.counters().lastOpenWidth != 3840u || setCamera.counters().listCalls != 1) {
       fail("camera.open_set did not plan 4K for its first camera with one enumeration");
     }
     (void)setRpc("{\"id\":\"s2\",\"method\":\"camera.program_select\",\"camera_index\":1}");
-    setCamera.captureFormat = CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact"};
+    // Both run 1080p although the set was opened in 4K.
+    for (const char *key : {"camera-a-key", "camera-b-key"}) {
+      reportFormat(setCamera, key,
+                   CameraCaptureFormat{1920u, 1080u, 30.0, 30u, "exact", std::nullopt});
+    }
     const std::string setJson = setRpc("{\"id\":\"s3\",\"method\":\"state.get\"}");
     if (!contains(setJson, "\"upscaled\":true,\"upscale_reason\":\"camera_size\"")) {
       std::cerr << setJson << std::endl;
@@ -1456,6 +1411,413 @@ int main() {
     if (!contains(setRpc("{\"id\":\"s5\",\"method\":\"state.get\"}"),
                   "\"upscaled\":true,\"upscale_reason\":\"device\"")) {
       fail("the first camera of a 4K set running 1080p was not reported as device");
+    }
+  }
+
+  // PreviewFrameStore is shared by the virtual camera's raw stream, the WebRTC
+  // program stream and the MJPEG preview. Stopping the virtual camera leaves
+  // it alone (another reader may be on it); stopping the camera retires the
+  // picture of that camera at once. Both ask the pipeline for a new frame,
+  // which decides what the store holds from then on (PreviewPublishGate).
+  {
+    SyntheticCameraSource storeCamera(twoCameras());
+    StubScreenCaptureSource storeScreen;
+    MeetingState storeState;
+    PreviewFrameStore storeFrames;
+    MeetingRecorder storeRecorder;
+    Options storeOptions;
+    std::atomic<bool> storeRunning{true};
+    auto storeRpc = [&](const std::string &request) {
+      return handleRpc(request, storeState, storeCamera, storeScreen,
+                       storeFrames, storeRecorder, nullptr, storeOptions,
+                       storeRunning);
+    };
+    // What the pipeline does on its next tick: it renders, and clears the flag.
+    auto takeProgramDirty = [&] {
+      std::lock_guard<std::mutex> lock(storeState.mutex);
+      const bool dirty = storeState.programDirty;
+      storeState.programDirty = false;
+      return dirty;
+    };
+    const std::vector<uint8_t> picture(2u * 2u * 4u, 200u);
+    PreviewFrame stored;
+
+    (void)storeRpc("{\"id\":\"f1\",\"method\":\"camera.start\",\"camera_index\":0}");
+    (void)storeRpc("{\"id\":\"f2\",\"method\":\"output.vcam.raw.start\"}");
+    storeFrames.publish(2u, 2u, picture.data(), picture.size());
+    const uint64_t publishedSequence = storeFrames.sequence();
+    (void)takeProgramDirty();
+
+    const std::string rawStop =
+        storeRpc("{\"id\":\"f3\",\"method\":\"output.vcam.raw.stop\"}");
+    bool rawRunning = true;
+    {
+      std::lock_guard<std::mutex> lock(storeState.mutex);
+      rawRunning = storeState.vcamRawRunning;
+    }
+    if (!contains(rawStop, "\"running\":false") || rawRunning) {
+      fail("output.vcam.raw.stop did not stop the raw stream");
+    }
+    if (!storeFrames.copyLatest(stored) ||
+        storeFrames.sequence() != publishedSequence) {
+      fail("output.vcam.raw.stop blanked the frame store other outputs read");
+    }
+    if (!takeProgramDirty()) {
+      fail("output.vcam.raw.stop did not ask the pipeline for a new frame");
+    }
+
+    (void)storeRpc("{\"id\":\"f4\",\"method\":\"camera.stop\"}");
+    if (storeFrames.copyLatest(stored) ||
+        storeFrames.copyLatestIfNew(0u, stored)) {
+      fail("camera.stop left the picture of the stopped camera in the frame store");
+    }
+    if (!takeProgramDirty()) {
+      fail("camera.stop did not ask the pipeline for a frame without the camera");
+    }
+  }
+
+  // camera.synthetic.fault exists only in a helper started with
+  // --synthetic-cameras; everywhere else it is an unknown method and changes
+  // nothing.
+  {
+    SyntheticCameraSource faultCamera(twoCameras());
+    Options plain;
+    Options synthetic;
+    synthetic.syntheticCameras = true;
+    DirectRpc plainRpc(faultCamera, plain);
+    DirectRpc syntheticRpc(faultCamera, synthetic);
+    const std::string stall =
+        "{\"id\":\"x1\",\"method\":\"camera.synthetic.fault\","
+        "\"stable_key\":\"camera-b-key\",\"delivering\":false}";
+    if (!contains(plainRpc(stall), "\"code\":\"unknown_method\"")) {
+      fail("camera.synthetic.fault answered without --synthetic-cameras");
+    }
+    if (!contains(syntheticRpc("{\"id\":\"x2\",\"method\":\"camera.synthetic.fault\"}"),
+                  "{\"stable_key\":\"camera-b-key\",\"camera_index\":1,\"delivering\":true,")) {
+      fail("camera.synthetic.fault without the flag changed the script");
+    }
+    if (!contains(syntheticRpc(stall),
+                  "{\"stable_key\":\"camera-b-key\",\"camera_index\":1,\"delivering\":false,"
+                  "\"open_delay_ms\":0,\"open_fails\":false,\"opens\":0,\"closes\":0}")) {
+      fail("camera.synthetic.fault did not stall camera B");
+    }
+    if (!contains(syntheticRpc("{\"id\":\"x3\",\"method\":\"camera.synthetic.fault\","
+                               "\"stable_key\":\"nope\",\"open_fails\":true}"),
+                  "\"code\":\"invalid_params\"")) {
+      fail("camera.synthetic.fault accepted an unknown camera");
+    }
+  }
+
+  // state.get continuity: every capture session of a device is counted when
+  // it opens and when it closes, a new session gets a new token, the entry
+  // stays after the close, and reading changes nothing. Without a program
+  // loop no camera picture is on air and no tick is counted.
+  {
+    SyntheticCameraSource sessionCamera(twoCameras());
+    DirectRpc rpc(sessionCamera, Options{});
+    const auto continuity = [&rpc] {
+      return extractObjectField(rpc("{\"id\":\"c0\",\"method\":\"state.get\"}"),
+                                "continuity");
+    };
+    const auto cameraA = [](const std::string &counters) {
+      return extractObjectField(extractObjectField(counters, "camera_sessions"),
+                                "camera-a-key");
+    };
+    if (continuity() !=
+        "{\"camera_sessions\":{},\"program_camera\":{\"current_ms\":null,\"max_ms\":0,"
+        "\"max_10s_ms\":0,\"stale_total_ms\":0},\"vcam_raw_connects\":0,"
+        "\"ticks_without_camera_layer\":0}") {
+      fail("state.get continuity of a fresh helper is not empty");
+    }
+    (void)rpc("{\"id\":\"c1\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string started = continuity();
+    const std::string firstToken = extractStringField(cameraA(started), "session_token");
+    if (firstToken.empty() || extractIntField(cameraA(started), "opens", -1) != 1 ||
+        extractIntField(cameraA(started), "closes", -1) != 0 ||
+        contains(started, "camera-b-key")) {
+      fail("continuity did not count the opened camera session");
+    }
+    if (continuity() != started) {
+      fail("reading state.get changed the continuity counters");
+    }
+    // Stop and start again: one close, one open, a new token.
+    (void)rpc("{\"id\":\"c2\",\"method\":\"camera.stop\"}");
+    const std::string stopped = continuity();
+    if (extractStringField(cameraA(stopped), "session_token") != firstToken ||
+        extractIntField(cameraA(stopped), "opens", -1) != 1 ||
+        extractIntField(cameraA(stopped), "closes", -1) != 1) {
+      fail("continuity did not count the closed camera session");
+    }
+    (void)rpc("{\"id\":\"c3\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string restarted = continuity();
+    const std::string secondToken = extractStringField(cameraA(restarted), "session_token");
+    if (secondToken.empty() || secondToken == firstToken ||
+        extractIntField(cameraA(restarted), "opens", -1) != 2 ||
+        extractIntField(cameraA(restarted), "closes", -1) != 1) {
+      fail("continuity kept the token of a closed session");
+    }
+    // The recovery reopen of the backend (a device error): the same.
+    if (!sessionCamera.recoverCamera(sessionCamera.activeCameraIndex(), 1280u, 720u, 30u)) {
+      fail("the test camera did not recover");
+    }
+    const std::string recovered = continuity();
+    const std::string thirdToken = extractStringField(cameraA(recovered), "session_token");
+    if (thirdToken.empty() || thirdToken == secondToken ||
+        extractIntField(cameraA(recovered), "opens", -1) != 3 ||
+        extractIntField(cameraA(recovered), "closes", -1) != 2) {
+      fail("continuity did not count the recovery reopen");
+    }
+  }
+
+  // --- Pinned defects -------------------------------------------------------
+  // Each block asserts TODAY's behaviour of the control server over the test
+  // camera (macOS rules, capture/camera_synthetic.h). None of it is wanted:
+  // the fix package for the named audit findings inverts the check.
+  // Proof: unless a block says otherwise, the asserted behaviour is real code
+  // (the control server and the pure planners the macOS backend shares). A
+  // part marked "copy" is the test camera's copy of camera_avfoundation.mm:
+  // it proves nothing about the backend, and a fix there must change
+  // camera_synthetic.cpp in the same pull request or the pin stays green.
+  Options landscapeOptions;
+  landscapeOptions.width = 1280;
+  landscapeOptions.height = 720;
+  landscapeOptions.fps = 30;
+  Options uhdPortraitOptions;
+  uhdPortraitOptions.width = 1080;
+  uhdPortraitOptions.height = 1920;
+  uhdPortraitOptions.fps = 30;
+  uhdPortraitOptions.cameraUhdPortraitMaxFps = 30;
+  const std::string openBoth =
+      "{\"id\":\"s1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
+      "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}";
+
+  // Pinned (MAC-V6, CTRL-V2, S-MULTI-4); inverted by the fix package: the
+  // same camera.open_set sent again after a cut (a reload, a second client)
+  // moves the program back to its first camera, although no device changed.
+  {
+    SyntheticCameraSource pinCamera(twoCameras());
+    DirectRpc rpc(pinCamera, landscapeOptions);
+    (void)rpc(openBoth);
+    (void)rpc("{\"id\":\"s2\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-b-key\"}");
+    if (pinCamera.activeCameraStableKey() != "camera-b-key") {
+      fail("pin MAC-V6: the cut to camera B did not happen");
+    }
+    const auto before = pinCamera.counters();
+    (void)rpc(openBoth);
+    if (pinCamera.activeCameraStableKey() != "camera-a-key" ||
+        !contains(rpc("{\"id\":\"s3\",\"method\":\"state.get\"}"),
+                  "\"active_camera_stable_key\":\"camera-a-key\"") ||
+        pinCamera.counters().opens != before.opens ||
+        pinCamera.counters().closes != before.closes) {
+      fail("pin MAC-V6: a repeated open_set kept the program on camera B "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (CTRL-10, MAC-V3); inverted by the fix package: a failed
+  // camera.open_set drops the camera that runs. (a) The requested camera is
+  // listed but does not open: the running camera is closed anyway and
+  // nothing is on air. (b) No requested camera resolves: the backend keeps
+  // its camera, but the state says no camera runs.
+  // Proof: camera_running:false after a failed set is real code (control
+  // server); closing the running camera in (a) and keeping it in (b) is the
+  // copy of the macOS startSet.
+  {
+    SyntheticCameraSource pinCamera(twoCameras());
+    DirectRpc rpc(pinCamera, landscapeOptions);
+    const auto setOpenFails = [&pinCamera](bool fails) {
+      if (!pinCamera.updateDevice("camera-b-key", [fails](SyntheticCameraDevice &device) {
+            device.openFails = fails;
+          })) {
+        fail("unknown test camera");
+      }
+    };
+    (void)rpc("{\"id\":\"s4\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setOpenFails(true);
+    const std::string failed = rpc(
+        "{\"id\":\"s5\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
+        "\"camera_stable_keys\":[\"camera-b-key\"]}");
+    if (!contains(failed, "\"code\":\"camera_start_failed\"") || pinCamera.isRunning() ||
+        sessions(pinCamera.counters().closes, "camera-a-key") != 1 ||
+        !contains(rpc("{\"id\":\"s6\",\"method\":\"state.get\"}"), "\"camera_running\":false")) {
+      fail("pin CTRL-10: a failed open_set kept the running camera "
+           "(the fix package inverts this check)");
+    }
+    setOpenFails(false);
+    (void)rpc("{\"id\":\"s7\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string unresolved = rpc(
+        "{\"id\":\"s8\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
+        "\"camera_stable_keys\":[\"missing-key\"]}");
+    const std::string afterUnresolved = rpc("{\"id\":\"s9\",\"method\":\"state.get\"}");
+    if (!contains(unresolved, "\"code\":\"camera_start_failed\"") || !pinCamera.isRunning() ||
+        !contains(afterUnresolved, "\"camera_running\":false") ||
+        !contains(afterUnresolved, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\"")) {
+      fail("pin MAC-V3: a failed open_set no longer reports the running camera as off "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (CTRL-12, MAC-2; cluster "Camera identity by enumeration index");
+  // inverted by the fix package: after the device list changes order, a cut
+  // by stable key resolves to the new index, and the session under that
+  // index holds the other device. Asked for camera A, the program shows B.
+  // Proof: the stable key resolved against the new list (program_index:1)
+  // is real code (control server); sessions keyed by the index they were
+  // opened under are the copy of the macOS backend.
+  {
+    SyntheticCameraSource pinCamera(twoCameras());
+    DirectRpc rpc(pinCamera, landscapeOptions);
+    (void)rpc(openBoth);  // A opened under index 0, B under index 1
+    pinCamera.setDeviceOrder({"camera-b-key", "camera-a-key"});
+    const std::string cut = rpc(
+        "{\"id\":\"s10\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a-key\"}");
+    if (!contains(cut, "\"program_index\":1") ||
+        pinCamera.activeCameraStableKey() != "camera-b-key") {
+      fail("pin CTRL-12: the cut after a reorder hit the requested camera "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Pinned (S-KEYER-2, S-KEYER-5, CTRL-5; cluster "Close-before-open on any
+  // size/fps re-plan"); inverted by the fix package: keyer.configure and
+  // camera.rotation.set close the running program camera and open it again.
+  {
+    SyntheticCameraSource pinCamera(twoCameras(std::vector<uint32_t>{30u}));
+    DirectRpc rpc(pinCamera, uhdPortraitOptions);
+    (void)rpc("{\"id\":\"s11\",\"method\":\"camera.start\",\"camera_index\":0}");
+    const auto closesOfA = [&pinCamera] {
+      return sessions(pinCamera.counters().closes, "camera-a-key");
+    };
+    const auto opensOfA = [&pinCamera] {
+      return sessions(pinCamera.counters().opens, "camera-a-key");
+    };
+    // Rotation of the program camera: 4K upright -> 1080p turned -> 4K.
+    const std::string turned = rpc(
+        "{\"id\":\"s12\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\","
+        "\"rotation\":90}");
+    if (!contains(turned, "\"reopened\":true") || closesOfA() != 1 || opensOfA() != 2) {
+      fail("pin S-KEYER-5: camera.rotation.set did not reopen the camera "
+           "(the fix package inverts this check)");
+    }
+    (void)rpc("{\"id\":\"s13\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\","
+              "\"rotation\":0}");
+    // Keying on the 4K camera: 1080p.
+    const std::string keyed =
+        rpc("{\"id\":\"s14\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    if (!contains(keyed, "\"camera_reopened\":true") || closesOfA() != 3 || opensOfA() != 4) {
+      fail("pin S-KEYER-2: keyer.configure did not reopen the camera "
+           "(the fix package inverts this check)");
+    }
+  }
+
+  // Wake and unlock (CTRL-V1, MGR-2, MAC-V4, CTRL-4; cluster "Resume/unlock
+  // hook sends camera.reopen"; inverts the pin of the test-camera package):
+  // camera.wake touches no camera, also not one whose plan changed since it
+  // was opened, and only arms the stall watch's grace. camera.reopen is gone.
+  {
+    SyntheticCameraSource pinCamera(twoCameras(std::vector<uint32_t>{30u}));
+    DirectRpc rpc(pinCamera, uhdPortraitOptions);
+    (void)rpc("{\"id\":\"s15\",\"method\":\"camera.start\",\"camera_index\":0}");
+    // Keying on lowers the camera to 1080p, keying off leaves it there.
+    (void)rpc("{\"id\":\"s16\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    (void)rpc("{\"id\":\"s17\",\"method\":\"keyer.configure\",\"enabled\":false}");
+    const auto before = pinCamera.counters();
+    const auto calledAt = std::chrono::steady_clock::now();
+    const std::string woke = rpc("{\"id\":\"s18\",\"method\":\"camera.wake\"}");
+    const auto after = pinCamera.counters();
+    if (!contains(woke, "\"ok\":true") || !contains(woke, "\"grace_ms\":3000") ||
+        after.reopenCalls != before.reopenCalls || after.startCalls != before.startCalls ||
+        after.startSetCalls != before.startSetCalls ||
+        after.recoverCalls != before.recoverCalls || after.listCalls != before.listCalls ||
+        sessions(after.opens, "camera-a-key") != sessions(before.opens, "camera-a-key") ||
+        sessions(after.closes, "camera-a-key") != sessions(before.closes, "camera-a-key")) {
+      fail("camera.wake touched the camera");
+    }
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      if (rpc.state().cameraStallGraceUntil < calledAt + std::chrono::milliseconds(2900)) {
+        fail("camera.wake did not arm the stall grace");
+      }
+    }
+    if (!contains(rpc("{\"id\":\"s19\",\"method\":\"camera.reopen\"}"),
+                  "\"code\":\"unknown_method\"")) {
+      fail("camera.reopen still exists");
+    }
+  }
+
+  // camera.start restarts a stalled program camera (the program loop's
+  // flag, kept until a frame comes). A camera.start right after that
+  // restart, before the new session's first frame, does not restart it
+  // again; one stall window later it does.
+  {
+    SyntheticCameraSource stallCamera(twoCameras());
+    DirectRpc rpc(stallCamera, landscapeOptions);
+    setDelivering(stallCamera, "camera-a-key", false);
+    const std::string start =
+        "{\"id\":\"s20\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}";
+    (void)rpc(start);
+    const auto opensOfA = [&stallCamera] {
+      return sessions(stallCamera.counters().opens, "camera-a-key");
+    };
+    // The loop's flag, and an open older than one stall window.
+    const auto stalledSince = [&rpc](std::chrono::milliseconds openedAgo) {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().cameraStalled = true;
+      rpc.state().programCameraOpenedAt = std::chrono::steady_clock::now() - openedAgo;
+    };
+    const int opensBefore = opensOfA();
+    stalledSince(std::chrono::milliseconds(2000));
+    const std::string restarted = rpc(start);
+    const std::string repeated = rpc(start);
+    if (!contains(restarted, "\"reopened\":true") || !contains(repeated, "\"reopened\":false") ||
+        opensOfA() != opensBefore + 1) {
+      std::cerr << restarted << "\n" << repeated << std::endl;
+      fail("a camera.start right after the restart of a stalled camera restarted it again");
+    }
+    stalledSince(std::chrono::milliseconds(1500));
+    if (!contains(rpc(start), "\"reopened\":true") || opensOfA() != opensBefore + 2) {
+      fail("a camera still stalled one window after its restart was not restarted");
+    }
+  }
+
+  // camera.open_set stamps the open time only when it opened the program
+  // camera. An additive set that keeps the running program session leaves
+  // it, so a camera.start of the stalled program camera right after the set
+  // still restarts it.
+  {
+    SyntheticCameraSource setCamera(twoCameras());
+    DirectRpc rpc(setCamera, landscapeOptions);
+    setDelivering(setCamera, "camera-a-key", false);
+    const auto openedAt = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraOpenedAt;
+    };
+    const auto opensOfA = [&setCamera] {
+      return sessions(setCamera.counters().opens, "camera-a-key");
+    };
+    const auto beforeFirstSet = std::chrono::steady_clock::now();
+    (void)rpc("{\"id\":\"s21\",\"method\":\"camera.open_set\",\"camera_indices\":[0]}");
+    if (opensOfA() != 1 || openedAt() < beforeFirstSet) {
+      fail("a camera.open_set that opened the program camera did not stamp its open time");
+    }
+    const auto stalledAt = std::chrono::steady_clock::now() - std::chrono::milliseconds(2000);
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().cameraStalled = true;
+      rpc.state().programCameraOpenedAt = stalledAt;
+    }
+    const std::string added =
+        rpc("{\"id\":\"s22\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1]}");
+    if (!contains(added, "\"ok\":true") || opensOfA() != 1 || openedAt() != stalledAt) {
+      std::cerr << added << std::endl;
+      fail("an additive camera.open_set stamped the open time of the program camera it kept");
+    }
+    const std::string restarted =
+        rpc("{\"id\":\"s23\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    if (!contains(restarted, "\"reopened\":true") || opensOfA() != 2) {
+      std::cerr << restarted << std::endl;
+      fail("a camera.start of the stalled program camera right after an additive "
+           "camera.open_set did not restart it");
     }
   }
 

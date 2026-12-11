@@ -83,6 +83,7 @@ set(MEETING_HELPER_SOURCES
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
   src/capture/camera_capture_plan.cpp
+  src/capture/camera_synthetic.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
   src/capture/screen_capture_source.cpp
@@ -105,6 +106,7 @@ set(MEETING_HELPER_SOURCES
   src/keyer/modnet_keyer.cpp
   src/keyer/openvino_keyer.cpp
   src/keyer/ort_session_options_policy.cpp
+  src/lab/camera_lab.cpp
   src/main.cpp
   src/pipeline/compositor_input_selection.cpp
   src/pipeline/frame_pipeline.cpp
@@ -142,8 +144,10 @@ endif()
 if(APPLE)
   enable_language(OBJCXX)
   list(APPEND MEETING_HELPER_SOURCES
+    src/capture/avfoundation_capture_format.mm
     src/capture/camera_avfoundation.mm
     src/capture/screen_capture_sck.mm
+    src/lab/camera_lab_avfoundation.mm
     src/compose/metal_compositor.mm
     src/compose/metal_device.mm
     src/keyer/vision_keyer.mm
@@ -170,10 +174,16 @@ if(APPLE)
   set_source_files_properties(src/recorder/recorder_video_worker.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
   )
+  set_source_files_properties(src/capture/avfoundation_capture_format.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+  )
   set_source_files_properties(src/capture/camera_avfoundation.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
   )
   set_source_files_properties(src/capture/screen_capture_sck.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+  )
+  set_source_files_properties(src/lab/camera_lab_avfoundation.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
   )
   set_source_files_properties(src/compose/metal_compositor.mm PROPERTIES
@@ -192,6 +202,7 @@ elseif(WIN32)
   list(APPEND MEETING_HELPER_SOURCES
     src/capture/camera_mediafoundation.cpp
     src/capture/screen_capture_wgc.cpp
+    src/lab/camera_lab_mediafoundation.cpp
     src/recorder/meeting_recorder_mediafoundation.cpp
     src/recorder/recording_probe_mediafoundation.cpp
     src/compose/d3d11_compositor.cpp
@@ -404,6 +415,16 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/framebus_reader_log_gate_test.cpp
     src/pipeline/framebus_reader_log_gate.cpp
   )
+  add_executable(framebus_writer_test
+    tests/framebus_writer_test.cpp
+    Shared/src/framebus_writer.c
+    ../vcam-helper/Shared/src/framebus_reader.c
+  )
+  target_include_directories(framebus_writer_test PRIVATE
+    Shared/include
+    ../vcam-helper/Shared/include
+    ../framebus/include
+  )
   add_executable(staging_readback_ring_test
     tests/staging_readback_ring_test.cpp
   )
@@ -484,9 +505,27 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(camera_warm_switch_test
     tests/camera_warm_switch_test.cpp
   )
+  # The scriptable test camera (also the helper's --synthetic-cameras mode).
+  add_executable(camera_synthetic_test
+    tests/camera_synthetic_test.cpp
+    src/capture/camera_synthetic.cpp
+  )
+  # The camera lab's measuring and reporting (--camera-lab) on the
+  # synthetic camera; the device probes are not linked.
+  add_executable(camera_lab_test
+    tests/camera_lab_test.cpp
+    src/lab/camera_lab.cpp
+    src/capture/camera_synthetic.cpp
+  )
+  # Continuity counters of state.get: capture sessions per device and the
+  # age of the program's camera picture (header-only).
+  add_executable(continuity_counters_test
+    tests/continuity_counters_test.cpp
+  )
   add_executable(frame_pipeline_gating_test
     tests/frame_pipeline_gating_test.cpp
     src/pipeline/frame_pipeline_gating.cpp
+    src/preview/preview_frame_store.cpp
   )
   add_executable(retained_mask_selection_test
     tests/retained_mask_selection_test.cpp
@@ -571,6 +610,10 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(raw_frame_connect_state_test
     tests/raw_frame_connect_state_test.cpp
   )
+  add_executable(preview_frame_store_test
+    tests/preview_frame_store_test.cpp
+    src/preview/preview_frame_store.cpp
+  )
   add_executable(raw_frame_server_test
     tests/raw_frame_server_test.cpp
     src/preview/raw_frame_record.cpp
@@ -613,6 +656,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
     src/capture/camera_source.cpp
+    src/capture/camera_synthetic.cpp
     src/capture/screen_capture_source.cpp
     src/capture/screen_capture_stub.cpp
     src/output/vcam_controller.cpp
@@ -665,6 +709,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     recording_codec_test
     recording_probe_test
     framebus_reader_log_gate_test
+    framebus_writer_test
     staging_readback_ring_test
     d3d_adapter_select_test
     pixel_swizzle_test
@@ -676,6 +721,9 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_reopen_policy_test
     camera_set_plan_test
     camera_warm_switch_test
+    camera_synthetic_test
+    camera_lab_test
+    continuity_counters_test
     latest_frame_slot_test
     guarded_frame_slot_test
     screen_capture_source_test
@@ -710,6 +758,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     vcam_shm_layout_test
     vcam_shm_retry_state_test
     raw_frame_connect_state_test
+    preview_frame_store_test
     raw_frame_server_test
   )
     target_include_directories(${helper_test} PRIVATE src)
@@ -742,6 +791,9 @@ if(MEETING_HELPER_BUILD_TESTS)
     endif()
     add_test(NAME ${helper_test} COMMAND ${helper_test})
   endforeach()
+  # A lab that waits for a probe before it reads frames blocks on the fake
+  # clock; the timeout turns that into a failure.
+  set_tests_properties(camera_lab_test PROPERTIES TIMEOUT 60)
 
   if(WIN32)
     target_include_directories(shm_frame_reader_no_frame_test PRIVATE src)
@@ -760,6 +812,57 @@ if(MEETING_HELPER_BUILD_TESTS)
     target_link_libraries(vcam_shm_publisher_test PRIVATE advapi32)
     add_test(NAME vcam_shm_publisher_test COMMAND vcam_shm_publisher_test)
   endif()
+
+  # The real program loop (runFramePipeline) on a thread with the synthetic
+  # camera, driven through handleRpc: the helper's sources without main.cpp
+  # and without anything that reaches a device (the camera and screen capture
+  # backends, src/recorder, src/live with the program stream, src/macos,
+  # src/lab), the recorder and stream stubs in their place. Built without the ONNX
+  # Runtime/OpenVINO defines like matting_backend_test; the CPU compositor is
+  # forced so the run is the same with and without a GPU.
+  set(FRAME_PIPELINE_LOOP_TEST_SOURCES ${MEETING_HELPER_SOURCES})
+  list(FILTER FRAME_PIPELINE_LOOP_TEST_SOURCES EXCLUDE REGEX
+    "^src/(main\\.cpp|lab/|live/|macos/|recorder/|capture/(avfoundation_capture_format|camera_(avfoundation|mediafoundation|stub)|screen_capture_(sck|wgc))\\.)"
+  )
+  list(APPEND FRAME_PIPELINE_LOOP_TEST_SOURCES
+    tests/frame_pipeline_loop_test.cpp
+    src/live/program_stream_stub.cpp
+    src/recorder/meeting_recorder_stub.cpp
+  )
+  add_executable(frame_pipeline_loop_test ${FRAME_PIPELINE_LOOP_TEST_SOURCES})
+  target_include_directories(frame_pipeline_loop_test PRIVATE
+    src
+    Shared/include
+    ../vcam-helper/Shared/include
+    ../framebus/include
+    third_party/stb
+  )
+  target_link_libraries(frame_pipeline_loop_test PRIVATE helper_common live_stream_core)
+  if(WIN32)
+    target_compile_definitions(frame_pipeline_loop_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    # The helper's list (compositor, keyer runtime, control server, QoS).
+    target_link_libraries(frame_pipeline_loop_test PRIVATE ws2_32 mf mfplat mfreadwrite mfuuid ole32 shlwapi shell32 d3d11 dxgi d3d12 d3dcompiler avrt winmm dbghelp advapi32 windowsapp dwmapi)
+  elseif(APPLE)
+    target_link_libraries(frame_pipeline_loop_test PRIVATE pthread
+      "-framework Accelerate"
+      "-framework CoreGraphics"
+      "-framework CoreImage"
+      "-framework CoreML"
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework ImageIO"
+      "-framework Metal"
+      "-framework MetalPerformanceShaders"
+      "-framework Vision"
+    )
+  else()
+    target_link_libraries(frame_pipeline_loop_test PRIVATE pthread dl)
+  endif()
+  add_test(NAME frame_pipeline_loop_test COMMAND frame_pipeline_loop_test)
+  set_tests_properties(frame_pipeline_loop_test PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0;BROADIFY_MEETING_GPU_COMPOSITOR_D3D11=0"
+  )
 
   if(APPLE)
     # Exercises the production AVAssetWriter configuration across fragment

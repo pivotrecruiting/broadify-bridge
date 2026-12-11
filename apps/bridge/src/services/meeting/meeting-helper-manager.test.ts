@@ -21,6 +21,7 @@ import {
   resolveMeetingHelperCameraUhdPortraitArgs,
   resolveMeetingHelperPath,
   resolveMeetingHelperForwardedEnvArgs,
+  resolveMeetingHelperStallRecoveryArgs,
   resolveMeetingModelsDir,
 } from "./meeting-helper-manager.js";
 import {
@@ -727,6 +728,32 @@ describe("meeting-helper-manager", () => {
           BROADIFY_MEETING_GPU_PIPELINE: "0\nBROADIFY_MEETING_GPU_REFINE=0",
         }),
       ).toEqual([]);
+    });
+  });
+
+  describe("resolveMeetingHelperStallRecoveryArgs", () => {
+    it("passes BROADIFY_MEETING_STALL_RECOVERY 0 or 1 as --stall-recovery", () => {
+      expect(
+        resolveMeetingHelperStallRecoveryArgs({
+          BROADIFY_MEETING_STALL_RECOVERY: "0",
+        }),
+      ).toEqual(["--stall-recovery", "0"]);
+      expect(
+        resolveMeetingHelperStallRecoveryArgs({
+          BROADIFY_MEETING_STALL_RECOVERY: "1",
+        }),
+      ).toEqual(["--stall-recovery", "1"]);
+    });
+
+    it("leaves the helper's platform default without a valid value", () => {
+      expect(resolveMeetingHelperStallRecoveryArgs({})).toEqual([]);
+      for (const value of ["", "true", "yes", " 1", "1\n--run"]) {
+        expect(
+          resolveMeetingHelperStallRecoveryArgs({
+            BROADIFY_MEETING_STALL_RECOVERY: value,
+          }),
+        ).toEqual([]);
+      }
     });
   });
 
@@ -2119,6 +2146,26 @@ describe("meeting-helper-manager", () => {
         });
       });
 
+      it("counts the exit after its own kill as control_channel_lost", async () => {
+        const { manager, internals } = armRunningManager(
+          jest.fn().mockImplementation(notReachable),
+        );
+
+        for (let i = 0; i < 5; i += 1) {
+          await manager.getFullStatus();
+        }
+        await awaitWin32GracefulKill();
+        internals.handleProcessExit(null);
+        manager.beginShutdown();
+
+        expect(manager.getContinuity().helper_process.exits).toEqual({
+          stopped: 0,
+          crashed: 0,
+          control_channel_lost: 1,
+          start_failed: 0,
+        });
+      });
+
       it("win32 kill still terminates when graceful shutdown rejects", async () => {
         jest.spyOn(os, "platform").mockReturnValue("win32");
         jest.useFakeTimers();
@@ -2159,6 +2206,119 @@ describe("meeting-helper-manager", () => {
           jest.useRealTimers();
           jest.restoreAllMocks();
         }
+      });
+    });
+
+    describe("continuity counters", () => {
+      const { EventEmitter } = require("node:events");
+
+      type ContinuityInternalsT = {
+        state: string;
+        stopping: boolean;
+        client: unknown;
+        consecutiveControlFailures: number;
+        clearRestartTimer: () => void;
+        watchHelperProcess: (child: unknown, logger: typeof mockLogger) => void;
+      };
+
+      const helperChild = () =>
+        Object.assign(new EventEmitter(), {
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+          pid: 4242,
+          kill: jest.fn(),
+        });
+
+      it("counts every helper process and why it ended, without resetting on a read", async () => {
+        const manager = new MeetingHelperManager();
+        const internals = manager as unknown as ContinuityInternalsT;
+        const runAndExit = (stateAtExit: string, stopping = false) => {
+          const child = helperChild();
+          internals.watchHelperProcess(child, mockLogger);
+          internals.state = stateAtExit;
+          internals.stopping = stopping;
+          child.emit("exit", null, null);
+          internals.stopping = false;
+        };
+
+        runAndExit("starting");
+        // A stop: the exit arrives during stop() or after it finished.
+        runAndExit("running", true);
+        runAndExit("stopped");
+        // On its own while running: a crash, which arms the restart.
+        runAndExit("running");
+        internals.clearRestartTimer();
+
+        const expected = {
+          helper_process: {
+            starts: 4,
+            exits: {
+              stopped: 2,
+              crashed: 1,
+              control_channel_lost: 0,
+              start_failed: 1,
+            },
+          },
+        };
+        expect(manager.getContinuity()).toEqual(expected);
+        expect(manager.getContinuity()).toEqual(expected);
+        expect((await manager.getFullStatus()).continuity).toEqual(expected);
+      });
+
+      it("reads the helper's continuity fresh for the diagnostics route", async () => {
+        const manager = new MeetingHelperManager();
+        const internals = manager as unknown as ContinuityInternalsT;
+        const helper = {
+          camera_sessions: {
+            "camera-a": { session_token: "1a2b3c4d-1", opens: 1, closes: 0 },
+          },
+          program_camera: {
+            current_ms: 21,
+            max_ms: 40,
+            max_10s_ms: 40,
+            stale_total_ms: 0,
+          },
+          vcam_raw_connects: 1,
+          ticks_without_camera_layer: 0,
+        };
+        const getState = jest
+          .fn()
+          .mockResolvedValue({ camera_running: true, continuity: helper });
+        const counters = manager.getContinuity();
+
+        expect(await manager.getContinuityDiagnostics()).toEqual({
+          ...counters,
+          helper: null,
+        });
+        expect(getState).not.toHaveBeenCalled();
+
+        internals.state = "running";
+        internals.client = { getState };
+        expect(await manager.getContinuityDiagnostics()).toEqual({
+          ...counters,
+          helper,
+        });
+
+        // An older helper reports no continuity.
+        getState.mockResolvedValueOnce({ camera_running: true });
+        expect(await manager.getContinuityDiagnostics()).toEqual({
+          ...counters,
+          helper: null,
+        });
+
+        // A failed read is reported; it is no control-channel failure.
+        getState.mockRejectedValueOnce(
+          new MeetingHelperRequestError(
+            HELPER_NOT_REACHABLE_CODE,
+            "not reachable",
+          ),
+        );
+        expect(await manager.getContinuityDiagnostics()).toEqual({
+          ...counters,
+          helper: null,
+          helper_error: "not reachable",
+        });
+        expect(internals.consecutiveControlFailures).toBe(0);
       });
     });
 

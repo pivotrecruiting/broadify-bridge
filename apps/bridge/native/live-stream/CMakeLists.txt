@@ -198,7 +198,7 @@ endif()
 
 if(LIVE_STREAM_BUILD_TESTS)
   foreach(live_test IN ITEMS h264_annexb_test bitrate_ladder_test rgba_to_nv12_test yuv422_to_nv12_test
-    nv12_scale_test frame_to_nv12_test mf_encoder_policy_test)
+    nv12_scale_test frame_to_nv12_test mf_encoder_policy_test viewer_reap_test)
     add_executable(${live_test} tests/${live_test}.cpp)
     target_link_libraries(${live_test} PRIVATE live_stream_core)
     add_test(NAME ${live_test} COMMAND ${live_test})

@@ -144,12 +144,120 @@ Wichtige Env-Fallbacks:
 | `BROADIFY_MEETING_KEYER_ZEROCOPY=1` | Zero-Copy-Device-Input: MODNet-Tensor per D3D12-Compute auf der GPU bauen (Windows/DirectML, siehe `meeting-windows-performance.md`) |
 | `BROADIFY_MEETING_KEYER_LETTERBOX=1` | Windows-Kill-Switch: MODNet-Eingang wieder als Letterbox mit grauen Balken statt Fill (ganzer Frame auf den N x N-Tensor gestreckt, Default); einmal pro Helper-Prozess gelesen. Erreicht den Windows-Helper ueber die geerbte Umgebung (z. B. Zeile in `%APPDATA%\Broadify Bridge RC\.env`, wirkt nach Neustart von Broadify Bridge, da die `.env` beim App-Start gelesen wird); aktive Geometrie: `keyer_input_geometry` in `meeting-helper-events.log`. Nicht-Windows-Builds ignorieren ihn. Siehe `meeting-keyer-windows.md` |
 | `BROADIFY_MEETING_OPENVINO_DEVICE` | `AUTO` (Default, expandiert zu `AUTO:NPU,GPU,CPU`)/`NPU`/`GPU`/`CPU` |
+| `BROADIFY_MEETING_STALL_RECOVERY` | `1` = eine Kamera ohne Bilder nach 3 s automatisch neu oeffnen, `0` = nur melden. Ohne Wert: an unter macOS, aus unter Windows. Die Bridge reicht ihn als `--stall-recovery 0\|1` weiter, nicht als `--env`. Siehe `meeting-camera-lifecycle.md` |
 
 Beim Start des macOS-App-Bundles reicht die Bridge ausschließlich diese
 dokumentierten `BROADIFY_MEETING_*`-Variablen als validierte `--env`-Argumente
 weiter. Die Werte werden in Lifecycle-Logs nicht ausgegeben. `--parent-pid`
 aktiviert den Orphan-Watchdog, damit der Helper nach einem Bridge-Absturz Kamera
 und VCam nicht weiter belegt.
+
+### Test-Kameras (`--synthetic-cameras`)
+
+Nur fuer Tests und Dauerlaeufe; die Bridge setzt den Schalter nie. Mit
+`--synthetic-cameras` nimmt der Helper statt AVFoundation bzw. Media Foundation
+die skriptbare Test-Kamera (`capture/camera_synthetic.h`). Kein Geraet wird
+geoeffnet. Die Liste hat zwei Kameras (`synthetic-camera-1`, `synthetic-camera-2`),
+jede liefert ein einfarbiges Bild in der angeforderten Groesse und Bildrate.
+Bildschirmfreigabe, Aufnahme und virtuelle Kamera bleiben die echten.
+
+Nur in diesem Modus gibt es den Fehler-Befehl `camera.synthetic.fault`
+(sonst `unknown_method`):
+
+```json
+{"id":"f1","method":"camera.synthetic.fault","stable_key":"synthetic-camera-2","delivering":false}
+{"id":"f2","method":"camera.synthetic.fault","stable_key":"synthetic-camera-1","open_delay_ms":1500,"open_fails":false}
+{"id":"f3","method":"camera.synthetic.fault","devices":["synthetic-camera-2","synthetic-camera-1","usb-neu"]}
+```
+
+- `delivering: false` laesst die Kamera haengen (keine Bilder, kein Fehler).
+- `open_delay_ms` macht jedes Oeffnen langsam, `open_fails: true` laesst es scheitern.
+- `devices` setzt die Liste neu: Reihenfolge, abgezogene Kamera (fehlt), neue
+  Kamera (neuer Schluessel).
+
+Die Antwort listet jede bekannte Kamera mit Skript, Listenplatz und der Zahl der
+geoeffneten und geschlossenen Sessions. Regeln und Grenzen der Test-Kamera:
+`docs/bridge/features/meeting-camera-lifecycle.md`, Abschnitt "Test-Kamera".
+
+### Kamera-Labor (`--camera-lab`)
+
+Nur fuer Messungen am Geraet und nur nach dem Go des Owners; die Bridge setzt den Schalter nie.
+Der Helfer oeffnet ohne Bridge die echten Kameras ueber dieselben Backends wie im Meeting
+(AVFoundation bzw. Media Foundation), fuehrt durch die Schritte und schreibt JSON-Zeilen
+(`"type":"camera_lab"`) auf stdout. Fragen gehen auf stderr. Enter geht weiter, Ctrl+C beendet
+sofort.
+
+Vorher die Bridge und jede andere App beenden, die eine Kamera nutzt: Das Labor oeffnet jede
+Kamera mehrmals und aendert unter macOS ihr Format, das fuer alle Apps gilt.
+
+```bash
+# macOS: das Binary im Bundle direkt starten (ueber `open` fehlt stdout).
+# Das Terminal braucht die Kamera-Freigabe.
+apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper.app/Contents/MacOS/BroadifyMeetingHelper \
+  --camera-lab --event-log ~/broadify-messungen/kamera-labor-mac.jsonl
+# Windows
+meeting-helper.exe --camera-lab --event-log %USERPROFILE%\broadify-messungen\kamera-labor-win.jsonl
+```
+
+`--event-log` schreibt dieselben Zeilen in eine Datei; der Ordner muss schon existieren.
+`--width`, `--height` und `--fps` setzen
+das Format beim Oeffnen (Standard 1920x1080 bei 30 fps). Mit `--synthetic-cameras` laeuft das
+Labor auf den Test-Kameras, ohne Formatwechsel, zweiten Leser und Benachrichtigungen; es oeffnet
+dann kein Geraet:
+
+```bash
+printf '\nn\n\n' | apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper.app/Contents/MacOS/BroadifyMeetingHelper \
+  --camera-lab --synthetic-cameras
+```
+
+| Schritt | Zeilen | Was sie zeigen |
+| --- | --- | --- |
+| Start | `start` | Format, ob Formatwechsel und zweiter Leser auf dieser Plattform gehen. Erst Enter oeffnet etwas |
+| Geraeteliste | `devices` (Runde 0, 1, ...), `devices_compare` | stable keys und Reihenfolge. Nach jedem Umstecken (gleicher oder anderer Port, iPhone dazu) Enter fuer eine neue Runde, verglichen mit Runde 0; `n` und Enter listet ein letztes Mal und geht weiter. Gemessen werden die Kameras dieser letzten Runde |
+| Erstes Bild | `first_frame` (drei je Kamera), `first_frame_summary` | Dauer von `start()` (`open_ms`), Zeit bis zum ersten Bild (`first_frame_ms`, Grenze 10 s), gemeldetes Format. `not listed`: die Kamera fehlt inzwischen in der Liste |
+| Formatwechsel (macOS) | `format_change` je Wechsel | in der laufenden Sitzung: 1080p mit 25, 50, 60 und 30 fps, dann 4K und zurueck. Groesste Luecke (`max_gap_ms`), normale Luecke davor (`baseline_gap_ms`), Zeit bis zum ersten Bild in der neuen Groesse (`first_new_size_ms`, `null` ohne Groessenwechsel), Dauer des Aufrufs. Gelesen wird mindestens 3 s, laenger solange der Aufruf laeuft oder eine Luecke offen ist, hoechstens 10 s; eine dann noch offene Luecke steht in `open_gap_ms` (untere Grenze). Laeuft der Aufruf an der Grenze noch, wartet das Labor auf ihn und liest keine Bilder; diese Wartezeit zaehlt nicht als Luecke, und der naechste Wechsel beginnt beim ersten Bild danach. `sessions_opened` / `sessions_closed` (vom Ende der vorigen Zeile an, also mit der 1 s Vorlauf): hat das Backend die Kamera dabei neu geoeffnet, ist die Luecke kein Wechsel in der Sitzung |
+| Zweiter Leser (Windows) | `second_reader` | HRESULTs von Quelle, Leser und erstem Lesen des zweiten Lesers; was der erste Leser waehrenddessen und danach lieferte; Sitzungen auf und zu |
+| Beobachtung | `observe` (Benachrichtigungen, Luecken ueber 250 ms), `observe_summary` | alle Kameras offen. Deckel zu, Sperre, Aufwachen, dann Enter. Je Kamera: groesste Luecke, Zeit bis zum ersten Bild nach der letzten Benachrichtigung, Sitzungen auf und zu |
+
+- Formatwechsel nur unter macOS: Das Labor setzt Format und Bilddauer des Geraets wie das Backend
+  beim Oeffnen (`applyCaptureFormat`). Das Format gilt fuer den ganzen Prozess, die laufende
+  Sitzung wechselt also mit.
+- Zweiter Leser nur unter Windows: eine zweite Quelle mit asynchronem Leser im nativen Format,
+  ein Bild, Grenze 5 s.
+- Benachrichtigungen nur unter macOS: Schlaf, Aufwachen, Bildschirm aus und an, Sitzungswechsel,
+  Sperre, Fehler, Unterbrechung, Start und Stopp jeder Capture-Sitzung, Kameras an und ab. Unter
+  Windows stehen nur die eigenen Fehlerzeilen des Backends (`camera_capture_error`) dazwischen.
+- Das Labor oeffnet jede Kamera ueber ihren stable key: die Position kommt aus einer frischen
+  Liste, und wo das Backend die laufende Kamera nennt (macOS), wird sie geprueft
+  (`another camera streams: ...`). Die Beobachtung oeffnet die Kameras an ihren Positionen von
+  jetzt und prueft danach ebenso, welche Geraete laufen: `not opened` fuer einen angefragten
+  Schluessel ohne Sitzung, `opened, not requested` fuer ein Geraet, das statt seiner lief. Die
+  Proben (Formatwechsel, zweiter Leser) bekommen den Listeneintrag, unter dem die Kamera eben
+  geoeffnet wurde.
+- Das Backend arbeitet wie im Meeting. macOS oeffnet eine Kamera nach einem Laufzeitfehler selbst
+  wieder; das zeigen `sessions_opened` und `sessions_closed` bei Formatwechsel, zweitem Leser und
+  Beobachtung. Die Bildstand-Wiederherstellung der Programmschleife laeuft im Labor nicht.
+- Die Zeilen enthalten Geraetenamen und Geraete-IDs. Sie bleiben auf dem Rechner und kommen nie
+  ins Repository.
+- Stand: Das Labor ist nie an einem Geraet gelaufen, nur einmal mit `--synthetic-cameras`. Die
+  Logik laeuft in ctest (`camera_lab_test`) auf der Test-Kamera; die Windows-Datei kompiliert nur
+  die CI.
+
+### Messskript Kontinuitaet
+
+```bash
+node scripts/measure-meeting-continuity.cjs                      # Ergebnisse in ~/broadify-messungen
+node scripts/measure-meeting-continuity.cjs --out <Ordner> --bridge http://127.0.0.1:8787
+```
+
+Misst gegen die laufende Bridge (`GET /meeting/continuity`, nur lokal). Vorbereitung: Meeting
+laeuft, zwei Kameras offen, Teams oder Zoom zeigt die Broadify-Kamera, Web-App offen. Sechs
+Schritte mit je einem Enter: `camera_switch`, `keying_on_off`, `format_switch`, `web_reload`,
+`helper_kill`, `static_picture_60s`. Waehrend eines Schritts liest das Skript die Route jede
+Sekunde. Nach jedem Schritt schreibt es `kontinuitaet-<Zeit>-<Plattform>.json` und `.md`. Ein
+Ordner im Repository wird abgelehnt. Die Markdown-Tabelle zeigt nur Summen; Geraete-IDs stehen
+nur im JSON. Erlaubte Werte je Schritt: `docs/bridge/features/meeting-continuity-contract.md`.
+Tests: `npm run test:measure-continuity`.
 
 ## Refine-Width-Messung (vor Default-Flip)
 
@@ -278,6 +386,18 @@ FrameBus-Status read-only als `framebus_output` mit; es startet den FrameBus
 nicht mehr (das kopierte sonst jeden 1080p-Frame, ~250 MB/s, in ein Segment
 ohne Leser). `virtualCameraStop()` stoppt entsprechend nur den Raw-Frame-Stream
 und laesst einen laufenden FrameBus unangetastet.
+
+Das FrameBus-Segment existiert nur, solange der Ausgang an ist: Die Bildschleife
+legt es im ersten Takt nach `output.framebus.start` an und entfernt es im ersten
+Takt nach `output.framebus.stop`. Scheitert das Anlegen, meldet der Helper ein
+Event `{"type":"error","code":"framebus_open_failed"}` (ueber `emitHelperEvent`,
+auf macOS also auch ueber `state.get.helper_events`), setzt `framebus_running`
+wieder auf `false` und rechnet das Bild weiter. Ein neues `output.framebus.start`
+versucht es erneut. Vorher legte die Schleife das Segment beim Start an und
+endete still, wenn das scheiterte: kein Programmbild, keine virtuelle Kamera,
+keine Live-Kachel (Audit CTRL-V8, PIPE-11). Auf Windows scheitert das Anlegen
+auch, wenn ein Mapping dieses Namens noch gehalten wird (`ERROR_ALREADY_EXISTS`);
+POSIX uebernimmt den Namen wie bisher mit einem neuen Segment.
 
 ```bash
 npm run build:vcam-helper

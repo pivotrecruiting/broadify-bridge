@@ -2,6 +2,7 @@
 
 #if defined(__APPLE__)
 
+#include "capture/avfoundation_capture_format.h"
 #include "capture/camera_frame_recycler.h"
 #include "capture/camera_reopen_policy.h"
 #include "capture/camera_set_plan.h"
@@ -148,12 +149,6 @@ constexpr auto kFirstFrameTimeout = std::chrono::seconds(4);
 // Upper bound for the parallel startRunning of a set; a session that takes
 // longer keeps starting in the background and is reported by the event.
 constexpr auto kSessionStartTimeout = std::chrono::seconds(20);
-// Reopen backoff after a runtime error, a device disconnect or a stall
-// (Windows parity): 0.5 s, 1 s, 2 s, then 5 s for every further attempt.
-constexpr std::chrono::milliseconds kReopenBackoffs[] = {
-    std::chrono::milliseconds(500), std::chrono::milliseconds(1000),
-    std::chrono::milliseconds(2000), std::chrono::milliseconds(5000)};
-
 std::string microphoneAuthorizationStatus() {
   return authorizationStatusToString(
       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);
@@ -170,206 +165,6 @@ uint64_t steadyAgeMs(std::chrono::steady_clock::time_point since,
                      std::chrono::steady_clock::time_point now) {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count());
-}
-
-std::string fourccToString(FourCharCode code) {
-  std::string text;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    const char ch = static_cast<char>((code >> shift) & 0xffu);
-    text.push_back(std::isprint(static_cast<unsigned char>(ch)) ? ch : '?');
-  }
-  return text;
-}
-
-// Candidate list for the pure selector, parallel to device.formats.
-std::vector<CaptureFormatCandidate> captureFormatCandidates(
-    NSArray<AVCaptureDeviceFormat *> *formats) {
-  std::vector<CaptureFormatCandidate> candidates;
-  candidates.reserve([formats count]);
-  for (AVCaptureDeviceFormat *format in formats) {
-    CaptureFormatCandidate candidate;
-    const CMVideoDimensions dimensions =
-        CMVideoFormatDescriptionGetDimensions(format.formatDescription);
-    candidate.width = dimensions.width > 0 ? static_cast<uint32_t>(dimensions.width) : 0u;
-    candidate.height = dimensions.height > 0 ? static_cast<uint32_t>(dimensions.height) : 0u;
-    candidate.pixelFormat =
-        fourccToString(CMFormatDescriptionGetMediaSubType(format.formatDescription));
-    for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges) {
-      candidate.frameRateRanges.push_back({range.minFrameRate, range.maxFrameRate});
-    }
-    candidates.push_back(std::move(candidate));
-  }
-  return candidates;
-}
-
-// What applyCaptureFormat chose and whether the device took it; feeds the
-// camera_format_selected event.
-struct AppliedCaptureFormat {
-  CaptureFormatSelection selection;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  std::string pixelFormat;
-  AVCaptureDeviceFormat *format = nil;
-  CMTime frameDuration = kCMTimeInvalid;
-  bool applied = false;
-  // True when the read-back after startRunning showed the session had reset
-  // the format and it was applied a second time.
-  bool reapplied = false;
-  std::string failure;
-};
-
-// Dimensions and rate the device currently reports as active.
-struct ActiveCaptureFormat {
-  uint32_t width = 0;
-  uint32_t height = 0;
-  double fps = 0.0;
-  std::string pixelFormat;
-};
-
-ActiveCaptureFormat readActiveCaptureFormat(AVCaptureDevice *device) {
-  ActiveCaptureFormat active;
-  if (device == nil || device.activeFormat == nil) {
-    return active;
-  }
-  const CMVideoDimensions dimensions =
-      CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription);
-  active.width = dimensions.width > 0 ? static_cast<uint32_t>(dimensions.width) : 0u;
-  active.height = dimensions.height > 0 ? static_cast<uint32_t>(dimensions.height) : 0u;
-  active.pixelFormat = fourccToString(
-      CMFormatDescriptionGetMediaSubType(device.activeFormat.formatDescription));
-  const CMTime duration = device.activeVideoMinFrameDuration;
-  if (CMTIME_IS_VALID(duration) && duration.value > 0) {
-    const double seconds = CMTimeGetSeconds(duration);
-    active.fps = seconds > 0.0 ? 1.0 / seconds : 0.0;
-  }
-  return active;
-}
-
-// Locks the device and sets the format + frame duration. AVFoundation throws
-// for a duration outside the format's ranges, so the call is guarded and a
-// camera_format_apply_failed event replaces a crash.
-bool applyFormatToDevice(AVCaptureDevice *device, AVCaptureDeviceFormat *format,
-                         CMTime frameDuration, std::string &failure) {
-  bool locked = false;
-  @try {
-    NSError *error = nil;
-    if (![device lockForConfiguration:&error]) {
-      failure = std::string("lock_failed: ") +
-                (error != nil ? [[error localizedDescription] UTF8String] ?: "" : "");
-      return false;
-    }
-    locked = true;
-    device.activeFormat = format;
-    device.activeVideoMinFrameDuration = frameDuration;
-    device.activeVideoMaxFrameDuration = frameDuration;
-    [device unlockForConfiguration];
-    return true;
-  } @catch (NSException *exception) {
-    const char *reason = exception.reason != nil ? [exception.reason UTF8String] : nullptr;
-    failure = std::string("exception: ") + (reason != nullptr ? reason : "");
-    if (locked) {
-      [device unlockForConfiguration];
-    }
-    return false;
-  }
-}
-
-void emitCameraFormatApplyFailedEvent(int cameraIndex, const AppliedCaptureFormat &applied) {
-  std::ostringstream event;
-  event.precision(10);
-  event << "{\"type\":\"camera_format_apply_failed\",\"camera_index\":" << cameraIndex
-        << ",\"width\":" << applied.width << ",\"height\":" << applied.height
-        << ",\"fps\":" << applied.selection.fps << ",\"reason\":\""
-        << jsonEscape(applied.failure) << "\"}";
-  emitHelperEvent(event.str());
-}
-
-// Frame duration for the chosen rate taken from the RANGE's own CMTime
-// values: a 30.00003-30.00003 range rejects CMTimeMake(1, 30) (outside the
-// range -> AVFoundation throws), so an endpoint rate uses the endpoint's
-// duration and only a rate strictly inside a continuous range (always the
-// integer request) is synthesized.
-CMTime frameDurationForRate(AVFrameRateRange *range, double fps) {
-  if (std::fabs(fps - range.maxFrameRate) <= 1e-9) {
-    return range.minFrameDuration;
-  }
-  if (std::fabs(fps - range.minFrameRate) <= 1e-9) {
-    return range.maxFrameDuration;
-  }
-  return CMTimeMake(1, static_cast<int32_t>(std::llround(fps)));
-}
-
-// Configures the device's active format and frame duration. Runs AFTER the
-// device input is attached to the session and after the session preset was
-// applied, so the preset (which may pick a format of its own) never wins over
-// the explicit choice. AVCaptureSessionPresetInputPriority is iOS-only: on
-// macOS the preset and the device's active format coexist, and the read-back
-// after startRunning (verifyAppliedCaptureFormat) is the proof that the
-// choice stuck. A selector "none" leaves the preset path untouched.
-AppliedCaptureFormat applyCaptureFormat(AVCaptureDevice *device, int cameraIndex,
-                                        uint32_t targetWidth,
-                                        uint32_t targetHeight,
-                                        uint32_t targetFps) {
-  AppliedCaptureFormat result;
-  if (device == nil) {
-    result.failure = "no_device";
-    return result;
-  }
-  NSArray<AVCaptureDeviceFormat *> *formats = device.formats;
-  const std::vector<CaptureFormatCandidate> candidates =
-      captureFormatCandidates(formats);
-  result.selection = selectCaptureFormat(
-      candidates, {targetWidth, targetHeight, static_cast<double>(targetFps)});
-  if (result.selection.match == CaptureFormatMatch::None ||
-      result.selection.candidateIndex < 0 ||
-      static_cast<NSUInteger>(result.selection.candidateIndex) >= [formats count]) {
-    return result;
-  }
-  const CaptureFormatCandidate &chosen =
-      candidates[static_cast<size_t>(result.selection.candidateIndex)];
-  result.width = chosen.width;
-  result.height = chosen.height;
-  result.pixelFormat = chosen.pixelFormat;
-  result.format = formats[static_cast<NSUInteger>(result.selection.candidateIndex)];
-  NSArray<AVFrameRateRange *> *ranges = result.format.videoSupportedFrameRateRanges;
-  if (result.selection.rangeIndex < 0 ||
-      static_cast<NSUInteger>(result.selection.rangeIndex) >= [ranges count]) {
-    result.failure = "range_index_out_of_bounds";
-    emitCameraFormatApplyFailedEvent(cameraIndex, result);
-    return result;
-  }
-  AVFrameRateRange *range =
-      ranges[static_cast<NSUInteger>(result.selection.rangeIndex)];
-  result.frameDuration = frameDurationForRate(range, result.selection.fps);
-  result.applied = applyFormatToDevice(device, result.format, result.frameDuration,
-                                       result.failure);
-  if (!result.applied) {
-    emitCameraFormatApplyFailedEvent(cameraIndex, result);
-  }
-  return result;
-}
-
-// After startRunning: if the session reset the device format (macOS presets
-// may reconfigure the device when the session starts), apply it once more.
-// The device stays configurable while running.
-void verifyAppliedCaptureFormat(AVCaptureDevice *device, int cameraIndex,
-                                AppliedCaptureFormat &applied) {
-  if (!applied.applied || device == nil || applied.format == nil) {
-    return;
-  }
-  const ActiveCaptureFormat active = readActiveCaptureFormat(device);
-  const bool matches = active.width == applied.width &&
-                       active.height == applied.height &&
-                       std::fabs(active.fps - applied.selection.fps) <= 0.05;
-  if (matches) {
-    return;
-  }
-  applied.reapplied = true;
-  applied.applied = applyFormatToDevice(device, applied.format,
-                                        applied.frameDuration, applied.failure);
-  if (!applied.applied) {
-    emitCameraFormatApplyFailedEvent(cameraIndex, applied);
-  }
 }
 
 // The state.get view of an open camera: the format the device reports back
@@ -444,9 +239,21 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   std::vector<CameraInfo> listCameras() override {
+    return enumerateCameras(/*controlCall=*/true);
+  }
+
+ private:
+  // A control call's enumeration sets (or clears) lastError_; the reopen
+  // worker's leaves it alone, so the error a control call reports is its own
+  // (the worker reports through the sticky error and its events).
+  std::vector<CameraInfo> enumerateCameras(bool controlCall) {
     @autoreleasepool {
       if (!ensureAuthorization()) {
-        setError("Camera permission was not granted.", "denied");
+        if (controlCall) {
+          setError("Camera permission was not granted.", "denied");
+        } else {
+          setPermissionStatus("denied");
+        }
         return {};
       }
       NSArray<AVCaptureDevice *> *devices = BroadifyDiscoverVideoDevices();
@@ -483,10 +290,16 @@ class AvFoundationCameraSource final : public CameraSource {
         info.hasUhdMode = cameraHasUhdMode(candidates);
         cameras.push_back(info);
       }
-      setError("", "authorized");
+      if (controlCall) {
+        setError("", "authorized");
+      } else {
+        setPermissionStatus("authorized");
+      }
       return cameras;
     }
   }
+
+ public:
 
   // Records the program camera for the next start while nothing runs. While
   // a camera runs the pointer only moves to an OPEN camera (seamless cut);
@@ -537,6 +350,9 @@ class AvFoundationCameraSource final : public CameraSource {
         setError("Requested camera index is not available.");
         return false;
       }
+      // Holds this device only: a reopen attempt of another camera neither
+      // delays this call nor is stopped by it.
+      const ControlOpen control(*this, {{camera->cameraId}, /*wholeSet=*/false});
 
       WarmStartTarget target;
       bool running = false;
@@ -590,15 +406,22 @@ class AvFoundationCameraSource final : public CameraSource {
     }
   }
 
+  bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
+                uint32_t height, uint32_t fps) override {
+    return openCameraSet(cameraIndices, width, height, fps, CameraSetCall::Set);
+  }
+
   // Additive set (camera_set_plan.h): open streams that already run as
   // requested stay untouched (the program camera never stops while it stays
   // in the set), missing cameras are opened beside them, cameras that are
   // no longer requested are closed once the new sessions run, and a stream
   // whose size or device changed is closed first and opened again. New
   // sessions start in parallel, so the call takes as long as the slowest
-  // camera, not the sum.
-  bool startSet(const std::vector<int> &cameraIndices, uint32_t width,
-                uint32_t height, uint32_t fps) override {
+  // camera, not the sum. A camera set (startSet) ends the reopen jobs of the
+  // present devices it does not ask for; a re-plan (reopen) ends none. The
+  // jobs that stay open at this call's size (CameraReopenJobs::beginCameraSet).
+  bool openCameraSet(const std::vector<int> &cameraIndices, uint32_t width,
+                     uint32_t height, uint32_t fps, CameraSetCall call) {
     @autoreleasepool {
       if (cameraIndices.empty()) {
         setError("No cameras requested.");
@@ -624,11 +447,21 @@ class AvFoundationCameraSource final : public CameraSource {
         setError(missing.empty() ? "No requested camera is available." : missing);
         return false;
       }
+      std::vector<std::string> requestedIds;
+      for (const auto &entry : requested) {
+        requestedIds.push_back(entry.second);
+      }
+      const ControlOpen control(*this, {requestedIds, /*wholeSet=*/true});
 
       std::map<int, OpenCameraStream> openStreams;
       int programBefore = -1;
       {
         std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::string> presentIds;
+        for (const CameraInfo &camera : cameras) {
+          presentIds.push_back(camera.cameraId);
+        }
+        reopenJobs_.beginCameraSet(call, requestedIds, presentIds, width, height, fps);
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -666,9 +499,11 @@ class AvFoundationCameraSource final : public CameraSource {
       std::string openError;
       for (int index : toOpen) {
         const CameraInfo *camera = findCamera(cameras, index);
-        auto stream = openStream(camera->cameraIndex, camera->cameraId, width, height, fps);
+        std::string error;
+        auto stream =
+            openStream(camera->cameraIndex, camera->cameraId, width, height, fps, error);
         if (stream == nullptr) {
-          openError = lastError();
+          openError = error;
           continue;
         }
         opened.push_back(stream);
@@ -688,6 +523,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
         for (const auto &stream : opened) {
           streams_[stream->cameraIndex] = stream;
+          reopenJobs_.end(stream->cameraId);
         }
         std::vector<int> openIndices;
         for (const auto &entry : streams_) {
@@ -727,10 +563,13 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   // Opens the set again in another size (plan change, e.g. keying on/off):
-  // the additive startSet reopens exactly the streams whose size differs and
-  // is a no-op when nothing changed. Program camera first so it stays the
-  // program.
+  // the additive set reopens exactly the streams whose size differs and is a
+  // no-op when nothing changed. Program camera first so it stays the
+  // program. The set is read after a running reopen attempt ended, so a
+  // camera it just brought back stays; a camera whose attempt failed has no
+  // session to re-plan and keeps its job, which now opens at the new size.
   bool reopen(uint32_t width, uint32_t height, uint32_t fps) override {
+    const ControlOpen control(*this, {{}, /*wholeSet=*/true});
     std::vector<int> indices;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -745,23 +584,30 @@ class AvFoundationCameraSource final : public CameraSource {
         }
       }
     }
-    return startSet(indices, width, height, fps);
+    return openCameraSet(indices, width, height, fps, CameraSetCall::Replan);
   }
 
   // Asynchronous recovery of ONE camera by its device id (stall from the
   // pipeline watchdog); the same path the runtime-error and disconnect
-  // notifications take.
+  // notifications take. The program camera counts as open also while its
+  // session is gone (a failed reopen or switch closed it): it gets a job
+  // again, so it is never left without one.
   bool recoverCamera(int cameraIndex, uint32_t width, uint32_t height,
                      uint32_t fps) override {
     std::string cameraId;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = streams_.find(cameraIndex);
-      if (!running_ || it == streams_.end()) {
-        setErrorLocked("Requested camera is not open.");
+      if (running_ && it != streams_.end()) {
+        cameraId = it->second->cameraId;
+      } else if (running_ && cameraIndex == programIndex_) {
+        cameraId = programCameraId_;
+      }
+      if (cameraId.empty()) {
+        // No lastError_ here: the caller is the program loop, and this path
+        // must not overwrite the error of a control call beside it.
         return false;
       }
-      cameraId = it->second->cameraId;
     }
     scheduleReopen(cameraId, cameraIndex, width, height, fps, "stalled");
     return true;
@@ -837,6 +683,7 @@ class AvFoundationCameraSource final : public CameraSource {
       status.frames = stream.frames;
       status.lastFrameAgeMs =
           stream.hasFrame ? static_cast<int64_t>(steadyAgeMs(stream.lastFrameAt, now)) : -1;
+      status.latestFrameNs = stream.hasFrame ? stream.latestFrame.timestampNs : 0u;
       const auto committed = streams_.find(stream.cameraIndex);
       status.pending = committed == streams_.end() || committed->second.get() != &stream;
       result.push_back(status);
@@ -847,6 +694,11 @@ class AvFoundationCameraSource final : public CameraSource {
                                                       : a.pending < b.pending;
               });
     return result;
+  }
+
+  std::vector<std::string> pendingCameraOpens() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reopenJobs_.pendingOpens();
   }
 
   bool copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
@@ -904,6 +756,13 @@ class AvFoundationCameraSource final : public CameraSource {
     return true;
   }
 
+  // The error the control server answers a failed call with. Control calls
+  // write it. The reopen worker never does (it reports through the sticky
+  // error and helper events), nor does the loop's stall recovery
+  // (recoverCamera). The program loop's auto-director still does: its cut
+  // calls setProgramCamera, which sets the error on a miss and clears it on a
+  // cut. That writer goes away with the auto-director (stage 9c of the camera
+  // cleanup plan).
   std::string lastError() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return lastError_;
@@ -911,7 +770,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Sticky: a runtime error, disconnect, stall or failed (re)open stays
   // visible in state.get until a successful (re)open or stop, unlike
-  // lastError(), which every camera enumeration clears.
+  // lastError(), which every control call's camera enumeration clears.
   std::string stickyLastError() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return stickyError_;
@@ -1181,17 +1040,43 @@ class AvFoundationCameraSource final : public CameraSource {
     std::vector<id> notificationTokens;
   };
 
-  // A pending reopen of one device (keyed by cameraId in reopenJobs_).
-  struct ReopenJob {
-    std::string cameraId;
-    int lastIndex = -1;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t fps = 0;
-    std::string reason;
-    size_t attempt = 0;
-    std::chrono::steady_clock::time_point nextAt{};
+  // A control call that may open cameras (start: its device; a set or a
+  // re-plan: every device): from its start no reopen attempt of a held
+  // device begins, and it waits for a running one to end, so a device never
+  // gets a second session beside a reopen (camera_reopen_policy.h). Calls
+  // nest.
+  class ControlOpen {
+   public:
+    ControlOpen(AvFoundationCameraSource &owner, CameraControlHold hold)
+        : owner_(owner), hold_(std::move(hold)) {
+      std::unique_lock<std::mutex> lock(owner_.mutex_);
+      owner_.reopenJobs_.beginControl(hold_);
+      owner_.reopenCv_.wait(lock, [this] { return !owner_.reopenJobs_.mustJoin(hold_); });
+    }
+    ~ControlOpen() {
+      std::lock_guard<std::mutex> lock(owner_.mutex_);
+      owner_.reopenJobs_.endControl(hold_);
+      owner_.reopenCv_.notify_all();
+    }
+    ControlOpen(const ControlOpen &) = delete;
+    ControlOpen &operator=(const ControlOpen &) = delete;
+
+   private:
+    AvFoundationCameraSource &owner_;
+    const CameraControlHold hold_;
   };
+
+  // The device has a committed stream or is the program camera: a reopen of
+  // it is wanted. A session that was never committed (a failed switch)
+  // belongs to the call that opened it.
+  bool reopenWantedLocked(const std::string &cameraId) const {
+    if (running_ && programCameraId_ == cameraId) {
+      return true;
+    }
+    return std::any_of(streams_.begin(), streams_.end(), [&cameraId](const auto &entry) {
+      return entry.second->cameraId == cameraId;
+    });
+  }
 
   void setErrorLocked(const std::string &error) { lastError_ = error; }
 
@@ -1318,14 +1203,16 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Opens a camera device into a new stream. The stream receives frames
   // from now on (registered by token) but is not part of streams_ until the
-  // caller commits it.
+  // caller commits it. A failure returns nullptr with its reason in `error`
+  // and leaves lastError_ alone: control calls and the reopen worker open
+  // concurrently (per-device holds), so each caller reports its own error.
   std::shared_ptr<CameraStream> openStream(int cameraIndex,
                                            const std::string &cameraId,
                                            uint32_t width, uint32_t height,
-                                           uint32_t fps) {
+                                           uint32_t fps, std::string &error) {
     AVCaptureDevice *device = findDeviceByUniqueId(cameraId);
     if (device == nil) {
-      setError("Requested camera device was not found.");
+      error = "Requested camera device was not found.";
       return nullptr;
     }
 
@@ -1333,16 +1220,15 @@ class AvFoundationCameraSource final : public CameraSource {
     AVCaptureDeviceInput *input =
         [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputError];
     if (input == nil) {
-      setError(inputError != nil
-                   ? [[inputError localizedDescription] UTF8String]
-                   : "Could not create camera input.");
+      error = inputError != nil ? [[inputError localizedDescription] UTF8String]
+                                : "Could not create camera input.";
       return nullptr;
     }
 
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
     session.sessionPreset = AVCaptureSessionPresetHigh;
     if (![session canAddInput:input]) {
-      setError("Camera input cannot be added to capture session.");
+      error = "Camera input cannot be added to capture session.";
       return nullptr;
     }
     [session addInput:input];
@@ -1376,7 +1262,7 @@ class AvFoundationCameraSource final : public CameraSource {
           @(kCVPixelFormatType_32BGRA)
     };
     if (![session canAddOutput:output]) {
-      setError("Camera output cannot be added to capture session.");
+      error = "Camera output cannot be added to capture session.";
       return nullptr;
     }
     [session addOutput:output];
@@ -1401,6 +1287,7 @@ class AvFoundationCameraSource final : public CameraSource {
       std::lock_guard<std::mutex> lock(mutex_);
       stream->token = ++nextStreamToken_;
       streamsByToken_[stream->token] = stream;
+      noteCameraSessionOpened(cameraId);
     }
     stream->delegate =
         [[BroadifyCameraFrameDelegate alloc] initWithOwner:this
@@ -1529,10 +1416,13 @@ class AvFoundationCameraSource final : public CameraSource {
   // stay open as warm standbys.
   bool openAndTakeProgram(const CameraInfo &camera, uint32_t width, uint32_t height,
                           uint32_t fps, bool awaitFirstFrame) {
-    auto stream = openStream(camera.cameraIndex, camera.cameraId, width, height, fps);
+    std::string openError;
+    auto stream =
+        openStream(camera.cameraIndex, camera.cameraId, width, height, fps, openError);
     if (stream == nullptr) {
       std::lock_guard<std::mutex> lock(mutex_);
-      setStickyErrorLocked(lastError_);
+      lastError_ = openError;
+      setStickyErrorLocked(openError);
       return false;
     }
     startStreams({stream});
@@ -1556,6 +1446,7 @@ class AvFoundationCameraSource final : public CameraSource {
         replaced = it->second;
       }
       streams_[camera.cameraIndex] = stream;
+      reopenJobs_.end(camera.cameraId);
       programIndex_ = camera.cameraIndex;
       programCameraId_ = camera.cameraId;
       running_ = true;
@@ -1577,7 +1468,10 @@ class AvFoundationCameraSource final : public CameraSource {
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      streamsByToken_.erase(stream->token);
+      // Counted once: stop() and a reopen job can both close one stream.
+      if (streamsByToken_.erase(stream->token) > 0u) {
+        noteCameraSessionClosed(stream->cameraId);
+      }
     }
     for (id token : stream->notificationTokens) {
       [[NSNotificationCenter defaultCenter] removeObserver:token];
@@ -1756,10 +1650,8 @@ class AvFoundationCameraSource final : public CameraSource {
     bool pending = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const auto job = reopenJobs_.find(cameraId);
-      pending = job != reopenJobs_.end();
+      pending = reopenJobs_.wake(cameraId, std::chrono::steady_clock::now());
       if (pending) {
-        job->second.nextAt = std::chrono::steady_clock::now();
         reopenCv_.notify_all();
       }
     }
@@ -1772,32 +1664,30 @@ class AvFoundationCameraSource final : public CameraSource {
   // Queues a reopen of `cameraId` (one job per device; a repeated failure
   // only refreshes the sticky error) and runs the worker thread when none
   // runs. The error stays sticky until the reopen succeeds or the camera is
-  // stopped.
+  // stopped. Only for a wanted device (reopenWantedLocked).
   void scheduleReopen(const std::string &cameraId, int lastIndex, uint32_t width,
                       uint32_t height, uint32_t fps, const std::string &reason) {
     std::thread finished;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (!running_ || !reopenWantedLocked(cameraId)) {
+        return;
+      }
       setStickyErrorLocked(reason);
-      if (!running_) {
-        return;
-      }
-      if (reopenJobs_.count(cameraId) > 0) {
-        return;
-      }
-      ReopenJob job;
+      CameraReopenJob job;
       job.cameraId = cameraId;
       job.lastIndex = lastIndex;
       job.width = width;
       job.height = height;
       job.fps = fps;
       job.reason = reason;
-      job.nextAt = std::chrono::steady_clock::now() + kReopenBackoffs[0];
-      reopenJobs_[cameraId] = job;
+      if (!reopenJobs_.schedule(std::move(job), std::chrono::steady_clock::now())) {
+        return;
+      }
       std::ostringstream event;
       event << "{\"type\":\"camera_reopen_scheduled\",\"camera_index\":" << lastIndex
             << ",\"reason\":\"" << jsonEscape(reason) << "\",\"backoff_ms\":"
-            << kReopenBackoffs[0].count() << "}";
+            << kCameraReopenBackoffs[0].count() << "}";
       emitHelperEvent(event.str());
       if (reopenThreadRunning_) {
         reopenCv_.notify_all();
@@ -1816,11 +1706,12 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   // One worker for all pending reopens: sleeps until the earliest job is due
-  // (or a device connect, stop or new job wakes it), tries it, and either
-  // commits the new session or re-queues the job with the next backoff.
+  // (or a device connect, stop, new job or the end of a control call wakes
+  // it), tries it, and either commits the new session or leaves the job with
+  // the next backoff.
   void runReopenWorker(uint64_t generation) {
     while (true) {
-      ReopenJob job;
+      CameraReopenJob job;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
@@ -1828,46 +1719,57 @@ class AvFoundationCameraSource final : public CameraSource {
             reopenThreadRunning_ = false;
             return;
           }
-          auto due = reopenJobs_.end();
-          for (auto it = reopenJobs_.begin(); it != reopenJobs_.end(); ++it) {
-            if (due == reopenJobs_.end() || it->second.nextAt < due->second.nextAt) {
-              due = it;
-            }
-          }
           const auto now = std::chrono::steady_clock::now();
-          if (due->second.nextAt <= now) {
-            job = due->second;
+          if (std::optional<CameraReopenJob> due = reopenJobs_.takeDue(now)) {
+            job = std::move(*due);
             break;
           }
-          reopenCv_.wait_until(lock, due->second.nextAt);
+          if (const auto dueAt = reopenJobs_.nextDueAt()) {
+            reopenCv_.wait_until(lock, *dueAt);
+          } else {
+            reopenCv_.wait(lock);
+          }
         }
       }
       attemptReopen(job, generation);
     }
   }
 
-  void requeueReopen(const ReopenJob &job, const std::string &error) {
+  // Ends the running attempt (camera_reopen_policy.h): reopened ends the
+  // job, a failure leaves it with the next backoff and its error as the
+  // sticky error (lastError_ is not touched here).
+  void finishReopenAttempt(bool reopened, const std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = reopenJobs_.find(job.cameraId);
-    if (it == reopenJobs_.end()) {
-      return;
-    }
-    it->second.attempt = job.attempt + 1;
-    const size_t step = std::min(it->second.attempt, std::size(kReopenBackoffs) - 1);
-    it->second.nextAt = std::chrono::steady_clock::now() + kReopenBackoffs[step];
+    reopenJobs_.finishAttempt(reopened, std::chrono::steady_clock::now());
     if (!error.empty()) {
-      lastError_ = error;
       setStickyErrorLocked(error);
     }
+    reopenCv_.notify_all();
   }
 
-  void attemptReopen(const ReopenJob &job, uint64_t generation) {
+  void attemptReopen(const CameraReopenJob &job, uint64_t generation) {
     @autoreleasepool {
-      const std::vector<CameraInfo> cameras = listCameras();
+      {
+        // Delivering again since the job was scheduled: nothing to reopen.
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto delivering =
+            std::find_if(streams_.begin(), streams_.end(), [&job](const auto &entry) {
+              return entry.second->cameraId == job.cameraId &&
+                     cameraReopenJobObsolete(job, entry.second->lastFrameAt);
+            });
+        if (delivering != streams_.end()) {
+          reopenJobs_.finishAttempt(/*reopened=*/true, std::chrono::steady_clock::now());
+          stickyError_.clear();
+          stickyErrorAtMs_ = 0;
+          reopenCv_.notify_all();
+          return;
+        }
+      }
+      const std::vector<CameraInfo> cameras = enumerateCameras(/*controlCall=*/false);
       const CameraInfo *camera = findCameraById(cameras, job.cameraId);
       if (camera == nullptr) {
         // Unplugged: wait for the connect notification (or the next backoff).
-        requeueReopen(job, "");
+        finishReopenAttempt(/*reopened=*/false, "");
         return;
       }
       std::ostringstream attemptEvent;
@@ -1897,12 +1799,10 @@ class AvFoundationCameraSource final : public CameraSource {
         closeStream(stream);
       }
 
-      auto stream = openStream(camera->cameraIndex, camera->cameraId, job.width,
-                               job.height, job.fps);
       std::string error;
-      if (stream == nullptr) {
-        error = lastError();
-      } else {
+      auto stream = openStream(camera->cameraIndex, camera->cameraId, job.width,
+                               job.height, job.fps, error);
+      if (stream != nullptr) {
         startStreams({stream});
         if (!waitForFirstFrame(stream, kFirstFrameTimeout)) {
           closeStream(stream);
@@ -1916,7 +1816,8 @@ class AvFoundationCameraSource final : public CameraSource {
                 << ",\"attempt\":" << (job.attempt + 1) << ",\"error\":\""
                 << jsonEscape(error) << "\"}";
         emitHelperEvent(failure.str());
-        requeueReopen(job, error.empty() ? "Could not reopen the camera." : error);
+        finishReopenAttempt(/*reopened=*/false,
+                            error.empty() ? "Could not reopen the camera." : error);
         return;
       }
 
@@ -1953,11 +1854,12 @@ class AvFoundationCameraSource final : public CameraSource {
           if (commit.becomesProgram) {
             programCameraId_ = job.cameraId;
           }
-          lastError_.clear();
+          // lastError_ stays: the reopen worker never writes it.
           stickyError_.clear();
           stickyErrorAtMs_ = 0;
-          reopenJobs_.erase(job.cameraId);
         }
+        reopenJobs_.finishAttempt(/*reopened=*/true, std::chrono::steady_clock::now());
+        reopenCv_.notify_all();
       }
       closeStream(old);
       closeStream(stale);
@@ -1990,7 +1892,7 @@ class AvFoundationCameraSource final : public CameraSource {
   uint64_t nextStreamToken_ = 0;
   // Bumped by stop(): a reopen or first-frame wait from before gives up.
   uint64_t sessionGeneration_ = 0;
-  std::map<std::string, ReopenJob> reopenJobs_;
+  CameraReopenJobs reopenJobs_;
   std::condition_variable reopenCv_;
   std::thread reopenThread_;
   bool reopenThreadRunning_ = false;

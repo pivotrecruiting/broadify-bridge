@@ -37,8 +37,15 @@
 namespace broadify::meeting {
 namespace {
 
-constexpr auto kRawFrameHeartbeatInterval = std::chrono::milliseconds(1000);
+// A still program is re-sent at this pace. The macOS camera extension in the
+// field ends its session after 1 s without data (and then shows its no-signal
+// card), so the pace has to stay well below that: four records per timeout.
+constexpr auto kRawFrameHeartbeatInterval = std::chrono::milliseconds(250);
 constexpr uint64_t kRawFrameHeartbeatSequenceMask = 1ull << 63;
+// A restarted helper can find the port still held by its predecessor for a
+// moment: keep trying this long before giving up on the virtual camera.
+constexpr auto kBindRetryWindow = std::chrono::seconds(3);
+constexpr auto kBindRetryInterval = std::chrono::milliseconds(100);
 
 enum class RawFrameProtocolVersion {
   V1,
@@ -313,6 +320,7 @@ bool isVcamRawRunning(MeetingState &state) {
 class VcamClientCounter {
  public:
   explicit VcamClientCounter(MeetingState &state) : state_(state) {
+    state_.continuity.vcamRawConnects.fetch_add(1u, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(state_.mutex);
     ++state_.vcamTcpClientCount;
     state_.vcamClientCount =
@@ -458,12 +466,21 @@ void streamFrames(int client,
   }
 }
 
+// Closes the client socket on every way out of handleClient. The disarmed
+// (503) answer used to return without closing it: one leaked descriptor per
+// retry of a virtual-camera client while the output is switched off.
+struct ClientSocketCloser {
+  int socketHandle;
+  ~ClientSocketCloser() { closeSocketHandle(socketHandle); }
+};
+
 void handleClient(int client,
                   uint16_t port,
                   RawFrameStreamGeometry geometry,
                   PreviewFrameStore &previewFrames,
                   MeetingState &state,
                   std::atomic<bool> &running) {
+  const ClientSocketCloser closeOnExit{client};
   configureClientSocket(client);
   const std::string request = readRequest(client);
   if (request.find("GET /stream.rgba ") != std::string::npos) {
@@ -495,7 +512,60 @@ void handleClient(int client,
         "Connection: close\r\n\r\n";
     (void)sendAll(client, response.c_str(), response.size());
   }
-  closeSocketHandle(client);
+}
+
+// Opens the listening socket of the raw-frame stream. A port that is still in
+// use is tried again for kBindRetryWindow. Returns -1 when there is no
+// listener; the reason has been reported then, unless the helper is shutting
+// down.
+int openRawFrameListener(uint16_t port, std::atomic<bool> &running) {
+  const auto giveUpAt = std::chrono::steady_clock::now() + kBindRetryWindow;
+  bool retryReported = false;
+  while (true) {
+    const int serverFd = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+    if (serverFd < 0) {
+      std::cout << "{\"type\":\"error\",\"code\":\"vcam_raw_socket_failed\",\"message\":\"Could not create VCam raw frame socket.\"}" << std::endl;
+      return -1;
+    }
+
+    int opt = 1;
+#if defined(_WIN32)
+    setsockopt(serverFd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&opt), sizeof(opt));
+#else
+    setsockopt(serverFd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&opt), sizeof(opt));
+#endif
+    configureSocketForShutdownChecks(serverFd);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (bind(serverFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 && listen(serverFd, 16) == 0) {
+      return serverFd;
+    }
+    const int errorCode = lastSocketError();
+    // A fresh socket per attempt: one that was bound but could not listen
+    // cannot be bound again.
+    closeSocketHandle(serverFd);
+    if (!running.load()) {
+      return -1;
+    }
+    if (std::chrono::steady_clock::now() < giveUpAt) {
+      if (!retryReported) {
+        retryReported = true;
+        emitHelperEvent("{\"type\":\"meeting_vcam_raw\",\"event\":\"bind_retry\",\"port\":" + std::to_string(port) +
+                        ",\"error_code\":" + std::to_string(errorCode) + "}");
+      }
+      std::this_thread::sleep_for(kBindRetryInterval);
+      continue;
+    }
+    logRawSocketError("bind_listen", errorCode);
+    emitHelperEvent("{\"type\":\"error\",\"code\":\"vcam_raw_bind_failed\",\"port\":" + std::to_string(port) +
+                    ",\"message\":\"Could not bind VCam raw frame port.\"}");
+    emitHelperEvent("{\"type\":\"meeting_vcam_raw\",\"event\":\"error\",\"code\":\"vcam_raw_bind_failed\",\"port\":" + std::to_string(port) +
+                    ",\"error_code\":" + std::to_string(errorCode) + "}");
+    return -1;
+  }
 }
 
 }  // namespace
@@ -516,7 +586,8 @@ void runRawFrameServer(uint16_t port,
                        RawFrameStreamGeometry geometry,
                        PreviewFrameStore &previewFrames,
                        MeetingState &state,
-                       std::atomic<bool> &running) {
+                       std::atomic<bool> &running,
+                       const std::function<void()> &onBindSettled) {
   // Advertise what writeRawFramePayload delivers: a portrait program is sent
   // pillarboxed in 1920x1080, a landscape program unchanged.
   {
@@ -530,32 +601,11 @@ void runRawFrameServer(uint16_t port,
   WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 
-  int serverFd = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
-  if (serverFd < 0) {
-    std::cout << "{\"type\":\"error\",\"code\":\"vcam_raw_socket_failed\",\"message\":\"Could not create VCam raw frame socket.\"}" << std::endl;
-    return;
+  const int serverFd = openRawFrameListener(port, running);
+  if (onBindSettled) {
+    onBindSettled();
   }
-
-  int opt = 1;
-#if defined(_WIN32)
-  setsockopt(serverFd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&opt), sizeof(opt));
-#else
-  setsockopt(serverFd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&opt), sizeof(opt));
-#endif
-  configureSocketForShutdownChecks(serverFd);
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(port);
-  if (bind(serverFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(serverFd, 16) != 0) {
-    const int errorCode = lastSocketError();
-    logRawSocketError("bind_listen", errorCode);
-    emitHelperEvent("{\"type\":\"error\",\"code\":\"vcam_raw_bind_failed\",\"port\":" + std::to_string(port) +
-                    ",\"message\":\"Could not bind VCam raw frame port.\"}");
-    emitHelperEvent("{\"type\":\"meeting_vcam_raw\",\"event\":\"error\",\"code\":\"vcam_raw_bind_failed\",\"port\":" + std::to_string(port) +
-                    ",\"error_code\":" + std::to_string(errorCode) + "}");
-    closeSocketHandle(serverFd);
+  if (serverFd < 0) {
     return;
   }
 

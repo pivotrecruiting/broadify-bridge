@@ -209,14 +209,22 @@ startet pro Client einen eigenen Worker. Ein langsamer oder geleakter Consumer
 kann dadurch weder `accept()` noch andere Consumers blockieren. Auf Windows
 bindet der Listener mit `SO_EXCLUSIVEADDRUSE`; ein belegter Port meldet
 `vcam_raw_bind_failed`, die Bridge bricht den Engine-Start dann ab statt in
-einen unbrauchbaren Running-State zu gehen. Pro Client gilt ein 2-s-Sendtimeout,
-und der Worker prueft mit `select`/`recv(MSG_PEEK)`, ob der Peer geschlossen
-hat.
+einen unbrauchbaren Running-State zu gehen. Vorher versucht der Helper den
+Port 3 s lang alle 100 ms erneut (`meeting_vcam_raw` mit `event:"bind_retry"`,
+einmal gemeldet): nach einem Neustart kann der Vorgaenger ihn noch kurz halten.
+Die `ready`-Zeile des Helpers kommt erst, wenn der Port gebunden oder
+aufgegeben ist, damit der Fehler weiter vor `ready` bei der Bridge ankommt.
+Pro Client gilt ein 2-s-Sendtimeout, und der Worker prueft mit
+`select`/`recv(MSG_PEEK)`, ob der Peer geschlossen hat. Die `503`-Antwort bei
+abgeschalteter virtueller Kamera schliesst die Verbindung jetzt auch im Helper.
 
 Wenn das Programm statisch ist, sendet der Helper den zuletzt gecachten
-Raw-Frame mindestens alle ca. 1000 ms erneut und vergibt dafuer eine neue
-Sequenznummer. Dadurch bleibt die DLL frisch, auch wenn sich im Bild nichts
-aendert.
+Raw-Frame alle ca. 250 ms erneut und vergibt dafuer eine neue Sequenznummer.
+Dadurch bleibt die DLL frisch, auch wenn sich im Bild nichts aendert. Der Takt
+war 1000 ms; 250 ms braucht die macOS-Erweiterung, die nach 1 s ohne Daten
+trennt (siehe `virtual-camera-macos.md`, "Rohbild-Strom"). Fuer die DLL heisst
+das vier statt einem vollen Bild pro Sekunde, solange das Bild steht (rund
+33 MB/s bei 1920x1080); der SHM-Transport ist davon nicht betroffen.
 
 Seit WP1 nutzt der Raw-Frame-Record `BFRG` Header-Version 2. Version 1
 (`32` Byte) bleibt lesbar; Version 2 (`40` Byte) fuegt nach der Sequenznummer

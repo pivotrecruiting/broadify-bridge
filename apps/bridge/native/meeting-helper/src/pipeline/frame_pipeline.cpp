@@ -11,6 +11,7 @@
 #include "keyer/keyer_governor.h"
 #include "keyer/matting_backend.h"
 #include "keyer/modnet_keyer.h"
+#include "pipeline/camera_stall_watch.h"
 #include "pipeline/framebus_reader_log_gate.h"
 #include "pipeline/compositor_input_selection.h"
 #include "pipeline/frame_pipeline_gating.h"
@@ -99,7 +100,6 @@ constexpr float kMaskRefineRangeSigmaLuma = 14.0f;
 constexpr auto kIdleSleep = std::chrono::milliseconds(1000);
 constexpr auto kStaticPollInterval = std::chrono::milliseconds(100);
 constexpr auto kStaticHeartbeatInterval = std::chrono::milliseconds(1000);
-constexpr auto kCameraStallWindow = std::chrono::milliseconds(1500);
 // Duty-cycle guard: only when one keyer pass clearly exceeds a camera frame
 // interval (1.5x, i.e. the machine sustains at most ~20fps anyway) insert a
 // cooldown of this fraction of the pass duration, so weak machines keep ~20%
@@ -764,6 +764,8 @@ struct KeyerRuntimeStats {
 
 struct PipelineRuntimeState {
   bool cameraRunning = false;
+  // MeetingState::cameraWanted.
+  bool cameraWanted = false;
   bool screenRunning = false;
   bool keyerEnabled = false;
   bool framebusRunning = false;
@@ -780,6 +782,8 @@ struct PipelineRuntimeState {
   bool graphicsDirty = false;
   uint64_t programRevision = 0;
   int pipCameraIndex = -1;
+  // MeetingState::cameraStallGraceUntil.
+  std::chrono::steady_clock::time_point cameraStallGraceUntil{};
   bool autoDirectorEnabled = false;
   float autoDirectorThreshold = 0.02f;
   // Clockwise rotation (degrees) of each open camera by index
@@ -798,6 +802,42 @@ bool hasActiveOutputConsumer(const PipelineRuntimeState &runtime) {
   return runtime.framebusRunning || runtime.previewClients > 0 ||
       runtime.vcamClients > 0 ||
       (runtime.vcamRawRunning && runtime.vcamTransport == "shm");
+}
+
+using FramebusWriterPtr =
+    std::unique_ptr<framebus_writer_t, decltype(&framebus_writer_close)>;
+
+// The program FrameBus segment exists only while its output is on
+// (output.framebus.start): opened at the first tick with the output on,
+// closed at the first tick with it off. A failed open is reported as a
+// helper error event and switches the output off again, so the next
+// output.framebus.start tries anew; the picture loop keeps running (audit
+// CTRL-V8, PIPE-11).
+void followFramebusOutput(FramebusWriterPtr &writer,
+                          PipelineRuntimeState &runtime,
+                          MeetingState &state,
+                          const Options &options) {
+  if (!runtime.framebusRunning) {
+    writer.reset();
+    return;
+  }
+  if (writer) {
+    return;
+  }
+  writer.reset(framebus_writer_open(options.framebusName.c_str(),
+                                    options.width, options.height,
+                                    options.fps, kSlotCount));
+  if (writer) {
+    return;
+  }
+  runtime.framebusRunning = false;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.framebusRunning = false;
+  }
+  emitHelperEvent(
+      "{\"type\":\"error\",\"code\":\"framebus_open_failed\","
+      "\"message\":\"Could not create FrameBus segment.\"}");
 }
 
 bool isGraphicsOutputActive(const CompositorSnapshot &snapshot) {
@@ -822,6 +862,79 @@ std::string determinePipelineMode(const PipelineRuntimeState &runtime,
     return "static_output";
   }
   return "idle";
+}
+
+// Every open camera as the stall watch sees it on this tick. A backend
+// without per-camera status (Windows, stub) gives only the program camera, by
+// the newest frame the loop read from it; so does a program camera whose
+// session a reopen job has closed (macOS).
+std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera,
+                                                      int pipCameraIndex,
+                                                      uint64_t programFrameNs) {
+  const int programIndex = camera.activeCameraIndex();
+  std::vector<CameraStallStream> streams;
+  bool programListed = false;
+  for (const CameraStreamStatus &status : camera.openCameraStatus()) {
+    if (status.pending) {
+      continue;  // Opening beside the committed cameras, not drawn yet.
+    }
+    CameraStallStream stream;
+    stream.stableKey = status.stableKey;
+    stream.cameraIndex = status.cameraIndex;
+    stream.role = status.cameraIndex == programIndex ? CameraStallRole::Program
+                  : status.cameraIndex == pipCameraIndex ? CameraStallRole::Pip
+                                                         : CameraStallRole::Standby;
+    stream.latestFrameNs = status.latestFrameNs;
+    programListed = programListed || stream.role == CameraStallRole::Program;
+    streams.push_back(std::move(stream));
+  }
+  if (!programListed && programIndex >= 0) {
+    CameraStallStream program;
+    program.stableKey = camera.activeCameraStableKey();
+    program.cameraIndex = programIndex;
+    program.role = CameraStallRole::Program;
+    program.latestFrameNs = programFrameNs;
+    streams.push_back(std::move(program));
+  }
+  return streams;
+}
+
+// The events of one camera's stall step and, where it is due, its reopen.
+// The program camera keeps the event lines it always had; a PiP or standby
+// camera names its index and role.
+void reportCameraStall(const CameraStallReport &report, CameraSource &camera,
+                       MeetingState &state, const Options &options) {
+  const std::string which =
+      report.role == CameraStallRole::Program
+          ? std::string()
+          : ",\"camera_index\":" + std::to_string(report.cameraIndex) + ",\"role\":\"" +
+                cameraStallRoleName(report.role) + "\"";
+  if (report.step.recovered) {
+    emitHelperEvent("{\"type\":\"camera_recovered\"" + which + "}");
+  }
+  if (report.step.stalled) {
+    emitHelperEvent("{\"type\":\"camera_stalled\"" + which + ",\"age_ms\":" +
+                    std::to_string(report.withoutFrameMs) + "}");
+  }
+  if (!report.step.reopenDue) {
+    return;
+  }
+  emitHelperEvent("{\"type\":\"camera_stalled\",\"event\":\"reopen\"" + which +
+                  ",\"reopen_count_lifetime\":" + std::to_string(report.reopens) + "}");
+  // The size the program camera was last opened with (its capture plan), the
+  // landscape canvas equivalent before that.
+  CaptureRequestSize size = captureRequestSize(options);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.programCameraPlanned) {
+      size.width = state.programCameraPlan.width;
+      size.height = state.programCameraPlan.height;
+    }
+  }
+  // Windows: the backend's capture-management reopen of the program camera
+  // (recoverCamera's default); macOS: a reopen job for this camera by device
+  // id (camera_reopen_policy.h).
+  camera.recoverCamera(report.cameraIndex, size.width, size.height, options.fps);
 }
 
 class RateMeter {
@@ -1935,12 +2048,7 @@ void runFramePipeline(const Options &options,
   ScopedWinMmcss programThreadQos(L"Capture");
   std::unique_ptr<ScopedWinTimerResolution> liveTimerResolution;
 #endif
-  framebus_writer_t *writer = framebus_writer_open(
-      options.framebusName.c_str(), options.width, options.height, options.fps, kSlotCount);
-  if (writer == nullptr) {
-    std::cout << "{\"type\":\"error\",\"code\":\"framebus_open_failed\",\"message\":\"Could not create FrameBus segment.\"}" << std::endl;
-    return;
-  }
+  FramebusWriterPtr framebusWriter(nullptr, framebus_writer_close);
 
   const uint32_t targetFps = options.fps == 0 ? 30u : options.fps;
   const auto frameInterval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1982,23 +2090,13 @@ void runFramePipeline(const Options &options,
   uint64_t lastBackGraphicsTimestampNs = 0u;
   uint64_t lastFrontGraphicsTimestampNs = 0u;
   auto lastStaticHeartbeatAt = std::chrono::steady_clock::time_point{};
-  auto cameraWatchdogStartAt = std::chrono::steady_clock::time_point{};
-  auto lastCameraFrameAt = std::chrono::steady_clock::time_point{};
-  bool cameraStallReported = false;
-  uint64_t cameraStallWindowCountReported = 0u;
-  CameraStallReopenBackoff cameraReopenBackoff;
+  // The stall watch over every open camera; the loop is the only writer of
+  // camera_stalled and pip_camera_stalled.
+  CameraStallWatches cameraStallWatches(options.stallRecovery);
+  bool cameraStalledShown = false;
+  bool pipCameraStalledShown = false;
+  // Program camera frame rate: the virtual-camera rule of the stall watch.
   RateMeter cameraInputRate;
-#if defined(__APPLE__)
-  // PiP camera stall watch (macOS): the second open camera has no reader
-  // callback of its own, so the loop watches its frame age like the
-  // program camera's. Windows sessions recover through their own capture
-  // callbacks.
-  auto pipWatchdogStartAt = std::chrono::steady_clock::time_point{};
-  auto lastPipFrameAt = std::chrono::steady_clock::time_point{};
-  bool pipStallReported = false;
-  uint64_t pipStallWindowCountReported = 0u;
-  CameraStallReopenBackoff pipReopenBackoff;
-#endif
   AsyncKeyerWorker keyerWorker(options, state, running);
   GraphicsFrameBusReader backGraphicsReader(kMeetingBackGraphicsFrameBusName);
   GraphicsFrameBusReader frontGraphicsReader(kMeetingFrontGraphicsFrameBusName);
@@ -2023,6 +2121,8 @@ void runFramePipeline(const Options &options,
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = camera.isRunning();
+      state.cameraWanted =
+          state.cameraWanted || (state.cameraRunning && !state.cameraStopping);
       state.activeCameraIndex = camera.activeCameraIndex();
       state.screenCapture.running = screenStatus.running;
       state.screenCapture.pickerPending = screenStatus.pickerPending;
@@ -2039,6 +2139,7 @@ void runFramePipeline(const Options &options,
         lastScreenRunning = screenStatus.running;
       }
       runtime.cameraRunning = state.cameraRunning;
+      runtime.cameraWanted = state.cameraWanted;
       runtime.screenRunning = screenStatus.running;
       runtime.keyerEnabled = state.keyerEnabled;
       runtime.framebusRunning = state.framebusRunning;
@@ -2054,10 +2155,12 @@ void runFramePipeline(const Options &options,
       runtime.graphicsDirty = state.graphicsDirty;
       runtime.programRevision = state.programRevision;
       runtime.pipCameraIndex = state.pipCameraIndex;
+      runtime.cameraStallGraceUntil = state.cameraStallGraceUntil;
       runtime.autoDirectorEnabled = state.autoDirectorEnabled;
       runtime.autoDirectorThreshold = state.autoDirectorThreshold;
       runtime.cameraRotationByIndex = state.cameraRotationByIndex;
     }
+    followFramebusOutput(framebusWriter, runtime, state, options);
 
     // Conference auto-director: cut the program to the loudest camera. Runs
     // before rendering so a cut takes effect on this very frame. The evaluator
@@ -2181,80 +2284,10 @@ void runFramePipeline(const Options &options,
           cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
         }
         lastCameraTimestampNs = latestCameraFrame.timestampNs;
-        lastCameraFrameAt = programStart;
-        cameraWatchdogStartAt = programStart;
-        cameraStallWindowCountReported = 0u;
         cameraInputRate.tick(programStart);
-        if (cameraStallReported) {
-          emitHelperEvent("{\"type\":\"camera_recovered\"}");
-          std::lock_guard<std::mutex> lock(state.mutex);
-          state.cameraStalled = false;
-          cameraStallReported = false;
-        }
       } else if (!runtime.cameraRunning) {
         latestCameraFrame = VideoFrame{};
         lastCameraTimestampNs = 0u;
-        lastCameraFrameAt = std::chrono::steady_clock::time_point{};
-        cameraWatchdogStartAt = std::chrono::steady_clock::time_point{};
-        cameraStallReported = false;
-        cameraStallWindowCountReported = 0u;
-        cameraReopenBackoff = CameraStallReopenBackoff{};
-        std::lock_guard<std::mutex> lock(state.mutex);
-        state.cameraStalled = false;
-      } else {
-        if (cameraWatchdogStartAt == std::chrono::steady_clock::time_point{}) {
-          cameraWatchdogStartAt = programStart;
-        }
-        const auto ageStart =
-            lastCameraFrameAt == std::chrono::steady_clock::time_point{}
-                ? cameraWatchdogStartAt
-                : lastCameraFrameAt;
-        const auto age = programStart - ageStart;
-        if (isCameraFrameStalled(programStart, lastCameraFrameAt,
-                                 cameraWatchdogStartAt, kCameraStallWindow)) {
-          const auto ageMs =
-              std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
-          if (!cameraStallReported) {
-            emitHelperEvent("{\"type\":\"camera_stalled\",\"age_ms\":" +
-                            std::to_string(ageMs) + "}");
-            {
-              std::lock_guard<std::mutex> lock(state.mutex);
-              state.cameraStalled = true;
-            }
-            cameraStallReported = true;
-          }
-          const uint64_t windowCount = static_cast<uint64_t>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(age).count() /
-              kCameraStallWindow.count());
-          const bool newStallWindow = windowCount > cameraStallWindowCountReported;
-          if (newStallWindow) {
-            cameraStallWindowCountReported = windowCount;
-          }
-          if (shouldReopenStalledCamera(cameraReopenBackoff, programStart,
-                                        newStallWindow,
-                                        runtime.vcamClients > 0,
-                                        cameraInputRate.value(programStart))) {
-            emitHelperEvent(
-                "{\"type\":\"camera_stalled\",\"event\":\"reopen\","
-              "\"reopen_count_lifetime\":" +
-                std::to_string(cameraReopenBackoff.reopenCount) + "}");
-            // The size the program camera was last opened with (its
-            // capture plan), the landscape canvas equivalent before that.
-            CaptureRequestSize captureSize = captureRequestSize(options);
-            {
-              std::lock_guard<std::mutex> lock(state.mutex);
-              if (state.programCameraPlanned) {
-                captureSize.width = state.programCameraPlan.width;
-                captureSize.height = state.programCameraPlan.height;
-              }
-            }
-            // Windows: the backend's capture-management reopen of the
-            // program camera (recoverCamera's default); macOS: the reopen
-            // of this camera by device id with backoff.
-            camera.recoverCamera(camera.activeCameraIndex(), captureSize.width,
-                                 captureSize.height, options.fps);
-          }
-        }
       }
 
       // Conference PiP: a second open camera drawn as an inset. Read its
@@ -2277,84 +2310,33 @@ void runFramePipeline(const Options &options,
         if (!latestPipFrame.rgba.empty()) {
           lastPipCameraTimestampNs = latestPipFrame.timestampNs;
         }
-#if defined(__APPLE__)
-        // The PiP camera's own stall watch: same window and backoff as the
-        // program camera, recovery by device id through recoverCamera.
-        if (hasNewPipFrame) {
-          lastPipFrameAt = programStart;
-          pipWatchdogStartAt = programStart;
-          pipStallWindowCountReported = 0u;
-          if (pipStallReported) {
-            emitHelperEvent("{\"type\":\"camera_recovered\",\"camera_index\":" +
-                            std::to_string(runtime.pipCameraIndex) +
-                            ",\"role\":\"pip\"}");
-            std::lock_guard<std::mutex> lock(state.mutex);
-            state.pipCameraStalled = false;
-            pipStallReported = false;
-          }
-        } else {
-          if (pipWatchdogStartAt == std::chrono::steady_clock::time_point{}) {
-            pipWatchdogStartAt = programStart;
-          }
-          if (isCameraFrameStalled(programStart, lastPipFrameAt, pipWatchdogStartAt,
-                                   kCameraStallWindow)) {
-            const auto pipAge = programStart -
-                (lastPipFrameAt == std::chrono::steady_clock::time_point{}
-                     ? pipWatchdogStartAt : lastPipFrameAt);
-            const auto pipAgeMs =
-                std::chrono::duration_cast<std::chrono::milliseconds>(pipAge).count();
-            if (!pipStallReported) {
-              emitHelperEvent("{\"type\":\"camera_stalled\",\"camera_index\":" +
-                              std::to_string(runtime.pipCameraIndex) +
-                              ",\"role\":\"pip\",\"age_ms\":" +
-                              std::to_string(pipAgeMs) + "}");
-              {
-                std::lock_guard<std::mutex> lock(state.mutex);
-                state.pipCameraStalled = true;
-              }
-              pipStallReported = true;
-            }
-            const uint64_t pipWindowCount = static_cast<uint64_t>(
-                pipAgeMs / kCameraStallWindow.count());
-            const bool newPipStallWindow = pipWindowCount > pipStallWindowCountReported;
-            if (newPipStallWindow) {
-              pipStallWindowCountReported = pipWindowCount;
-            }
-            if (shouldReopenStalledCamera(pipReopenBackoff, programStart,
-                                          newPipStallWindow, false, 0.0)) {
-              emitHelperEvent("{\"type\":\"camera_stalled\",\"event\":\"reopen\","
-                              "\"camera_index\":" +
-                              std::to_string(runtime.pipCameraIndex) +
-                              ",\"role\":\"pip\",\"reopen_count_lifetime\":" +
-                              std::to_string(pipReopenBackoff.reopenCount) + "}");
-              CaptureRequestSize pipSize = captureRequestSize(options);
-              {
-                std::lock_guard<std::mutex> lock(state.mutex);
-                if (state.programCameraPlanned) {
-                  pipSize.width = state.programCameraPlan.width;
-                  pipSize.height = state.programCameraPlan.height;
-                }
-              }
-              camera.recoverCamera(runtime.pipCameraIndex, pipSize.width,
-                                   pipSize.height, options.fps);
-            }
-          }
-        }
-#endif
       } else {
         latestPipFrame = VideoFrame{};
         lastPipCameraTimestampNs = 0u;
-#if defined(__APPLE__)
-        lastPipFrameAt = std::chrono::steady_clock::time_point{};
-        pipWatchdogStartAt = std::chrono::steady_clock::time_point{};
-        pipStallWindowCountReported = 0u;
-        pipReopenBackoff = CameraStallReopenBackoff{};
-        if (pipStallReported) {
-          pipStallReported = false;
-          std::lock_guard<std::mutex> lock(state.mutex);
-          state.pipCameraStalled = false;
+      }
+      // Every open camera through its stall watch (camera_stall_watch.h):
+      // events, a reopen where one is due, and the two stall flags.
+      if (runtime.cameraRunning) {
+        const bool vcamHoldsProgramPicture =
+            runtime.vcamClients > 0 &&
+            cameraInputRate.value(programStart) >= kCameraStallVcamUsableFps;
+        for (const CameraStallReport &report : cameraStallWatches.tick(
+                 programStart,
+                 openCameraStallStreams(camera, runtime.pipCameraIndex, lastCameraTimestampNs),
+                 camera.pendingCameraOpens(), programStart < runtime.cameraStallGraceUntil,
+                 vcamHoldsProgramPicture)) {
+          reportCameraStall(report, camera, state, options);
         }
-#endif
+      } else {
+        cameraStallWatches.clear();
+      }
+      if (cameraStallWatches.programStalled() != cameraStalledShown ||
+          cameraStallWatches.pipStalled() != pipCameraStalledShown) {
+        cameraStalledShown = cameraStallWatches.programStalled();
+        pipCameraStalledShown = cameraStallWatches.pipStalled();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.cameraStalled = cameraStalledShown;
+        state.pipCameraStalled = pipCameraStalledShown;
       }
       const bool screenWanted = runtime.screenRunning &&
           snapshot.mediaLayer.enabled && snapshot.mediaLayer.source == "screen";
@@ -2374,6 +2356,14 @@ void runFramePipeline(const Options &options,
       hasNewScreenFrame = hasNewScreenFrame && screenWanted;
       const bool hasCameraFrame = runtime.cameraRunning && !latestCameraFrame.rgba.empty();
       const auto cameraCopyEnd = std::chrono::steady_clock::now();
+      // Continuity (state.get): the camera picture this tick puts on air,
+      // and a tick without one while a camera is wanted.
+      const bool cameraPictureShown = hasCameraFrame && snapshot.cameraRender.enabled;
+      state.continuity.programCamera.noteTick(
+          nowNs(), cameraPictureShown ? latestCameraFrame.timestampNs : 0u);
+      if (!cameraPictureShown && runtime.cameraWanted && snapshot.cameraRender.enabled) {
+        state.continuity.ticksWithoutCameraLayer.fetch_add(1u, std::memory_order_relaxed);
+      }
       const VideoFrame *frameForCompositor = nullptr;
       std::shared_ptr<const PairedKeyerFrame> selectedPair;
       KeyerSettings keyerSettings;
@@ -2699,7 +2689,8 @@ void runFramePipeline(const Options &options,
         nextFrameAt = std::chrono::steady_clock::now();
         continue;
       }
-      if (runtime.mode == "static_output" && !shouldRenderProgram && !staticHeartbeatDue) {
+      if (staticTickMayIdle(runtime.mode, shouldRenderProgram, staticHeartbeatDue,
+                            previewPublishGate)) {
         std::this_thread::sleep_for(kStaticPollInterval);
         nextFrameAt = std::chrono::steady_clock::now();
         continue;
@@ -3809,7 +3800,7 @@ void runFramePipeline(const Options &options,
           staticHeartbeatDue);
       if (shouldWriteFramebus) {
         framebus_writer_write_rgba(
-            writer,
+            framebusWriter.get(),
             programFrame.data(),
             programFrame.size(),
             hasCameraFrame ? latestCameraFrame.timestampNs : nowNs());
@@ -3822,11 +3813,13 @@ void runFramePipeline(const Options &options,
 
       // Above 30 fps the preview consumers (virtual camera, WebRTC program
       // stream, MJPEG) get every second program frame; the recorder tap above
-      // got this one regardless.
-      shouldPublishPreview =
-          !programFrame.empty() &&
-          previewPublishGate.shouldPublish(shouldRenderProgram,
-                                           previewConsumerActive, programStart);
+      // got this one regardless. Without a consumer the store still follows
+      // the program (frame_pipeline_gating.h): a frame rendered for a still
+      // program is published, in a live program the stored frame is retired.
+      shouldPublishPreview = settlePreviewStore(
+          previewPublishGate, previewFrames, runtime.mode,
+          !programFrame.empty(), shouldRenderProgram, previewConsumerActive,
+          programStart);
       // WebRTC program stream heartbeat (frame_pipeline_gating.h): with a
       // viewer and a still program the cached frame goes out again once per
       // second, so the viewer keeps receiving frames and a keyframe request is
@@ -3841,8 +3834,7 @@ void runFramePipeline(const Options &options,
       }
       double downscaleRanMs = -1.0;
       if (shouldPublishPreview && downscalePreview) {
-        // Only while a preview consumer is active and the gate publishes:
-        // at most 30 downscales per second.
+        // Only when the gate publishes: at most 30 downscales per second.
         const auto downscaleStart = std::chrono::steady_clock::now();
         const bool downscaled =
             programFrame.size() ==
@@ -4037,7 +4029,6 @@ void runFramePipeline(const Options &options,
     }
 #endif
   }
-  framebus_writer_close(writer);
 }
 
 }  // namespace broadify::meeting

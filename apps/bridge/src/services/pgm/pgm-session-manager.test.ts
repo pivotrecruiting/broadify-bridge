@@ -27,3 +27,35 @@ describe("PgmSessionManager.has", () => {
     expect(sessions.has("a")).toBe(false);
   });
 });
+
+describe("PgmSessionManager.releaseOldestDisconnected", () => {
+  it("frees the slot of the oldest disconnected viewer only at the cap", () => {
+    let now = 1000;
+    const sessions = new PgmSessionManager(3, () => now);
+    sessions.reserve("old", "u1", null);
+    now = 2000;
+    sessions.reserve("newer", "u2", null);
+    const helper = [
+      { viewer_id: "old", state: "disconnected" },
+      { viewer_id: "newer", state: "disconnected" },
+      { viewer_id: "live", state: "connected" },
+    ];
+    expect(sessions.releaseOldestDisconnected(helper)).toBeNull(); // below the cap
+    now = 3000;
+    sessions.reserve("live", "u3", null);
+    expect(sessions.releaseOldestDisconnected(helper)).toBe("old");
+    expect(sessions.has("old")).toBe(false);
+    expect(sessions.count()).toBe(2);
+    sessions.reserve("next", "u1", null);
+    expect(sessions.releaseOldestDisconnected(helper)).toBe("newer");
+    sessions.reserve("again", "u2", null);
+    // Connected and connecting viewers never give way.
+    expect(
+      sessions.releaseOldestDisconnected([
+        { viewer_id: "live", state: "connected" },
+        { viewer_id: "next", state: "connecting" },
+      ]),
+    ).toBeNull();
+    expect(sessions.count()).toBe(3);
+  });
+});

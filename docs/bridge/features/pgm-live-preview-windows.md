@@ -183,7 +183,9 @@ Drei Wege. Keiner ändert `dev`, keiner ist ein Release. Ob der Build-Schalter i
 `node scripts/list-windows-pgm-helper-paths.cjs`: Die Ausgabe ist `native/pgm-helper/pgm-helper.exe` oder leer.
 
 ### A. Nur der Helper aus dem CI (unsigniert, ohne eigenen Build)
-Der Job `full` lädt `pgm-helper.exe` als Artefakt `pgm-helper-windows-x64-unsigned-<sha>` hoch (14 Tage).
+Der Job `full` lädt `pgm-helper.exe` als Artefakt `pgm-helper-windows-x64-unsigned-<sha>` hoch (14 Tage). Läufe für
+Pull Requests laden nichts hoch; für einen Zweig außerhalb von `feature/pgm-win-*` den Workflow von Hand auf dem Zweig
+starten (`gh workflow run pgm-windows-native.yml --ref <branch>`).
 
 ```powershell
 gh run list --workflow pgm-windows-native.yml --branch <branch> --limit 5
@@ -300,7 +302,7 @@ Der Weg über npm (`npm run build:pgm-helper` → `scripts/build-pgm-helper.sh`)
 `BROADIFY_PGM_WINDOWS=1` auf und überspringt sonst wie bisher. `PGM_HELPER_BUILD_TESTS=0` baut nur den Helper,
 `PGM_HELPER_CMAKE_EXTRA_ARGS` reicht weitere Konfigurationsargumente durch (z. B. `-DFETCHCONTENT_SOURCE_DIR_OPUS=…`).
 
-CI: Workflow `pgm-windows-native.yml` (D1; `windows-2022`, Push auf `feature/pgm-win-*` und manuell) kompiliert und
+CI: Workflow `pgm-windows-native.yml` (D1; `windows-2022`; Auslöser siehe unten) kompiliert und
 fährt ctest: Job `core` ohne jeden Schalter (das, was ein Windows-Release heute kompiliert), Job `encoder` mit
 `LIVE_STREAM_WITH_MF=ON`, Job `full` mit `LIVE_STREAM_WITH_WEBRTC=ON` (vcpkg-OpenSSL, libdatachannel und opus im
 Cache; `webrtc_loopback_test` mit einer Wiederholung; `dumpbin` prüft, dass keine OpenSSL-DLL importiert wird). Der
@@ -309,6 +311,26 @@ Build-Schalter ihn baut, und prüft ihn (siehe „Windows-Quellen des Helpers (D
 die Media-Foundation-Verdrahtung hält gegen den Software-MFT, der Publisher verbindet sich über Loopback und der
 Helper startet, lässt sich steuern und meldet ohne Hardware-Encoder `encoder_unavailable`. Es heißt nicht: auf
 Hardware geprüft. UVC-Capture und WASAPI laufen im CI nie (kein Gerät am Runner); sie sind dort nur kompiliert.
+
+Auslöser: Pull Requests nach `dev`, Push auf `feature/pgm-win-*`, von Hand. PR und Push teilen sich eine Pfadliste (ein
+YAML-Alias); ein reiner Doku-PR startet also nichts. Für Pull Requests gilt:
+- Es laufen alle Jobs. Keiner liest ein Secret, signiert oder braucht einen eigenen Runner oder einen
+  Hardware-Encoder. Das gilt auch für einen PR aus einem Fork (keine Secrets, Token nur lesend).
+- Geprüft wird der Merge-Stand des PR (`refs/pull/<nr>/merge`), nicht der Kopf des Zweigs.
+- Hat der PR einen Merge-Konflikt, startet GitHub keinen Lauf. Es erscheint kein Check, genau wie bei einem PR ohne
+  passende Pfade. Dann `dev` einmergen oder den Workflow von Hand auf dem Zweig starten
+  (`gh workflow run pgm-windows-native.yml --ref <zweig>`). Der Handstart prüft den Kopf des Zweigs.
+- Ein neuer Push auf den PR bricht den laufenden Lauf ab.
+- `pgm-helper.exe` wird für PRs nicht als Artefakt hochgeladen.
+- Caches gelten je PR und für den Zielzweig. Der erste Lauf eines PR baut OpenSSL neu und lädt OpenVINO, solange kein
+  Lauf auf `dev` sie gefüllt hat. Ein Lauf von Hand auf `dev` füllt sie für alle PRs.
+- Nicht jeder Nativcode wird gebaut. Kein Job baut die Windows-Kamera-DLL (`vcam-helper/windows`: `media_source.cpp`,
+  `media_stream.cpp`, `raw_frame_client.cpp`, `dllmain.cpp`; nur `shm_frame_reader.cpp` und `vcam_log.cpp` kompiliert
+  ein Test des Meeting-Helpers mit), den Display-Helper, den ATEM-USB-Helper, den DeckLink-Helper, das FrameBus-Addon,
+  die macOS-Kamera-Erweiterung oder den PGM-Helper unter macOS. Das kompiliert erst der Release-Build (`dist:win`,
+  `dist:mac:arm64`). Ein PR, der nur dort etwas bricht, bleibt grün, auch wenn sein Pfad den Lauf startet.
+- `scripts/pgm-helper-windows-contract.test.cjs` hält Auslöser, Pfadliste und „keine Secrets“ fest. Dazu: Außer dem
+  Upload fragt kein Job und kein Schritt nach dem Ereignis. Wer einen Job für PRs ausnimmt, muss ihn dort eintragen.
 
 Start aus einem Dev-Build:
 
@@ -355,8 +377,8 @@ Was der Konverter dem Worker vorgibt:
 | Übergabe (`runsUnderStoreLock`) | Umwandlung und `encode()` unter der Store-Sperre, direkt aus dem Bild des Stores (wie bisher) | erst die Kopie aus dem Store, alles Weitere ohne Sperre |
 | Pause nach gescheiterter Encoder-Einrichtung (`pacesEncoderRetries`) | keine: jedes Bild versucht es neu (wie bisher) | die Regel des PGM-Helpers, aus derselben Datei (`pgm-helper/src/common/encoder_retry_backoff.h`): 3 s für dasselbe Ziel; ein Ziel anderer Größe wird sofort versucht, und eine gelungene Einrichtung hebt die Pause auf |
 
-Unabhängig vom Konverter: Ist der Store geleert, während ein Zuschauer bleibt (`camera.stop`,
-`output.vcam.raw.stop`), gibt es eine neue Sequenz, aber kein Bild. Der Worker wartet dann auf das nächste Bild, bei
+Unabhängig vom Konverter: Ist der Store geleert, während ein Zuschauer bleibt (`camera.stop`; `output.vcam.raw.stop`
+leert ihn nicht mehr), gibt es eine neue Sequenz, aber kein Bild. Der Worker wartet dann auf das nächste Bild, bei
 beiden Übergaben; auf macOS ist das der Fix aus #291.
 
 Ohne Hardware-Encoder meldet `program.stream.status` `encoder: null` und `last_error.code = encoder_unavailable` mit der
@@ -570,7 +592,7 @@ CI (Job `full`), in dieser Reihenfolge:
 5. `verify-windows-native-dependencies.cjs` auf der wie im Paket abgelegten Datei
    (`resources/native/pgm-helper/` mit der VC-Runtime daneben): nur Windows-eigene DLLs und die VC-Runtime.
 6. `pgm-helper.exe` wird unsigniert als Artefakt `pgm-helper-windows-x64-unsigned-<sha>` hochgeladen (14 Tage), für
-   die Sitzung am Gerät. Es ist kein Release-Artefakt.
+   die Sitzung am Gerät. Es ist kein Release-Artefakt. Bei Pull Requests entfällt der Upload.
 
 Offen bis zur Sitzung am Gerät (im CI nicht prüfbar, Runbook Abschnitte 5 und 6):
 - Der gesamte UVC- und WASAPI-Weg ist nur kompiliert, nie gelaufen: Aushandlung, Zeilenabstände, Lage der

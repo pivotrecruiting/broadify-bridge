@@ -256,7 +256,7 @@ export class PgmHelperManager {
     if (!this.sessions.reserve(payload.session_id, payload.viewer_user_id, payload.label ?? null)) {
       // Browsers that reloaded or lost power never sent pgm_webrtc_close: ask the helper
       // which viewers are really alive before refusing.
-      await this.reconcileSessions();
+      await this.reconcileSessions(true);
       if (!this.sessions.reserve(payload.session_id, payload.viewer_user_id, payload.label ?? null)) {
         throw new PgmError("pgm_viewer_limit", `Viewer limit reached (${env.maxViewers}).`, { max_viewers: env.maxViewers, active_viewers: this.sessions.count() });
       }
@@ -474,11 +474,12 @@ export class PgmHelperManager {
 
   /**
    * Drops bridge-side sessions whose PeerConnection the helper no longer has
-   * (closed/failed, or reaped after 10 s disconnected / 15 s never connected).
+   * (closed/failed, or reaped 15 s after it disconnected / 15 s never connected).
    * Without this a browser that reloads or loses power keeps its slot forever
-   * and the viewer cap locks everyone out.
+   * and the viewer cap locks everyone out. `makeRoom` (an offer at the cap):
+   * the oldest disconnected viewer is replaced too and closed in the helper.
    */
-  async reconcileSessions(): Promise<string[]> {
+  async reconcileSessions(makeRoom = false): Promise<string[]> {
     const client = this.client;
     if (!client || this.state !== "running") {
       return [];
@@ -491,6 +492,11 @@ export class PgmHelperManager {
     }
     const live = new Set(result.sessions.filter((s) => !isDeadViewerState(s.state)).map((s) => s.viewer_id));
     const dropped = this.sessions.reconcile(live);
+    const replaced = makeRoom ? this.sessions.releaseOldestDisconnected(result.sessions) : null;
+    if (replaced) {
+      dropped.push(replaced);
+      await client.viewerClose(replaced).catch(() => undefined);
+    }
     if (dropped.length > 0) {
       getLogger().info(`[PGM] Released ${dropped.length} viewer session(s) the helper no longer serves`);
       this.requestStatusPublish("viewer_closed");

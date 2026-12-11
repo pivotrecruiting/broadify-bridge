@@ -1,7 +1,16 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace broadify::meeting {
 
@@ -36,5 +45,249 @@ inline CameraReopenCommit resolveCameraReopenCommit(
   }
   return commit;
 }
+
+// Waits between the attempts of one reopen job: 0.5 s, 1 s, 2 s, then 5 s
+// for every further attempt.
+inline constexpr std::array<std::chrono::milliseconds, 4> kCameraReopenBackoffs{
+    std::chrono::milliseconds(500), std::chrono::milliseconds(1000),
+    std::chrono::milliseconds(2000), std::chrono::milliseconds(5000)};
+
+// A pending reopen of one camera device (after a stall, a runtime error or a
+// disconnect).
+struct CameraReopenJob {
+  std::string cameraId;
+  int lastIndex = -1;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t fps = 0;
+  std::string reason;
+  // Attempts made so far.
+  size_t attempt = 0;
+  std::chrono::steady_clock::time_point scheduledAt{};
+  std::chrono::steady_clock::time_point nextAt{};
+};
+
+// The camera reopened by itself: it delivered a frame after its job was
+// scheduled, so the job ends without an attempt (a fresh session is never
+// closed by a recovery).
+inline bool cameraReopenJobObsolete(const CameraReopenJob &job,
+                                    std::chrono::steady_clock::time_point lastFrameAt) {
+  return lastFrameAt > job.scheduledAt;
+}
+
+// The two control calls that open a camera set at one size: a camera set
+// (startSet: camera.open_set, a first start) and a re-plan of the open
+// cameras in another size (reopen: keyer.configure, camera.rotation.set,
+// camera.start with recapture).
+enum class CameraSetCall { Set, Replan };
+
+// What a control call holds while it opens cameras: the devices it opens
+// (start), or every device (a camera set or a re-plan, which may close or
+// reopen any open camera).
+struct CameraControlHold {
+  std::vector<std::string> cameraIds;
+  bool wholeSet = false;
+};
+
+// The reopen jobs of one camera backend, by device id, and who may open a
+// device: the backend's reopen worker or a control call (start, startSet).
+// The backend keeps it under its lock and waits on its own condition. Audit
+// cluster "macOS reopen worker not coordinated with control calls":
+// - At most one job per device; scheduling it again changes nothing.
+// - The worker attempts one job at a time, never one of a device a control
+//   call holds. A control call first holds its devices, then waits for a
+//   running attempt on one of them to end (join), so a device never gets a
+//   second session beside a reopen. A call on another device neither waits
+//   for nor stops an attempt.
+// - A control call that commits a session for a device ends its job. A
+//   camera set ends the jobs of the present devices it does not ask for; an
+//   absent (unplugged) device keeps its job, since no set can name it. A
+//   re-plan of the open cameras in another size ends no job. Every job that
+//   stays opens at the size of the last set or re-plan.
+// - A failed attempt always leaves its job with the next backoff, so a camera
+//   under recovery is never left without a pending job.
+// - While a device has a job or a control call opens it, an open of it is
+//   pending: the program loop's stall watch does not count it.
+class CameraReopenJobs {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  // Queues `job` for its device unless the device has one; false then.
+  bool schedule(CameraReopenJob job, Clock::time_point now) {
+    if (jobs_.count(job.cameraId) > 0u) {
+      return false;
+    }
+    job.attempt = 0;
+    job.scheduledAt = now;
+    job.nextAt = now + kCameraReopenBackoffs[0];
+    const std::string cameraId = job.cameraId;
+    jobs_.emplace(cameraId, std::move(job));
+    return true;
+  }
+
+  // The device came back (connect notification): its job is due now.
+  bool wake(const std::string &cameraId, Clock::time_point now) {
+    const auto job = jobs_.find(cameraId);
+    if (job == jobs_.end()) {
+      return false;
+    }
+    job->second.nextAt = now;
+    return true;
+  }
+
+  // The earliest due job of a device no control call holds, now attempting;
+  // nullopt while an attempt runs or when no such job is due.
+  std::optional<CameraReopenJob> takeDue(Clock::time_point now) {
+    const auto job = earliestFree();
+    if (job == jobs_.end() || job->second.nextAt > now) {
+      return std::nullopt;
+    }
+    attempting_ = job->first;
+    return job->second;
+  }
+
+  // When takeDue can hand out the next job; nullopt: not before a control
+  // call or an attempt ends, or no job at all.
+  std::optional<Clock::time_point> nextDueAt() const {
+    const auto job = earliestFree();
+    if (job == jobs_.end()) {
+      return std::nullopt;
+    }
+    return job->second.nextAt;
+  }
+
+  bool attempting() const { return attempting_.has_value(); }
+
+  // The running attempt ended: reopened (or obsolete) ends its job, a failure
+  // keeps it with the next backoff.
+  void finishAttempt(bool reopened, Clock::time_point now) {
+    if (!attempting_) {
+      return;
+    }
+    const auto job = jobs_.find(*attempting_);
+    attempting_.reset();
+    if (job == jobs_.end()) {
+      return;  // Ended meanwhile (stop).
+    }
+    if (reopened) {
+      jobs_.erase(job);
+      return;
+    }
+    job->second.attempt += 1u;
+    const size_t step = std::min(job->second.attempt, kCameraReopenBackoffs.size() - 1u);
+    job->second.nextAt = now + kCameraReopenBackoffs[step];
+  }
+
+  // A control call begins (holds nest): no attempt of a held device starts
+  // from here on. The call must wait while mustJoin(hold) before it touches
+  // a device.
+  void beginControl(const CameraControlHold &hold) {
+    wholeSetHolds_ += hold.wholeSet ? 1u : 0u;
+    held_.insert(held_.end(), hold.cameraIds.begin(), hold.cameraIds.end());
+  }
+
+  void endControl(const CameraControlHold &hold) {
+    if (hold.wholeSet && wholeSetHolds_ > 0u) {
+      --wholeSetHolds_;
+    }
+    for (const std::string &cameraId : hold.cameraIds) {
+      const auto entry = std::find(held_.begin(), held_.end(), cameraId);
+      if (entry != held_.end()) {
+        held_.erase(entry);
+      }
+    }
+  }
+
+  // An attempt runs on a device the call holds: it waits for that attempt.
+  bool mustJoin(const CameraControlHold &hold) const {
+    return attempting_ &&
+           (hold.wholeSet || std::find(hold.cameraIds.begin(), hold.cameraIds.end(),
+                                       *attempting_) != hold.cameraIds.end());
+  }
+
+  // A control call committed a session for the device: its job ends.
+  void end(const std::string &cameraId) { jobs_.erase(cameraId); }
+
+  // A camera set or a re-plan (`call`) opens `requested` out of the
+  // `present` devices at width x height @ fps. A set ends the jobs of the
+  // present devices it does not ask for (endUnrequested). A re-plan ends
+  // none: it asks only for the cameras that have a session, and a camera
+  // whose attempt failed has none, so it would lose its next attempt. Every
+  // job that stays takes the call's size: a recovering camera comes back at
+  // the size of the set (e.g. 1080p once keying is on), its format chosen
+  // when the attempt opens it.
+  void beginCameraSet(CameraSetCall call, const std::vector<std::string> &requested,
+                      const std::vector<std::string> &present, uint32_t width,
+                      uint32_t height, uint32_t fps) {
+    if (call == CameraSetCall::Set) {
+      endUnrequested(requested, present);
+    }
+    for (auto &job : jobs_) {
+      job.second.width = width;
+      job.second.height = height;
+      job.second.fps = fps;
+    }
+  }
+
+  // A camera set asks for `requested` out of the `present` devices: the jobs
+  // of present devices it does not ask for end, an absent device keeps its
+  // job.
+  void endUnrequested(const std::vector<std::string> &requested,
+                      const std::vector<std::string> &present) {
+    for (auto job = jobs_.begin(); job != jobs_.end();) {
+      const bool isPresent =
+          std::find(present.begin(), present.end(), job->first) != present.end();
+      const bool isRequested =
+          std::find(requested.begin(), requested.end(), job->first) != requested.end();
+      job = isPresent && !isRequested ? jobs_.erase(job) : std::next(job);
+    }
+  }
+
+  bool has(const std::string &cameraId) const { return jobs_.count(cameraId) > 0u; }
+  bool empty() const { return jobs_.empty(); }
+
+  // Devices an open is pending for: a job waits or runs, or a control call
+  // opens them.
+  std::vector<std::string> pendingOpens() const {
+    std::vector<std::string> devices;
+    for (const auto &job : jobs_) {
+      devices.push_back(job.first);
+    }
+    for (const std::string &cameraId : held_) {
+      if (std::find(devices.begin(), devices.end(), cameraId) == devices.end()) {
+        devices.push_back(cameraId);
+      }
+    }
+    return devices;
+  }
+
+  // Every job ends (stop, nothing runs any more); a control call in progress
+  // keeps its hold.
+  void clear() { jobs_.clear(); }
+
+ private:
+  // The job takeDue hands out next: none while an attempt runs or a camera
+  // set holds every device, else the earliest of a device no call holds.
+  std::map<std::string, CameraReopenJob>::const_iterator earliestFree() const {
+    auto earliest = jobs_.end();
+    if (attempting_ || wholeSetHolds_ > 0u) {
+      return earliest;
+    }
+    for (auto job = jobs_.begin(); job != jobs_.end(); ++job) {
+      const bool isHeld = std::find(held_.begin(), held_.end(), job->first) != held_.end();
+      if (!isHeld && (earliest == jobs_.end() || job->second.nextAt < earliest->second.nextAt)) {
+        earliest = job;
+      }
+    }
+    return earliest;
+  }
+
+  std::map<std::string, CameraReopenJob> jobs_;
+  std::optional<std::string> attempting_;
+  // Camera sets in progress, and the devices every control call in progress
+  // opens (one entry per hold).
+  size_t wholeSetHolds_ = 0u;
+  std::vector<std::string> held_;
+};
 
 }  // namespace broadify::meeting

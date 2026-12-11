@@ -148,6 +148,8 @@ Options parseOptions(const std::vector<std::string> &args) {
       options.keyerSelfTest = true;
     } else if (arg == "--probe-recording") {
       options.probeRecording = true;
+    } else if (arg == "--camera-lab") {
+      options.cameraLab = true;
     } else if (arg == "--vcam-shm-selftest") {
       options.vcamShmSelfTest = true;
     } else if (arg == "--vcam-shm-reader-selftest") {
@@ -177,6 +179,13 @@ Options parseOptions(const std::vector<std::string> &args) {
       options.vcamFramePort = parseU16(next(), options.vcamFramePort);
     } else if (arg == "--camera-uhd-portrait-max-fps") {
       options.cameraUhdPortraitMaxFps = parseU32(next(), 0u);
+    } else if (arg == "--synthetic-cameras") {
+      options.syntheticCameras = true;
+    } else if (arg == "--stall-recovery") {
+      const std::string value = next();
+      if (value == "0" || value == "1") {
+        options.stallRecovery = value == "1";
+      }
     } else if (arg == "--env") {
       // Re-export a KEY=VALUE pair into the process environment. macOS launches
       // the helper via `open`, which strips the caller's environment, so the

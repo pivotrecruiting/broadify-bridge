@@ -14,6 +14,11 @@ struct Options {
   // Recorder capability probe (--probe-recording): print the hardware video
   // encoders of this machine as one JSON line and exit (recorder/recording_probe.h).
   bool probeRecording = false;
+  // Camera lab (--camera-lab): a guided measurement that opens the real
+  // cameras without the bridge and prints JSON lines (lab/camera_lab.h);
+  // with --synthetic-cameras the test cameras instead. Never passed by the
+  // bridge.
+  bool cameraLab = false;
   bool vcamShmSelfTest = false;
   bool vcamShmReaderSelfTest = false;
   bool vcamShmSelfTestLocalNamespace = false;
@@ -37,6 +42,19 @@ struct Options {
   // 4K for a portrait program (upscale_reason "host"). The bridge passes it
   // only where `camera_uhd_portrait` is released.
   uint32_t cameraUhdPortraitMaxFps = 0;
+  // --synthetic-cameras: scripted test cameras instead of the platform
+  // backend (capture/camera_synthetic.h), plus the camera.synthetic.fault
+  // RPC. Tests and soak runs only; never set by the bridge.
+  bool syntheticCameras = false;
+  // --stall-recovery 0|1: the program loop reopens a camera that delivers no
+  // frame (camera_stall_watch.h). On by default on macOS, off on Windows
+  // until its backend is reworked after a device measurement; the bridge
+  // passes the flag only for BROADIFY_MEETING_STALL_RECOVERY.
+#if defined(_WIN32)
+  bool stallRecovery = false;
+#else
+  bool stallRecovery = true;
+#endif
 };
 
 // Size requested from the capture backends (camera modes, screen capture

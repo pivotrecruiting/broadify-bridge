@@ -38,8 +38,7 @@ helper renders a real 1080x1920 program:
   `captureRequestSize()` (`common/options.h`), i.e. 1920x1080 for a 1080x1920
   canvas. Cameras follow `planCameraCapture()` (`capture/camera_capture_plan.h`,
   ADR-0010 addendum 2026-11-26) at every open (`camera.start`,
-  `camera.reopen`, `camera.open_set`, keying, rotation, Windows stall
-  reopen): landscape programs ask for the program size; a portrait program
+  `camera.open_set`, keying, rotation, stall reopen): landscape programs ask for the program size; a portrait program
   asks for 1920x1080 from a camera turned by 90/270 (exactly 1080x1920 once
   turned back) and for 3840x2160 from an upright camera that has 4K at the
   program rate when `--camera-uhd-portrait-max-fps` allows that rate and

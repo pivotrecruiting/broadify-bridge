@@ -1,8 +1,8 @@
 // Regression for the program stream worker spinning on a cleared
-// PreviewFrameStore. `camera.stop` and `output.vcam.raw.stop` clear the store:
-// its sequence moves on, but there is no frame to take. With a viewer
-// registered the worker then went round its loop without a pause - a full
-// core - until the next frame was published.
+// PreviewFrameStore. `camera.stop` clears the store, and so does the program
+// loop while nobody reads it: its sequence moves on, but there is no frame to
+// take. With a viewer registered the worker then went round its loop without
+// a pause - a full core - until the next frame was published.
 //
 // Drives the real ProgramStream. The viewer does not have to connect: the
 // worker serves it from the moment its offer is answered (the publisher drops

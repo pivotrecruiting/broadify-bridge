@@ -1,5 +1,7 @@
 #include "preview/raw_frame_server.h"
 
+#include "helper_common/helper_event_log.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -20,6 +22,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -94,7 +97,9 @@ bool recvExact(int socketHandle, uint8_t *data, size_t size) {
   return true;
 }
 
-uint16_t reservePort() {
+// Binds an ephemeral loopback port and returns the socket; `port` is the port
+// it holds until the socket is closed.
+int bindEphemeralPort(uint16_t &port) {
   const int socketHandle = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
   if (socketHandle < 0) {
     fail("socket");
@@ -117,24 +122,40 @@ uint16_t reservePort() {
       0) {
     fail("getsockname");
   }
-  const uint16_t port = ntohs(actual.sin_port);
-  closeSocketHandle(socketHandle);
+  port = ntohs(actual.sin_port);
+  return socketHandle;
+}
+
+uint16_t reservePort() {
+  uint16_t port = 0;
+  closeSocketHandle(bindEphemeralPort(port));
   return port;
 }
 
-int connectClient(uint16_t port, bool acceptsKeepAliveV2) {
+// A listening socket that keeps `port` busy, like a helper that is not gone
+// yet.
+int occupyEphemeralPort(uint16_t &port) {
+  const int socketHandle = bindEphemeralPort(port);
+  if (listen(socketHandle, 1) != 0) {
+    fail("listen on the occupied port");
+  }
+  return socketHandle;
+}
+
+int connectClient(uint16_t port, bool acceptsKeepAliveV2,
+                  int receiveTimeoutMs = 3000) {
   const int socketHandle = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
   if (socketHandle < 0) {
     fail("client socket");
   }
 #if defined(_WIN32)
-  const int timeoutMs = 3000;
   setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
-             reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+             reinterpret_cast<const char *>(&receiveTimeoutMs),
+             sizeof(receiveTimeoutMs));
 #else
   timeval timeout{};
-  timeout.tv_sec = 3;
-  timeout.tv_usec = 0;
+  timeout.tv_sec = receiveTimeoutMs / 1000;
+  timeout.tv_usec = (receiveTimeoutMs % 1000) * 1000;
   setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
              reinterpret_cast<const char *>(&timeout), sizeof(timeout));
 #endif
@@ -300,6 +321,11 @@ void assertDisarmedHandshake(uint16_t port, MeetingState &state) {
   }
   const int client = connectClient(port, true);
   const std::string header = readHttpHeader(client);
+  // The server has to close its end after the answer: a client retries every
+  // few seconds while the output is off, and each retry would otherwise leak
+  // a descriptor in the helper. A timeout here (-1) is that leak.
+  char byte = 0;
+  const int afterAnswer = recv(client, &byte, 1, 0);
   closeSocketHandle(client);
   if (header.find("HTTP/1.1 503 Service Unavailable\r\n") ==
       std::string::npos) {
@@ -307,6 +333,9 @@ void assertDisarmedHandshake(uint16_t port, MeetingState &state) {
   }
   if (header.find("X-Broadify-Stream: disarmed\r\n") == std::string::npos) {
     fail("disarmed stream must advertise disarmed status");
+  }
+  if (afterAnswer != 0) {
+    fail("disarmed stream must close the connection after the 503 answer");
   }
   {
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -506,6 +535,247 @@ void assertUhdProgramIsFitted() {
   serverLog.reset();
 }
 
+// The macOS camera extension in the field speaks protocol v1 and ends its
+// session after 1 s without data, which shows its no-signal card. A still
+// program must keep such a client fed: no receive timeout over three seconds
+// of a static 1080p store, at the 250 ms heartbeat pace.
+void assertStillProgramKeepsShortTimeoutClient() {
+  const uint16_t port = reservePort();
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = true;
+  }
+  std::atomic<bool> running{true};
+  std::thread server([&] {
+    runRawFrameServer(port, RawFrameStreamGeometry{1920, 1080, 30},
+                      previewFrames, state, running);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const std::vector<uint8_t> rgba(1920u * 1080u * 4u, 96u);
+  previewFrames.publish(1920u, 1080u, rgba.data(), rgba.size());
+
+  const int client = connectClient(port, /*acceptsKeepAliveV2=*/false,
+                                   /*receiveTimeoutMs=*/1000);
+  (void)readHttpHeader(client);
+  const auto start = std::chrono::steady_clock::now();
+  size_t records = 0;
+  uint64_t bytes = 0;
+  while (std::chrono::steady_clock::now() - start < std::chrono::seconds(3)) {
+    // Fails the test when a read runs into the 1 s timeout.
+    const RawFrameRecord record =
+        readFrameRecord(client, kRawFrameHeaderV1Size);
+    if (record.payload.size() != rgba.size()) {
+      fail("a v1 client must get the full frame with every heartbeat");
+    }
+    ++records;
+    bytes += record.header.size() + record.payload.size();
+  }
+  const double seconds = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+  closeSocketHandle(client);
+  running.store(false);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  server.join();
+
+  // One frame, then a heartbeat every 250 ms: about twelve records (three
+  // at the former 1 s pace, which races the client's timeout).
+  if (records < 9u) {
+    fail("a still program must be re-sent about four times per second");
+  }
+  std::cout << "raw_frame_server_test: still 1080p program, v1 client: "
+            << records << " records, "
+            << static_cast<uint64_t>(static_cast<double>(bytes) / seconds)
+            << " bytes/s" << std::endl;
+}
+
+#if !defined(_WIN32)
+// CPU time of the whole process as a share of the wall time over `duration`.
+// Measurements behind the 5 % limit: program_stream_idle_test.cpp.
+double cpuShareOver(std::chrono::milliseconds duration) {
+  const auto processCpuSeconds = [] {
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+           static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) /
+               1e6;
+  };
+  const double cpuBefore = processCpuSeconds();
+  const auto wallBefore = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(duration);
+  const double cpu = processCpuSeconds() - cpuBefore;
+  const double wall = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - wallBefore)
+                          .count();
+  return wall > 0.0 ? cpu / wall : 0.0;
+}
+#endif
+
+// How many of the helper events kept so far contain `needle`.
+size_t helperEventCount(const std::string &needle) {
+  size_t count = 0;
+  for (const broadify::helper::RecentHelperEvent &event :
+       broadify::helper::recentHelperEvents(0)) {
+    if (event.line.find(needle) != std::string::npos) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// A restarted helper can find the raw-frame port still held for a moment (its
+// predecessor is on its way out). The server keeps trying instead of leaving
+// the virtual camera without a stream for the whole run.
+void assertBusyPortIsRetried() {
+  broadify::helper::resetRecentHelperEventsForTesting();
+  uint16_t port = 0;
+  const int blocker = occupyEphemeralPort(port);
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    // Not armed: a client gets the short 503 answer.
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  std::atomic<bool> running{true};
+  std::atomic<int> settled{0};
+  std::thread server([&] {
+    runRawFrameServer(port, RawFrameStreamGeometry{2, 2, 30}, previewFrames,
+                      state, running, [&] { ++settled; });
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  if (settled.load() != 0) {
+    fail("a busy raw-frame port must be retried, not given up at once");
+  }
+
+  closeSocketHandle(blocker);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (settled.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (settled.load() != 1) {
+    fail("the raw-frame server must bind once the port is free");
+  }
+  // It serves now.
+  const int client = connectClient(port, true);
+  const std::string header = readHttpHeader(client);
+  closeSocketHandle(client);
+  if (header.find("HTTP/1.1 503 Service Unavailable\r\n") ==
+      std::string::npos) {
+    fail("the raw-frame server must answer after a retried bind");
+  }
+  running.store(false);
+  server.join();
+  if (helperEventCount("\"event\":\"bind_retry\"") != 1u ||
+      helperEventCount("vcam_raw_bind_failed") != 0u) {
+    fail("a retried bind is reported once and is no bind failure");
+  }
+}
+
+// The port stays busy for the whole retry window (three seconds): the server
+// gives up with vcam_raw_bind_failed and only then calls onBindSettled. The
+// helper prints "ready" after that call, and the bridge aborts an engine
+// start on the error only when it precedes "ready". `meanwhile` runs while
+// the server retries, so the test does not just wait.
+template <typename Meanwhile>
+void assertBusyPortIsGivenUp(Meanwhile meanwhile) {
+  broadify::helper::resetRecentHelperEventsForTesting();
+  uint16_t port = 0;
+  const int blocker = occupyEphemeralPort(port);
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  std::atomic<bool> running{true};
+  std::atomic<int> settled{0};
+  std::atomic<bool> failureReportedFirst{false};
+  std::thread server([&] {
+    runRawFrameServer(
+        port, RawFrameStreamGeometry{2, 2, 30}, previewFrames, state, running,
+        [&] {
+          // Both lines of the failure: the "error" event and the
+          // meeting_vcam_raw event the bridge reacts to.
+          failureReportedFirst.store(
+              helperEventCount("\"code\":\"vcam_raw_bind_failed\"") == 2u);
+          ++settled;
+        });
+  });
+  meanwhile();
+  // Returns by itself: `running` is still set.
+  server.join();
+  closeSocketHandle(blocker);
+  if (settled.load() != 1 || !failureReportedFirst.load()) {
+    fail("a port that stays busy must be reported as vcam_raw_bind_failed "
+         "before the bind is settled");
+  }
+}
+
+// A client that connects after the stored frame was retired (the camera was
+// stopped, or the program moved on while nobody was reading) must not get
+// that frame: its first picture is the one published afterwards. Until then
+// the server waits for it without spinning on the emptied store. That is the
+// first connect to every live program nobody was reading: the program loop
+// keeps the store empty then.
+void assertRetiredFrameIsNotServed() {
+  const uint16_t port = reservePort();
+  PreviewFrameStore previewFrames;
+  MeetingState state;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = true;
+  }
+  std::atomic<bool> running{true};
+  std::thread server([&] {
+    runRawFrameServer(port, RawFrameStreamGeometry{2, 2, 30}, previewFrames,
+                      state, running);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  // Grey pictures: the RGBA to BGRA swizzle leaves them as they are.
+  const std::vector<uint8_t> retired(2u * 2u * 4u, 10u);
+  const std::vector<uint8_t> current(2u * 2u * 4u, 20u);
+  previewFrames.publish(2u, 2u, retired.data(), retired.size());
+  previewFrames.clear();
+
+  const int client = connectClient(port, true);
+  (void)readHttpHeader(client);
+  // Nothing to send yet: a v2 client gets a header-only keep-alive.
+  if (!readFrameRecord(client, kRawFrameHeaderV2Size).payload.empty()) {
+    fail("a retired frame must not be sent to a client that connects later");
+  }
+#if !defined(_WIN32)
+  const double waitingShare = cpuShareOver(std::chrono::milliseconds(500));
+  std::cout << "raw_frame_server_test: CPU share of wall time, client waiting "
+               "on an emptied store "
+            << waitingShare << std::endl;
+  if (waitingShare > 0.05) {
+    fail("the stream worker must wait for the next frame, not spin on an "
+         "emptied store");
+  }
+#endif
+  previewFrames.publish(2u, 2u, current.data(), current.size());
+  RawFrameRecord record = readFrameRecord(client, kRawFrameHeaderV2Size);
+  while (record.payload.empty()) {
+    record = readFrameRecord(client, kRawFrameHeaderV2Size);
+  }
+  closeSocketHandle(client);
+  if (record.payload != current) {
+    fail("the first frame after a retired one must be the newly published frame");
+  }
+
+  running.store(false);
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.vcamRawRunning = false;
+  }
+  server.join();
+}
+
 }  // namespace
 
 int main() {
@@ -612,7 +882,8 @@ int main() {
   if ((heartbeatA & ~kRawFrameHeartbeatSequenceMask) == 0u) {
     fail("heartbeat sequence counter must advance");
   }
-  if (heartbeatMs < 800 || heartbeatMs > 1800) {
+  // 250 ms after the frame; the clock above started a few reads later.
+  if (heartbeatMs < 100 || heartbeatMs > 700) {
     fail("heartbeat cadence outside expected window");
   }
   const RawFrameRecord legacyHeartbeat =
@@ -634,6 +905,12 @@ int main() {
   }
   server.join();
 
+  // Five clients got the stream; the disarmed (503) answer is no connect
+  // (state.get continuity.vcam_raw_connects).
+  if (state.continuity.vcamRawConnects.load() != 5u) {
+    fail("each raw-stream client must be counted once, the disarmed answer not");
+  }
+
   // A landscape program is delivered as is: the frame_sent line keeps its
   // former shape (delivered size == program size, no source_* keys).
   const std::vector<std::string> sentEvents =
@@ -652,6 +929,9 @@ int main() {
 
   assertPortraitProgramIsPillarboxed();
   assertUhdProgramIsFitted();
+  assertRetiredFrameIsNotServed();
+  assertBusyPortIsRetried();
+  assertBusyPortIsGivenUp(assertStillProgramKeepsShortTimeoutClient);
 
 #if defined(_WIN32)
   WSACleanup();

@@ -1,13 +1,21 @@
 #include "pipeline/frame_pipeline_gating.h"
 
+#include "preview/preview_frame_store.h"
+
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using broadify::meeting::previewDownscaleMetric;
 using broadify::meeting::PipelineWorkTriggers;
+using broadify::meeting::PreviewFrame;
+using broadify::meeting::PreviewFrameStore;
 using broadify::meeting::PreviewPublishGate;
+using broadify::meeting::PreviewStoreAction;
+using broadify::meeting::settlePreviewStore;
+using broadify::meeting::staticTickMayIdle;
 using broadify::meeting::clampFramePacingDeadline;
 using broadify::meeting::earlyCameraWakeRenderDeadline;
 using broadify::meeting::framePacingDeadlineReached;
@@ -46,7 +54,8 @@ std::vector<int> publishedTicks(uint32_t fps, uint32_t divisor, int ticks,
         start + interval * tick +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double, std::milli>(jitterMs(tick)));
-    if (gate.shouldPublish(rendered(tick), /*consumerActive=*/true, at)) {
+    if (gate.decide(rendered(tick), /*consumerActive=*/true,
+                    /*programLive=*/true, at) == PreviewStoreAction::Publish) {
       published.push_back(tick);
     }
   }
@@ -95,20 +104,134 @@ int main() {
                               kNoJitter) == std::vector<int>({0, 2}),
                "a static picture publishes nothing further");
   {
-    // Without a consumer nothing is published, and a frame rendered meanwhile
-    // is not owed to a consumer that connects later.
+    // Without a consumer the store still follows the program, so that a reader
+    // connecting later never starts on a picture the program has left behind.
     const auto interval = std::chrono::milliseconds(20);
     const auto start =
         std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    const bool kLive = true;
+    const bool kStill = false;
     for (const uint32_t divisor : {1u, 2u}) {
-      PreviewPublishGate gate(interval, divisor);
-      ok &= expect(!gate.shouldPublish(true, false, start),
-                   "no publish without a consumer");
-      ok &= expect(!gate.shouldPublish(false, true, start + interval * 5),
+      // Live program (camera running, the virtual camera was stopped): a frame
+      // nobody reads is not copied; the stored one is retired instead.
+      PreviewPublishGate live(interval, divisor);
+      ok &= expect(live.decide(true, true, kLive, start) ==
+                       PreviewStoreAction::Publish,
+                   "a consumer gets the rendered frame");
+      ok &= expect(live.decide(false, false, kLive, start + interval) ==
+                       PreviewStoreAction::Keep,
+                   "the stored frame stays while the program has not moved on");
+      ok &= expect(live.decide(true, false, kLive, start + interval * 2) ==
+                       PreviewStoreAction::Retire,
+                   "a live frame nobody reads retires the stored frame");
+      ok &= expect(live.decide(false, true, kLive, start + interval * 7) ==
+                       PreviewStoreAction::Keep,
                    "a frame rendered without a consumer is not published later");
-      ok &= expect(gate.shouldPublish(true, true, start + interval * 6),
+      ok &= expect(live.decide(true, true, kLive, start + interval * 8) ==
+                       PreviewStoreAction::Publish,
                    "the next rendered frame is published once a consumer is there");
+
+      // Still program (camera stopped, nothing else running): the one frame
+      // rendered for the change is published although nobody is connected.
+      PreviewPublishGate still(interval, divisor);
+      ok &= expect(still.decide(true, false, kStill, start) ==
+                       PreviewStoreAction::Publish,
+                   "a still program publishes its rendered frame without a consumer");
+      ok &= expect(still.decide(true, false, kStill, start + interval) ==
+                       PreviewStoreAction::Publish,
+                   "without a consumer the decimation does not hold a still frame back");
+      ok &= expect(still.decide(false, false, kStill, start + interval * 2) ==
+                       PreviewStoreAction::Keep,
+                   "nothing rendered, nothing to do");
     }
+    // Above 30 fps a rendered frame can be held back for the next tick. When
+    // the last consumer leaves before that tick, the frame never reached the
+    // store: it is published (still) or the stored one retired (live).
+    for (const bool programLive : {kLive, kStill}) {
+      PreviewPublishGate gate(interval, 2u);
+      ok &= expect(gate.decide(true, true, programLive, start) ==
+                       PreviewStoreAction::Publish,
+                   "first frame is published");
+      ok &= expect(!gate.hasPendingFrame(), "nothing is held back after a publish");
+      ok &= expect(gate.decide(true, true, programLive, start + interval) ==
+                       PreviewStoreAction::Keep,
+                   "the frame right after it is held back");
+      ok &= expect(gate.hasPendingFrame(),
+                   "a held-back frame is reported, so the loop does not sleep on it");
+      ok &= expect(gate.decide(false, false, programLive, start + interval * 2) ==
+                       (programLive ? PreviewStoreAction::Retire
+                                    : PreviewStoreAction::Publish),
+                   "a held-back frame is not lost when the last consumer leaves");
+      ok &= expect(!gate.hasPendingFrame() &&
+                       gate.decide(false, false, programLive, start + interval * 3) ==
+                           PreviewStoreAction::Keep,
+                   "the held-back frame is settled once");
+    }
+  }
+
+  {
+    // The loop's store step with a real store (settlePreviewStore): what a
+    // reader that connects later finds. 60 fps, so the decimation is on.
+    const auto interval = std::chrono::milliseconds(16);
+    const auto start =
+        std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    const std::vector<uint8_t> person(2u * 2u * 4u, 10u);
+    const std::vector<uint8_t> withoutCamera(2u * 2u * 4u, 20u);
+    for (const char *liveMode : {"live", "keyer_live"}) {
+      PreviewPublishGate gate(interval, 2u);
+      PreviewFrameStore store;
+      PreviewFrame stored;
+      // One rendered tick; publishes `picture` where the loop would.
+      const auto tick = [&](const std::string &mode, int index, bool consumer,
+                            const std::vector<uint8_t> &picture) {
+        if (!settlePreviewStore(gate, store, mode, /*hasProgramFrame=*/true,
+                                /*programRendered=*/true, consumer,
+                                start + interval * index)) {
+          return false;
+        }
+        store.publish(2u, 2u, picture.data(), picture.size());
+        return true;
+      };
+      ok &= expect(tick(liveMode, 0, true, person) && store.copyLatest(stored) &&
+                       stored.rgba == person,
+                   "a consumer gets the live frame");
+      // The virtual camera is switched off while the camera runs.
+      ok &= expect(!tick(liveMode, 2, false, person) && !store.copyLatest(stored),
+                   "a live frame nobody reads empties the store");
+      // The camera is stopped and nobody reads: the program is idle and
+      // renders once without the camera.
+      ok &= expect(tick("idle", 4, false, withoutCamera) &&
+                       store.copyLatest(stored) && stored.rgba == withoutCamera,
+                   "the frame without the camera is stored for the next reader");
+      ok &= expect(!settlePreviewStore(gate, store, liveMode,
+                                       /*hasProgramFrame=*/false, true, false,
+                                       start + interval * 6) &&
+                       store.copyLatest(stored) && stored.rgba == withoutCamera,
+                   "without a program frame the store is left as it is");
+    }
+
+    // The camera is stopped above 30 fps while a consumer reads: the frame
+    // without the camera is rendered right after a published one and held
+    // back. The static loop must not idle on it until its next heartbeat.
+    PreviewPublishGate gate(interval, 2u);
+    PreviewFrameStore store;
+    ok &= expect(settlePreviewStore(gate, store, "keyer_live", true, true, true,
+                                    start),
+                 "the live frame is published");
+    ok &= expect(!settlePreviewStore(gate, store, "static_output", true, true,
+                                     true, start + interval),
+                 "the frame right after it is held back");
+    ok &= expect(!staticTickMayIdle("static_output", false, false, gate),
+                 "a static tick does not idle on a held-back frame");
+    ok &= expect(settlePreviewStore(gate, store, "static_output", true, false,
+                                    true, start + interval * 2),
+                 "the held-back frame goes out on the next tick");
+    ok &= expect(staticTickMayIdle("static_output", false, false, gate),
+                 "then the static tick idles");
+    ok &= expect(!staticTickMayIdle("static_output", true, false, gate) &&
+                     !staticTickMayIdle("static_output", false, true, gate) &&
+                     !staticTickMayIdle("live", false, false, gate),
+                 "no idling with a render or a heartbeat due, or outside static_output");
   }
 
   // Program stream heartbeat. A still program publishes nothing through the
@@ -130,7 +253,9 @@ int main() {
         const auto at = start + interval * tick;
         const bool heartbeatDue = at - lastHeartbeatAt >= heartbeat;
         const bool rendered = tick == 0;
-        bool publish = gate.shouldPublish(rendered, /*consumerActive=*/true, at);
+        bool publish = gate.decide(rendered, /*consumerActive=*/true,
+                                   /*programLive=*/false, at) ==
+                       PreviewStoreAction::Publish;
         if (shouldPublishPreviewHeartbeat(viewers, /*hasProgramFrame=*/true,
                                           publish, heartbeatDue)) {
           publish = true;
