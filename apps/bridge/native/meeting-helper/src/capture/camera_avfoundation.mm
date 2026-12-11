@@ -1401,6 +1401,7 @@ class AvFoundationCameraSource final : public CameraSource {
       std::lock_guard<std::mutex> lock(mutex_);
       stream->token = ++nextStreamToken_;
       streamsByToken_[stream->token] = stream;
+      noteCameraSessionOpened(cameraId);
     }
     stream->delegate =
         [[BroadifyCameraFrameDelegate alloc] initWithOwner:this
@@ -1577,7 +1578,10 @@ class AvFoundationCameraSource final : public CameraSource {
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      streamsByToken_.erase(stream->token);
+      // Counted once: stop() and a reopen job can both close one stream.
+      if (streamsByToken_.erase(stream->token) > 0u) {
+        noteCameraSessionClosed(stream->cameraId);
+      }
     }
     for (id token : stream->notificationTokens) {
       [[NSNotificationCenter defaultCenter] removeObserver:token];

@@ -320,6 +320,7 @@ bool isVcamRawRunning(MeetingState &state) {
 class VcamClientCounter {
  public:
   explicit VcamClientCounter(MeetingState &state) : state_(state) {
+    state_.continuity.vcamRawConnects.fetch_add(1u, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(state_.mutex);
     ++state_.vcamTcpClientCount;
     state_.vcamClientCount =

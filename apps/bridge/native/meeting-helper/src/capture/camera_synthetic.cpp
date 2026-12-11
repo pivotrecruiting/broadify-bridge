@@ -97,8 +97,20 @@ void SyntheticCameraSource::setMicrophonePermission(const std::string &status) {
 }
 
 SyntheticCameraCounters SyntheticCameraSource::counters() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return counters_;
+  SyntheticCameraCounters counters;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    counters = counters_;
+  }
+  for (const auto &[stableKey, sessions] : cameraSessions()) {
+    if (sessions.opens > 0u) {
+      counters.opens[stableKey] = static_cast<int>(sessions.opens);
+    }
+    if (sessions.closes > 0u) {
+      counters.closes[stableKey] = static_cast<int>(sessions.closes);
+    }
+  }
+  return counters;
 }
 
 bool SyntheticCameraSource::audioLevelsEnabled() const {
@@ -625,12 +637,12 @@ std::optional<SyntheticCameraSource::Stream> SyntheticCameraSource::openStreamLo
   stream.height = height;
   stream.fps = fps;
   stream.nextFrameAt = at;
-  ++counters_.opens[stableKey];
+  noteCameraSessionOpened(stableKey);
   return stream;
 }
 
 void SyntheticCameraSource::closeStreamLocked(const Stream &stream) {
-  ++counters_.closes[stream.stableKey];
+  noteCameraSessionClosed(stream.stableKey);
 }
 
 std::chrono::milliseconds SyntheticCameraSource::openDelayLocked(
@@ -686,14 +698,16 @@ void SyntheticCameraSource::setStickyErrorLocked() {
 }
 
 std::string SyntheticCameraSource::devicesJsonLocked() const {
+  const std::map<std::string, CameraSessionCounts> sessions = cameraSessions();
   std::ostringstream out;
   out << "[";
   bool first = true;
   for (const auto &entry : devices_) {
     const SyntheticCameraDevice &device = entry.second;
     const auto listed = std::find(order_.begin(), order_.end(), device.stableKey);
-    const auto opens = counters_.opens.find(device.stableKey);
-    const auto closes = counters_.closes.find(device.stableKey);
+    const auto counted = sessions.find(device.stableKey);
+    const CameraSessionCounts counts =
+        counted == sessions.end() ? CameraSessionCounts{} : counted->second;
     out << (first ? "" : ",") << "{\"stable_key\":\"" << jsonEscape(device.stableKey)
         << "\",\"camera_index\":"
         << (listed == order_.end() ? std::string("null")
@@ -701,8 +715,7 @@ std::string SyntheticCameraSource::devicesJsonLocked() const {
         << ",\"delivering\":" << (device.delivering ? "true" : "false")
         << ",\"open_delay_ms\":" << device.openDelay.count()
         << ",\"open_fails\":" << (device.openFails ? "true" : "false")
-        << ",\"opens\":" << (opens == counters_.opens.end() ? 0 : opens->second)
-        << ",\"closes\":" << (closes == counters_.closes.end() ? 0 : closes->second) << "}";
+        << ",\"opens\":" << counts.opens << ",\"closes\":" << counts.closes << "}";
     first = false;
   }
   out << "]";

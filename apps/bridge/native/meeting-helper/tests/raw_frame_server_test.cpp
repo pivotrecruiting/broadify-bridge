@@ -905,6 +905,12 @@ int main() {
   }
   server.join();
 
+  // Five clients got the stream; the disarmed (503) answer is no connect
+  // (state.get continuity.vcam_raw_connects).
+  if (state.continuity.vcamRawConnects.load() != 5u) {
+    fail("each raw-stream client must be counted once, the disarmed answer not");
+  }
+
   // A landscape program is delivered as is: the frame_sent line keeps its
   // former shape (delivered size == program size, no source_* keys).
   const std::vector<std::string> sentEvents =

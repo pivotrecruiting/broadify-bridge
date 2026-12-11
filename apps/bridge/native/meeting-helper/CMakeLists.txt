@@ -490,6 +490,11 @@ if(MEETING_HELPER_BUILD_TESTS)
     tests/camera_synthetic_test.cpp
     src/capture/camera_synthetic.cpp
   )
+  # Continuity counters of state.get: capture sessions per device and the
+  # age of the program's camera picture (header-only).
+  add_executable(continuity_counters_test
+    tests/continuity_counters_test.cpp
+  )
   add_executable(frame_pipeline_gating_test
     tests/frame_pipeline_gating_test.cpp
     src/pipeline/frame_pipeline_gating.cpp
@@ -689,6 +694,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_set_plan_test
     camera_warm_switch_test
     camera_synthetic_test
+    continuity_counters_test
     latest_frame_slot_test
     guarded_frame_slot_test
     screen_capture_source_test

@@ -2,6 +2,7 @@
 
 #include "capture/camera_capture_plan.h"
 #include "keyer/keyer.h"
+#include "state/continuity_counters.h"
 
 #include <map>
 #include <mutex>
@@ -102,6 +103,14 @@ struct MeetingState {
   // the program; the requested size stays the one the set was opened at.
   std::map<int, CameraUpscaleReason> cameraPlanReasonByIndex;
   bool cameraRunning = false;
+  // A camera was on air and no camera.stop followed: set by the program loop
+  // when it sees a running camera, cleared when camera.stop begins. While it
+  // is set, a tick without a camera picture counts in continuity.
+  bool cameraWanted = false;
+  // camera.stop is closing the cameras: the loop does not set cameraWanted
+  // meanwhile. The device backends stop running before they block in their
+  // stop (stopRunning, capture-thread joins), and that wait is no gap.
+  bool cameraStopping = false;
   bool cameraStalled = false;
   int activeCameraIndex = -1;
   // Conference: a second open camera drawn as picture-in-picture (-1 = off).
@@ -205,6 +214,8 @@ struct MeetingState {
   ScreenCaptureState screenCapture;
   GraphicsState graphics;
   CameraRenderState cameraRender;
+  // state.get continuity; lock-free, so `mutex` is not needed for it.
+  ContinuityCounters continuity;
 };
 
 }  // namespace broadify::meeting

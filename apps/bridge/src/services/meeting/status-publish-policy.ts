@@ -20,7 +20,14 @@
  *     the counters/metrics keep moving, just at a throttled cadence.
  */
 
-/** Minimum cadence at which counter-only changes reach the webapp. */
+/**
+ * Minimum cadence at which counter-only changes reach the webapp, and so the
+ * longest a running engine stays without a status (plus one poll). The web
+ * app mirrors it by hand (MEETING_STATUS_PUBLISH_INTERVAL_MS in its
+ * lib/meeting/meeting-status-liveness.ts): it reads the state after 12 s
+ * without a status and rebuilds its socket after 24 s. Never raise it
+ * without the web app.
+ */
 export const STATUS_METRICS_PUBLISH_INTERVAL_MS = 6000;
 
 /**
@@ -53,6 +60,16 @@ const VOLATILE_COUNTER_KEYS: ReadonlySet<string> = new Set([
   // on-change discriminator for program mutations instead.
   "program_dirty",
   "graphics_dirty",
+  // Per-camera stream counters of engine.cameras_open (frames delivered,
+  // age of the newest frame): they move on every poll while a camera is open.
+  "frames",
+  "last_frame_age_ms",
+  // The helper's recent event lines (engine.helper_events). The bridge acts
+  // on them itself; a new line is no status change of its own.
+  "helper_events",
+  // Continuity counters (engine.continuity and the bridge's top-level
+  // continuity): monotonic diagnostics, read through GET /meeting/continuity.
+  "continuity",
 ]);
 
 export type StatusPublishDecisionInputT = {

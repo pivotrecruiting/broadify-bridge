@@ -56,7 +56,8 @@ struct SyntheticCameraCounters {
   uint32_t lastOpenWidth = 0;
   uint32_t lastOpenHeight = 0;
   uint32_t lastOpenFps = 0;
-  // Sessions opened and closed, by device stable key.
+  // Sessions opened and closed, by device stable key: the session ledger of
+  // CameraSource (cameraSessions), devices without one left out.
   std::map<std::string, int> opens;
   std::map<std::string, int> closes;
 };
@@ -71,7 +72,7 @@ struct SyntheticCameraCounters {
 // asynchronous reopen jobs and back-off (recoverCamera reopens at once),
 // sessions that are still starting (no `pending` stream), the 20 s start
 // timeout, microphones, and every Media Foundation rule.
-class SyntheticCameraSource final : public CameraSource {
+class SyntheticCameraSource : public CameraSource {
  public:
   using Clock = std::function<std::chrono::steady_clock::time_point()>;
 
