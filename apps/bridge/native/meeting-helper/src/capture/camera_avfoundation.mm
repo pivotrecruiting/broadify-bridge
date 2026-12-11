@@ -314,7 +314,7 @@ class AvFoundationCameraSource final : public CameraSource {
       return false;
     }
 
-    int cancelled = -1;
+    PendingProgramEnd cancelled;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (running_ && streams_.count(camera->cameraIndex) == 0) {
@@ -328,7 +328,7 @@ class AvFoundationCameraSource final : public CameraSource {
       }
       lastError_.clear();
     }
-    emitProgramSwitchCancelled(cancelled);
+    emitPendingProgramEnd(cancelled);
     return true;
   }
 
@@ -365,7 +365,7 @@ class AvFoundationCameraSource final : public CameraSource {
       bool running = false;
       std::shared_ptr<CameraStream> targetStream;
       uint64_t generation = 0;
-      int cancelled = -1;
+      PendingProgramEnd cancelled;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         // A new start replaces a pending warm switch.
@@ -387,7 +387,7 @@ class AvFoundationCameraSource final : public CameraSource {
           target.starting = startingLocked(stream, std::chrono::steady_clock::now());
         }
       }
-      emitProgramSwitchCancelled(cancelled);
+      emitPendingProgramEnd(cancelled);
       switch (decideWarmStart(running, target, nowNs())) {
         case WarmStartAction::OpenFresh:
           return startSet({resolvedIndex}, width, height, fps);
@@ -473,7 +473,7 @@ class AvFoundationCameraSource final : public CameraSource {
 
       std::map<int, OpenCameraStream> openStreams;
       int programBefore = -1;
-      int cancelled = -1;
+      PendingProgramEnd cancelled;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         std::vector<std::string> presentIds;
@@ -493,7 +493,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
         programBefore = running_ ? programIndex_ : -1;
       }
-      emitProgramSwitchCancelled(cancelled);
+      emitPendingProgramEnd(cancelled);
       const CameraSetPlan plan =
           planCameraSet(openStreams, requested, width, height, fps);
 
@@ -639,7 +639,7 @@ class AvFoundationCameraSource final : public CameraSource {
     @autoreleasepool {
       std::vector<std::shared_ptr<CameraStream>> streams;
       std::thread reopenThread;
-      int cancelled = -1;
+      PendingProgramEnd cancelled;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto &entry : streamsByToken_) {
@@ -657,7 +657,7 @@ class AvFoundationCameraSource final : public CameraSource {
         reopenCv_.notify_all();
         frameCv_.notify_all();
       }
-      emitProgramSwitchCancelled(cancelled);
+      emitPendingProgramEnd(cancelled);
       if (reopenThread.joinable()) {
         reopenThread.join();
       }
@@ -668,7 +668,7 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   bool setProgramCamera(int cameraIndex) override {
-    int cancelled = -1;
+    PendingProgramEnd cancelled;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = streams_.find(cameraIndex);
@@ -682,7 +682,7 @@ class AvFoundationCameraSource final : public CameraSource {
       programCameraId_ = it->second->cameraId;
       lastError_.clear();
     }
-    emitProgramSwitchCancelled(cancelled);
+    emitPendingProgramEnd(cancelled);
     return true;
   }
 
@@ -702,8 +702,11 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   std::vector<CameraStreamStatus> openCameraStatus() const override {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     const auto now = std::chrono::steady_clock::now();
+    // The program loop reads this every tick: a pending switch whose deadline
+    // passed ends here at the latest.
+    const PendingProgramEnd expired = expirePendingProgramLocked(now);
     std::vector<CameraStreamStatus> result;
     for (const auto &entry : streamsByToken_) {
       const CameraStream &stream = *entry.second;
@@ -727,6 +730,8 @@ class AvFoundationCameraSource final : public CameraSource {
                 return a.cameraIndex != b.cameraIndex ? a.cameraIndex < b.cameraIndex
                                                       : a.pending < b.pending;
               });
+    lock.unlock();
+    emitPendingProgramEnd(expired);
     return result;
   }
 
@@ -736,22 +741,28 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   int pendingProgramCameraIndex() const override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pendingProgramToken_ == 0u) {
-      return -1;
+    PendingProgramEnd expired;
+    int index = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      expired = expirePendingProgramLocked(std::chrono::steady_clock::now());
+      if (pendingProgramToken_ != 0u) {
+        const auto stream = streamsByToken_.find(pendingProgramToken_);
+        index = stream == streamsByToken_.end() ? -1 : stream->second->cameraIndex;
+      }
     }
-    const auto stream = streamsByToken_.find(pendingProgramToken_);
-    return stream == streamsByToken_.end() ? -1 : stream->second->cameraIndex;
+    emitPendingProgramEnd(expired);
+    return index;
   }
 
   bool cancelPendingProgramSwitch() override {
-    int cancelled = -1;
+    PendingProgramEnd cancelled;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       cancelled = takePendingProgramLocked();
     }
-    emitProgramSwitchCancelled(cancelled);
-    return cancelled >= 0;
+    emitPendingProgramEnd(cancelled);
+    return cancelled.cancelledIndex >= 0;
   }
 
   bool copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
@@ -1177,22 +1188,60 @@ class AvFoundationCameraSource final : public CameraSource {
 
   void setErrorLocked(const std::string &error) { lastError_ = error; }
 
-  // Ends a pending warm switch for an explicit program choice; the camera
-  // it waited for, -1 when none was pending. The caller emits
-  // emitProgramSwitchCancelled for it once mutex_ is released. Caller holds
-  // mutex_.
-  int takePendingProgramLocked() {
-    if (pendingProgramToken_ == 0u) {
-      return -1;
+  // How a pending warm switch ended under mutex_, for its event once the
+  // lock is released (emitPendingProgramEnd): `cancelledIndex` by an
+  // explicit program choice (camera_program_switch_cancelled),
+  // `givenUpIndex` because its deadline passed without the awaited frame
+  // (camera_first_frame_timeout). -1: not that way.
+  struct PendingProgramEnd {
+    int cancelledIndex = -1;
+    int givenUpIndex = -1;
+    std::string givenUpLabel;
+  };
+
+  // Gives a pending warm switch up once its deadline passed
+  // (warmSwitchExpired). The frame handler only judges frames that come: a
+  // session that delivers nothing would keep the switch for good, and every
+  // select or start of its camera would answer switch_pending without
+  // opening it (with stall recovery off nothing would ever close it).
+  // Called wherever the switch is read. Caller holds mutex_.
+  PendingProgramEnd expirePendingProgramLocked(std::chrono::steady_clock::time_point now) const {
+    PendingProgramEnd end;
+    if (pendingProgramToken_ == 0u || !warmSwitchExpired(pendingProgramUntil_, now)) {
+      return end;
     }
     const auto stream = streamsByToken_.find(pendingProgramToken_);
     pendingProgramToken_ = 0;
-    return stream == streamsByToken_.end() ? -1 : stream->second->cameraIndex;
+    if (stream != streamsByToken_.end()) {
+      end.givenUpIndex = stream->second->cameraIndex;
+      end.givenUpLabel = stream->second->label;
+    }
+    return end;
   }
 
-  static void emitProgramSwitchCancelled(int cameraIndex) {
-    if (cameraIndex >= 0) {
-      emitCameraSessionEvent("camera_program_switch_cancelled", cameraIndex, "replaced");
+  // Ends a pending warm switch for an explicit program choice: the camera it
+  // waited for in `cancelledIndex`, or, when its deadline had passed, in
+  // `givenUpIndex`. The caller emits emitPendingProgramEnd once mutex_ is
+  // released. Caller holds mutex_.
+  PendingProgramEnd takePendingProgramLocked() {
+    PendingProgramEnd end = expirePendingProgramLocked(std::chrono::steady_clock::now());
+    if (pendingProgramToken_ == 0u) {
+      return end;
+    }
+    const auto stream = streamsByToken_.find(pendingProgramToken_);
+    pendingProgramToken_ = 0;
+    if (stream != streamsByToken_.end()) {
+      end.cancelledIndex = stream->second->cameraIndex;
+    }
+    return end;
+  }
+
+  static void emitPendingProgramEnd(const PendingProgramEnd &end) {
+    if (end.cancelledIndex >= 0) {
+      emitCameraSessionEvent("camera_program_switch_cancelled", end.cancelledIndex, "replaced");
+    }
+    if (end.givenUpIndex >= 0) {
+      emitCameraSessionEvent("camera_first_frame_timeout", end.givenUpIndex, end.givenUpLabel);
     }
   }
 
@@ -2190,7 +2239,9 @@ class AvFoundationCameraSource final : public CameraSource {
   // explicit program choice ends it (camera_program_switch_cancelled): a
   // start, a set, a re-plan, a select, a program select, a stop,
   // cancelPendingProgramSwitch.
-  uint64_t pendingProgramToken_ = 0;
+  // Mutable: a read that finds its deadline passed gives it up
+  // (expirePendingProgramLocked).
+  mutable uint64_t pendingProgramToken_ = 0;
   std::chrono::steady_clock::time_point pendingProgramUntil_{};
   bool running_ = false;
   int programIndex_ = 0;

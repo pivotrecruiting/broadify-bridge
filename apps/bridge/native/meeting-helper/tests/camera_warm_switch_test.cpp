@@ -7,6 +7,7 @@ using broadify::meeting::decideWarmStart;
 using broadify::meeting::kWarmFrameMaxAgeNs;
 using broadify::meeting::kWarmStartFirstFrameTimeout;
 using broadify::meeting::warmSwitchDeadline;
+using broadify::meeting::warmSwitchExpired;
 using broadify::meeting::WarmStartAction;
 using broadify::meeting::WarmStartTarget;
 
@@ -112,6 +113,13 @@ int main() {
                  "a switch asked for after the grace still waits the call's 4 s");
     ok &= expect(warmSwitchDeadline(askedAt + seconds(10), askedAt) == askedAt + seconds(10),
                  "a switch asked for early in the grace waits to its end");
+    // Past the deadline the switch ends without a frame (a camera that never
+    // delivers is not awaited for good); a frame at the deadline still counts.
+    const auto deadline = askedAt + seconds(4);
+    ok &= expect(!warmSwitchExpired(deadline, deadline),
+                 "a switch is still pending at its deadline");
+    ok &= expect(warmSwitchExpired(deadline, deadline + std::chrono::milliseconds(1)),
+                 "a switch without its frame ends once its deadline has passed");
   }
 
   // Boundary: a frame exactly at the age limit is stale; one tick younger is fresh.

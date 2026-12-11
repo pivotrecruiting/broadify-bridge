@@ -71,6 +71,15 @@ inline CameraStartupClock::time_point warmSwitchDeadline(
   return std::max(graceEnd, askedAt + kWarmStartFirstFrameTimeout);
 }
 
+// A pending switch is given up once its deadline has passed without the
+// frame it waits for, also when no frame ever comes: from then on the
+// camera is no longer awaited, and choosing it again opens it again. A
+// frame at the deadline itself still moves the program.
+inline bool warmSwitchExpired(CameraStartupClock::time_point deadline,
+                              CameraStartupClock::time_point now) {
+  return now > deadline;
+}
+
 inline WarmStartAction decideWarmStart(bool running, const WarmStartTarget &target,
                                        uint64_t nowNs,
                                        uint64_t maxFrameAgeNs = kWarmFrameMaxAgeNs) {

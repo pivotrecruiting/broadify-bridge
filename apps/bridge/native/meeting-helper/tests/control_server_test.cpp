@@ -1900,6 +1900,45 @@ int main() {
     }
   }
 
+  // A pending switch to a camera that never delivers ends at its deadline
+  // without a frame (camera_first_frame_timeout), also with nothing to
+  // reopen it (no program loop here, as with stall recovery off). Choosing
+  // the camera again then opens it again instead of answering
+  // switch_pending for good. Pinned on the test camera; the macOS backend
+  // follows the same rule (warmSwitchExpired) and is only built.
+  {
+    std::atomic<int64_t> expiryMs{3'500'000};
+    SyntheticCameraSource expiryCamera(twoCameras(), [&expiryMs] {
+      return std::chrono::steady_clock::time_point{} +
+             std::chrono::milliseconds(expiryMs.load());
+    });
+    DirectRpc rpc(expiryCamera, landscapeOptions);
+    const std::string selectB =
+        "{\"id\":\"s28a\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}";
+    (void)rpc("{\"id\":\"s28b\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setDelivering(expiryCamera, "camera-b-key", false);
+    if (!contains(rpc(selectB), "\"switch_pending\":true")) {
+      fail("a select of a camera without a frame did not leave a pending switch");
+    }
+    const int opensOfB = sessions(expiryCamera.counters().opens, "camera-b-key");
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    expiryMs += 16'000;
+    if (expiryCamera.pendingProgramCameraIndex() != -1) {
+      fail("a pending switch to a camera that never delivers outlived its deadline");
+    }
+    int timeouts = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      timeouts += contains(event.line, "\"type\":\"camera_first_frame_timeout\"") ? 1 : 0;
+    }
+    const std::string again = rpc(selectB);
+    if (timeouts != 1 || !contains(again, "\"opened\":true") ||
+        sessions(expiryCamera.counters().opens, "camera-b-key") != opensOfB + 1 ||
+        expiryCamera.activeCameraIndex() != 0) {
+      std::cerr << again << std::endl;
+      fail("a camera whose switch ended at its deadline was not opened again on the next select");
+    }
+  }
+
   // A pending warm switch keeps the capture plan of the camera on air (and
   // its open time): the reopen size, keying, rotation and recapture decide
   // on it. The plan of the awaited camera becomes the program plan when
