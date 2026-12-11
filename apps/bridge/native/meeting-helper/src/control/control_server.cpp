@@ -1104,9 +1104,12 @@ std::string handleRpc(const std::string &line,
       // Same camera again: no reopen (connection flows of other clients
       // start it repeatedly), and no enumeration for the plan either.
       // `recapture` (e.g. "Restart camera" after keying was turned off) opens
-      // it again when the plan asks for another size. Like camera.select of
-      // it, the choice ends a pending switch to another camera.
-      cancelPendingProgramSwitch(camera, state);
+      // it again when the plan asks for another size (a re-plan, which ends
+      // a pending switch). Otherwise a pending switch to another camera
+      // stays: unlike camera.select, a start of the camera on air is no
+      // reliable choice, since those flows re-assert the camera that
+      // state.get names, and that is the camera on air until the switch is
+      // made.
       if (extractBoolField(line, "recapture", false)) {
         const CameraCapturePlan plan =
             planProgramCamera(state, options, listed.get(), cameraIndex);

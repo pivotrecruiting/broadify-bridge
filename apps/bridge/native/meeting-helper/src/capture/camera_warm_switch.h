@@ -53,12 +53,15 @@ constexpr uint64_t kWarmFrameMaxAgeNs = 2'000'000'000ull;
 // short. A camera that has not delivered by then keeps its session as an
 // open standby and the switch stays pending: the program moves to it on its
 // next frame until the switch's deadline (warmSwitchDeadline). A frame after
-// that, or the end of the session (a stall reopen after the grace), gives
-// the switch up (camera_first_frame_timeout) and the program stays. Every
-// later explicit program choice ends a pending switch
-// (camera_program_switch_cancelled): a select or start of any camera, also
-// of the one on air, a set, a re-plan, a program select, an auto-director
-// cut, a stop.
+// that, the deadline itself without a frame, or the end of the session (a
+// stall reopen after the grace) gives the switch up
+// (camera_first_frame_timeout) and the program stays. Every later explicit
+// program choice ends a pending switch (camera_program_switch_cancelled): a
+// select of any camera, also of the one on air, a start that opens or
+// restarts a camera, a set, a re-plan, a program select, an auto-director
+// cut, a stop. A start of the camera on air that opens nothing is none
+// (connection flows of other clients repeat it). A select or start of the
+// awaited camera opens nothing and leaves it pending.
 inline constexpr auto kWarmStartFirstFrameTimeout = std::chrono::seconds(4);
 
 // The deadline of a warm switch asked for at `askedAt`: the end of the

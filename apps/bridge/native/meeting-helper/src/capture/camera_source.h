@@ -192,11 +192,13 @@ class CameraSource {
   // (and on backends without a warm switch).
   virtual int pendingProgramCameraIndex() const { return -1; }
   // Gives a pending warm switch up for an explicit program choice that
-  // opens nothing (camera.select or camera.start of the camera on air): the
+  // opens nothing (camera.select of the camera on air; a camera.start of it
+  // is no such choice, connection flows of other clients repeat it): the
   // program stays, and the awaited camera's first frame no longer moves it.
-  // Emits camera_program_switch_cancelled. A start, a set, a re-plan, a
-  // program select, an auto-director cut and a stop end a pending switch in
-  // the backend itself, with the same event. False when none was pending.
+  // Emits camera_program_switch_cancelled. A start of a camera the backend
+  // opens or restarts, a set, a re-plan, a program select, an auto-director
+  // cut and a stop end a pending switch in the backend itself, with the same
+  // event. False when none was pending.
   virtual bool cancelPendingProgramSwitch() { return false; }
 
   // --- Recovery -------------------------------------------------------------
