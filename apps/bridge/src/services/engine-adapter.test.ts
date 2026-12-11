@@ -550,6 +550,8 @@ describe("EngineAdapterService", () => {
           loadPersistedConnection,
           setTimeoutFn: setTimeout,
           clearTimeoutFn: clearTimeout,
+          // Retries carry jitter; 0.5 is the middle, so the delays are exact.
+          random: () => 0.5,
         },
       );
 
