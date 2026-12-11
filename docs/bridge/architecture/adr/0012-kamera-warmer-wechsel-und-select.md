@@ -71,8 +71,9 @@ kam die Kamera nie. Ohne Wiederherstellung lief sie.
 
 - **Anlauf-Schonfrist** (`capture/camera_startup_grace.h`): jede neue Session wird fuer sich beurteilt; bis 15 s nach
   ihrem Start (der Strom laeuft im geplanten Format, nicht das Oeffnen davor) und mindestens bis 8 s nach ihrem ersten
-  Bild zaehlt die Ueberwachung nicht, und `camera.start` startet sie nicht neu. Danach gelten die Schwellen oben. Nur
-  fuer Backends, die ihre Sessions melden (macOS); Windows bleibt unveraendert.
+  Bild zaehlt die Ueberwachung nicht, und `camera.start` startet sie nicht neu. Danach gelten die Schwellen oben. Ein
+  Start, der nicht zurueckkehrt, haelt die Frist hoechstens 20 s nach dem Oeffnen auf (`kCameraSessionStartBudget`).
+  Nur fuer Backends, die ihre Sessions melden (macOS); Windows bleibt unveraendert.
 - **Reopen wartet 15 s** auf das erste Bild (`kCameraReopenFirstFrameTimeout`), je Geraet: die Versuche anderer Kameras
   laufen derweil weiter.
 - **Warmer Wechsel mit ausstehendem Umschalten:** der Steuerbefehl wartet weiter hoechstens 4 s, weil er den
@@ -80,7 +81,9 @@ kam die Kamera nie. Ohne Wiederherstellung lief sie.
   Antwort traegt `switch_pending: true`, und das Programm wechselt mit dem ersten Bild innerhalb der Schonfrist von
   selbst; sonst wird der Wechsel aufgegeben (`camera_first_frame_timeout`). Eine offene Standby-Kamera, die noch
   anlaeuft, wird beim Waehlen nicht mehr geschlossen (`SwitchOnFrame`). Vorher schloss der Wechsel die Session nach
-  4 s, und jedes erneute Waehlen startete die Kamera neu.
+  4 s, und jedes erneute Waehlen startete die Kamera neu. Jede andere ausdrueckliche Programmwahl beendet den
+  ausstehenden Wechsel, auch die Wahl der Kamera auf Sendung (`camera_program_switch_cancelled`). Bis zum Wechsel
+  bleibt der Erfassungsplan der Kamera auf Sendung der Programmplan.
 - **Die Wiederherstellung bleibt an.** Sie ist der Weg, eine Kamera zurueckzuholen, die eine andere App umgestellt hat:
   der Reopen setzt unser Format erneut.
 - **Ehrlicher Fehlertext:** ist die Wiederherstellung aus, verspricht der Fehler zu `camera_stalled` keine mehr.

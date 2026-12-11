@@ -512,7 +512,11 @@ Kontrakt:
   innerhalb ihrer Anlauf-Schonfrist von selbst (Status-Push
   `camera_program_switched`), sonst bleibt es und ein `meeting_error`
   `camera_first_frame_timeout` folgt. Bis dahin zeigen `camera_index` im
-  Ergebnis und `engine.active_camera_index` die alte Kamera. Laesst sich die
+  Ergebnis und `engine.active_camera_index` die alte Kamera. Jede andere
+  Programmwahl beendet den ausstehenden Wechsel, auch `meeting_camera_select`
+  oder `meeting_camera_start` der Kamera auf Sendung (Status-Push
+  `camera_program_switch_cancelled`, kein `meeting_error`); ein spaeteres Bild
+  der neuen Kamera bewegt das Programm dann nicht mehr. Laesst sich die
   neue Kamera nicht oeffnen, antwortet `camera_start_failed` mit dem Grund,
   `engine.camera_running` bleibt `true` und `engine.active_camera_index` auf
   der alten Kamera. `engine.active_camera_stable_key` und `engine.cameras_open`
@@ -1091,7 +1095,8 @@ Belegte Forced-/Edge-Reasons:
   `camera_reopen_failure`, `camera_capture_error`, `camera_open_failure`,
   `camera_runtime_error`, `camera_disconnected`, `camera_connected`,
   `camera_interrupted`, `camera_resumed`, `camera_program_switched`,
-  `camera_program_switch_pending`, `camera_first_frame_timeout` (ADR-0012;
+  `camera_program_switch_pending`, `camera_first_frame_timeout`,
+  `camera_program_switch_cancelled` (ADR-0012;
   unter macOS ueber
   `engine.helper_events` statt stdout). `camera_runtime_error`,
   `camera_disconnected` und `camera_first_frame_timeout` loesen zusaetzlich je

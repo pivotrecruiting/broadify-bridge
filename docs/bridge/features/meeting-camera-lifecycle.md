@@ -59,10 +59,23 @@ bleibt. Events: `camera_program_switch_pending`, dann `camera_program_switched`
 wird er, wenn das Bild erst nach der Schonfrist kommt oder die Session vorher endet (ein
 Reopen nach der Schonfrist); das Programm bleibt dann, die Kamera bleibt offen. Ein
 erneutes `camera.select` oder `camera.start` dieser Kamera oeffnet nichts und antwortet
-wieder mit `switch_pending: true`. Jeder andere Steuerbefehl, der Kameras oeffnet oder das
-Programm bewegt (`camera.start` einer anderen Kamera, `camera.select`,
-`camera.program_select`, `camera.open_set`, Neuplanen, `camera.stop`), ersetzt einen
-ausstehenden Wechsel ohne Event.
+wieder mit `switch_pending: true`. Jede andere ausdrueckliche Programmwahl beendet einen
+ausstehenden Wechsel: `camera.select` oder `camera.start` einer anderen Kamera, auch der
+Kamera auf Sendung (sie oeffnet nichts, der Steuerserver ruft
+`cancelPendingProgramSwitch`), `camera.program_select`, ein Schnitt des Auto-Directors,
+`camera.open_set`, Neuplanen und `camera.stop`. Event: `camera_program_switch_cancelled`
+mit dem `camera_index` der Kamera, auf die der Wechsel wartete; das Programm bleibt, wo die
+Wahl es hinsetzt, und ein spaeteres Bild dieser Kamera bewegt es nicht mehr.
+
+Bis der Wechsel vollzogen ist, bleiben Erfassungsplan und Oeffnungszeit der Kamera auf
+Sendung die des Programms (Reopen-Groesse, Keying, Drehung, `recapture` richten sich danach).
+Der Plan der neuen Kamera wartet daneben (`MeetingState::pendingProgramCameraPlan`); die
+Programmschleife macht ihn zum Programmplan, sobald die Kamera das Programm hat, und
+verwirft ihn, sobald der Wechsel anders endet.
+
+Zeigt der Programmzeiger schon auf die Kamera, deren Session fehlt (ihr Reopen konnte sie
+nicht oeffnen), ist `camera.start` dieser Kamera kein Wechsel: die neue Session hat das
+Programm sofort, ohne `switch_pending`.
 
 Fehlt das Geraet oder laesst es sich nicht oeffnen, bleibt die bisherige Programmkamera
 auf Sendung; die Antwort ist `camera_start_failed` (bzw. `camera_select_failed`) mit dem
@@ -162,7 +175,12 @@ ueber das Bild, das die Schleife liest, und ohne Session.
   (`kCameraFirstFrameGrace`). Der Start ist der Moment, ab dem der Strom im geplanten
   Format laeuft: unter macOS, wenn `startRunning` und das erneute Setzen des Formats
   zurueckgekehrt sind (beides kann den Strom neu starten), nicht das Oeffnen davor. Eine
-  Session, deren Start noch laeuft, meldet die Lesezeit als Start. Eine Kamera kann nach
+  Session, deren Start noch laeuft, meldet die Lesezeit als Start, aber hoechstens bis
+  20 s nach ihrem Oeffnen (`kCameraSessionStartBudget`, `cameraStartupGraceStart`); ein
+  Start, der spaeter oder nie zurueckkehrt, zaehlt ab dort. Eine Session, deren Start nie
+  zurueckkehrt, ist so spaetestens 35 s nach dem Oeffnen nicht mehr in der Schonfrist
+  (gemeldet nach etwa 36,5 s, neu geoeffnet nach etwa 38 s), und `camera.start` startet
+  sie wieder neu. Eine Kamera kann nach
   dem Start mehrere Sekunden bis zum ersten Bild brauchen und in den ersten Sekunden Pausen
   von einigen Sekunden machen. Ein Bildstand oder ein Reopen in dieser Zeit wuerde den
   Strom neu starten, auf den sie gerade wartet; ein spaetes erstes Bild behaelt so auch die
@@ -309,9 +327,11 @@ Kamera und meldet je Session Kennung, Startzeit (ihr Strom laeuft ab dem Oeffnen
 Bildzahl und Bildalter. Den warmen Wechsel bildet sie ohne die Wartezeit nach: eine Kamera,
 deren erstes Bild innerhalb von 4 s kommt, uebernimmt sofort; eine spaetere bleibt offen,
 und der Wechsel steht aus, bis ihr erstes Bild innerhalb der Schonfrist kommt (geprueft,
-sobald die Kamera gelesen wird). Ebenso eine offene Standby-Kamera, die noch anlaeuft. Sie
-gibt dieselben Events aus wie macOS (`camera_program_switch_pending`,
-`camera_program_switched`, `camera_first_frame_timeout`).
+sobald die Kamera gelesen wird). Ebenso eine offene Standby-Kamera, die noch anlaeuft. Jede
+ausdrueckliche Programmwahl beendet den ausstehenden Wechsel wie unter macOS. Sie gibt
+dieselben Events aus wie macOS (`camera_program_switch_pending`,
+`camera_program_switched`, `camera_first_frame_timeout`,
+`camera_program_switch_cancelled`).
 
 Nicht nachgebildet: Wiederoeffnen im Hintergrund mit Backoff und Warten auf das erste
 Bild (`recoverCamera` oeffnet sofort neu und uebernimmt die Session vor ihrem ersten
@@ -339,7 +359,7 @@ kommt erst danach), ein langsamer Anlauf (erstes Bild nach 5 s, dann 3,5 s Pause
 Bildstand, kein Reopen, die Kamera kommt von selbst auf Sendung), der warme Wechsel auf
 eine langsame Kamera (als anlaufende Standby-Kamera und als geschlossene: ausstehender
 Wechsel, die alte Kamera bleibt bis zum ersten Bild der neuen, eine Session je Kamera,
-kein Bildstand), die ausgeschaltete Wiederherstellung samt `recovery: false` im Event,
+kein Bildstand; die Schleife macht den wartenden Plan zum Programmplan), die ausgeschaltete Wiederherstellung samt `recovery: false` im Event,
 die Aufwach-Schonfrist, ein `camera.start`, das die Flagge einer
 stehenden Kamera nicht loescht, und die Kontinuitaets-Zaehler von `state.get`
 (Bildalter ueber Haenger, Neuoeffnen und Schnitt, Takte ohne Kamerabild, keine Takte
@@ -409,7 +429,8 @@ Kamera-Labor `--camera-lab`).
   bis zu 8 s spaeter. Windows meldet keine Sessions; dort gilt keine Schonfrist, das
   Verhalten ist unveraendert.
 - Ein ausstehender warmer Wechsel zeigt sich in `state.get` nicht; nur die Antwort
-  (`switch_pending`) und die Events nennen ihn. Bis zum Wechsel bleibt die neue Kamera
+  (`switch_pending`) und die Events nennen ihn (auch sein Ende durch eine andere Wahl,
+  `camera_program_switch_cancelled`). Bis zum Wechsel bleibt die neue Kamera
   eine offene Standby-Kamera, auch wenn der Wechsel spaeter aufgegeben wird; die
   Ueberwachung behandelt sie dann wie jede Standby-Kamera.
 - Laesst sich bei `CloseAndOpen` einer Standby-Kamera (andere Groesse, oder sie steht nach

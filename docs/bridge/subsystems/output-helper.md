@@ -135,7 +135,8 @@ Bild (3 s) ruft die Schleife `recoverCamera`, danach mit Backoff 5/10/20/30 s.
 Eine frisch geoeffnete Session (Steuerbefehl oder Reopen) zaehlt die ersten 15 s
 nach ihrem Start und bis 8 s nach ihrem ersten Bild nicht (Anlauf-Schonfrist):
 eine Kamera darf so lange fuer ihr erstes Bild brauchen und in den ersten
-Sekunden Pausen machen. Ein Reopen-Versuch wartet bis zu 15 s auf das erste
+Sekunden Pausen machen. Ein Start, der nicht zurueckkehrt, haelt die Frist
+hoechstens 20 s nach dem Oeffnen auf. Ein Reopen-Versuch wartet bis zu 15 s auf das erste
 Bild und setzt dabei das geplante Format erneut; die Versuche anderer Kameras
 laufen derweil weiter.
 Die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
@@ -144,7 +145,8 @@ mit denselben Backoff-Stufen wie unter Windows neu, ebenso nach
 dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
 wartenden Reopen). PiP- und Standby-Kameras melden sich mit `role:"pip"` bzw.
 `role:"standby"` (`pip_camera_stalled`). `camera.open_set` ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
-Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung); Details in
+Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung; jede andere
+Programmwahl beendet einen ausstehenden Wechsel, `camera_program_switch_cancelled`); Details in
 `docs/bridge/features/meeting-camera-lifecycle.md`.
 
 ## Security‑Hinweise
