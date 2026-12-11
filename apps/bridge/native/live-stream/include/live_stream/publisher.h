@@ -44,7 +44,7 @@ class WebRtcPublisher {
   size_t viewerCount() const;
   std::vector<ViewerStats> stats() const;
   std::string sessionsJson() const;
-  /** Removes viewers whose connection failed/closed; returns how many were reaped. */
+  /** Closes and removes the viewers viewerReapDue (viewer_reap.h) names; returns how many were reaped. */
   size_t reapDead();
 
  private:

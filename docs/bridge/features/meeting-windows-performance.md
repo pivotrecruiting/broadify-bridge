@@ -45,7 +45,10 @@ abschaltbar. Aktiviert werden:
 
 Der FrameBus startet nicht mehr implizit; `framebus_running` ist default
 `false` und wird nur durch `output.framebus.start` gesetzt
-(`meeting_output_configure` mit `target: framebus`). Programmarbeit laeuft nur bei neuer
+(`meeting_output_configure` mit `target: framebus`). Das Segment existiert nur,
+solange der Ausgang an ist; scheitert das Anlegen, setzt die Bildschleife
+`framebus_running` zurueck und meldet `framebus_open_failed`
+(`meeting-helper-dev-setup.md`). Programmarbeit laeuft nur bei neuer
 Kamera, Programm-/Grafik-Revision oder neuem Keyer-Pair. Fused-Keyer-Arbeit
 laeuft nur bei einer neuen Kamera-Frame-Timestamp.
 

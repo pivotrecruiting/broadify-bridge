@@ -6,9 +6,11 @@
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "control/control_server.h"
+#include "framebus_reader.h"
 #include "pipeline/frame_pipeline.h"
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
+#include "util/helper_event_log.h"
 #include "util/json_utils.h"
 
 #include <array>
@@ -257,9 +259,89 @@ void checkStallRecoveryOff() {
   }
 }
 
+// Frames written to the program FrameBus segment, or -1 while there is none.
+int64_t framebusFrames(const std::string &name) {
+  framebus_reader_t *reader = framebus_reader_open(name.c_str());
+  if (reader == nullptr) {
+    return -1;
+  }
+  const int64_t frames = static_cast<int64_t>(framebus_reader_seq(reader));
+  framebus_reader_close(reader);
+  return frames;
+}
+
+// The program FrameBus (audit CTRL-V8, PIPE-11): its segment exists only
+// while the output is on, and the program is written into it.
+void checkProgramFramebusFollowsOutput() {
+  ProgramLoop program(loopOptions(/*stallRecovery=*/false), {device("camera-a", kCameraAColor)});
+  const std::string &name = program.options.framebusName;
+  if (program.rpc("{\"id\":\"fb1\",\"method\":\"camera.start\",\"camera_index\":0}")
+              .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return shows(program.store, kCameraAColor); }, milliseconds(3000))) {
+    failLoop(program, "framebus: camera A did not come on air");
+  }
+  if (framebusFrames(name) != -1) {
+    failLoop(program, "the FrameBus segment exists while its output is off");
+  }
+  (void)program.rpc("{\"id\":\"fb2\",\"method\":\"output.framebus.start\"}");
+  if (!waitUntil([&] { return framebusFrames(name) > 0; }, milliseconds(2000))) {
+    failLoop(program, "the FrameBus output was switched on but nothing was written");
+  }
+  (void)program.rpc("{\"id\":\"fb3\",\"method\":\"output.framebus.stop\"}");
+  if (!waitUntil([&] { return framebusFrames(name) == -1; }, milliseconds(2000))) {
+    failLoop(program, "the FrameBus segment outlived its output");
+  }
+}
+
+// A FrameBus segment that cannot be created (here: no name) is reported once
+// as a helper error event, which reaches the bridge on macOS too (state.get
+// helper_events), and switches the output off again. The picture loop runs
+// on: before, it ended at once and the helper had no program at all.
+void checkFramebusOpenFailureKeepsPicture() {
+  Options options = loopOptions(/*stallRecovery=*/false);
+  options.framebusName.clear();
+  ProgramLoop program(options, {device("camera-a", kCameraAColor)});
+  if (program.rpc("{\"id\":\"ff1\",\"method\":\"camera.start\",\"camera_index\":0}")
+              .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return shows(program.store, kCameraAColor); }, milliseconds(3000))) {
+    failLoop(program, "without a FrameBus segment the program did not run");
+  }
+  const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+  const auto openFailures = [&] {
+    int count = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      if (event.line.find("\"code\":\"framebus_open_failed\"") != std::string::npos &&
+          event.line.find("\"type\":\"error\"") != std::string::npos) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  const auto loopPasses = [&] {
+    std::lock_guard<std::mutex> lock(program.state.mutex);
+    return program.state.renderedFrames + program.state.reusedFrames;
+  };
+  (void)program.rpc("{\"id\":\"ff2\",\"method\":\"output.framebus.start\"}");
+  if (!waitUntil([&] { return openFailures() == 1; }, milliseconds(2000))) {
+    failLoop(program, "the failed FrameBus open was not reported as a helper error event");
+  }
+  const uint64_t passes = loopPasses();
+  if (!waitUntil([&] { return loopPasses() >= passes + 5u; }, milliseconds(2000)) ||
+      !shows(program.store, kCameraAColor)) {
+    failLoop(program, "the picture loop stopped after the failed FrameBus open");
+  }
+  if (openFailures() != 1 ||
+      program.rpc("{\"id\":\"ff3\",\"method\":\"output.framebus.status\"}")
+              .find("\"running\":false") == std::string::npos) {
+    failLoop(program, "the failed FrameBus output was retried or still reported as running");
+  }
+}
+
 }  // namespace
 
 int main() {
+  checkProgramFramebusFollowsOutput();
+  checkFramebusOpenFailureKeepsPicture();
   checkStallRecoveryOff();
 
   ProgramLoop program(loopOptions(/*stallRecovery=*/true),

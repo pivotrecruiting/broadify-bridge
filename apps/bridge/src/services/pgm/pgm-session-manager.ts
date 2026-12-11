@@ -59,6 +59,41 @@ export class PgmSessionManager {
     return dropped;
   }
 
+  /**
+   * At the cap, the oldest session whose viewer the helper reports as
+   * `disconnected` gives up its slot to a new offer and is returned for the
+   * caller to close in the helper (null: below the cap or none disconnected).
+   * An offer carries no tab identity (a fresh session id per attempt, the
+   * user's id for every tab), so a tab's old viewer cannot be matched; a
+   * disconnected one is the one to replace rather than wait out its grace.
+   */
+  releaseOldestDisconnected(
+    helperSessions: ReadonlyArray<{ viewer_id: string; state: string }>,
+  ): string | null {
+    if (this.sessions.size < this.maxViewers) {
+      return null;
+    }
+    const disconnected = new Set(
+      helperSessions
+        .filter((s) => s.state === "disconnected")
+        .map((s) => s.viewer_id),
+    );
+    let oldest: PgmSessionT | null = null;
+    for (const session of this.sessions.values()) {
+      if (
+        disconnected.has(session.sessionId) &&
+        (!oldest || session.createdAt < oldest.createdAt)
+      ) {
+        oldest = session;
+      }
+    }
+    if (!oldest) {
+      return null;
+    }
+    this.sessions.delete(oldest.sessionId);
+    return oldest.sessionId;
+  }
+
   clear(): void {
     this.sessions.clear();
   }

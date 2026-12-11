@@ -126,6 +126,17 @@ describe("viewer session cleanup", () => {
     expect(manager.getStatus().viewers).toBe(2);
   });
 
+  it("replaces the oldest disconnected viewer at the cap instead of refusing (offers carry no tab identity)", async () => {
+    let live: Array<{ viewer_id: string; state: string }> = [];
+    const { manager, client } = runningManager(() => live);
+    await manager.offer(offer("a"));
+    await manager.offer(offer("b"));
+    live = [{ viewer_id: "a", state: "connected" }, { viewer_id: "b", state: "disconnected" }];
+    await expect(manager.offer(offer("c"))).resolves.toMatchObject({ sdp: "answer", active_viewers: 2 });
+    expect(client.viewerClose).toHaveBeenCalledWith("b");
+    expect(manager.getSessions().sessions.map((s) => s.session_id).sort()).toEqual(["a", "c"]);
+  });
+
   it("reconciles periodically against the helper's session list", async () => {
     const { manager } = runningManager(() => [{ viewer_id: "b", state: "connecting" }]);
     await manager.offer(offer("a"));

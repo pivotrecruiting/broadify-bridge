@@ -804,6 +804,42 @@ bool hasActiveOutputConsumer(const PipelineRuntimeState &runtime) {
       (runtime.vcamRawRunning && runtime.vcamTransport == "shm");
 }
 
+using FramebusWriterPtr =
+    std::unique_ptr<framebus_writer_t, decltype(&framebus_writer_close)>;
+
+// The program FrameBus segment exists only while its output is on
+// (output.framebus.start): opened at the first tick with the output on,
+// closed at the first tick with it off. A failed open is reported as a
+// helper error event and switches the output off again, so the next
+// output.framebus.start tries anew; the picture loop keeps running (audit
+// CTRL-V8, PIPE-11).
+void followFramebusOutput(FramebusWriterPtr &writer,
+                          PipelineRuntimeState &runtime,
+                          MeetingState &state,
+                          const Options &options) {
+  if (!runtime.framebusRunning) {
+    writer.reset();
+    return;
+  }
+  if (writer) {
+    return;
+  }
+  writer.reset(framebus_writer_open(options.framebusName.c_str(),
+                                    options.width, options.height,
+                                    options.fps, kSlotCount));
+  if (writer) {
+    return;
+  }
+  runtime.framebusRunning = false;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.framebusRunning = false;
+  }
+  emitHelperEvent(
+      "{\"type\":\"error\",\"code\":\"framebus_open_failed\","
+      "\"message\":\"Could not create FrameBus segment.\"}");
+}
+
 bool isGraphicsOutputActive(const CompositorSnapshot &snapshot) {
   return snapshot.graphics.enabled ||
       !snapshot.graphics.graphicId.empty() ||
@@ -2012,12 +2048,7 @@ void runFramePipeline(const Options &options,
   ScopedWinMmcss programThreadQos(L"Capture");
   std::unique_ptr<ScopedWinTimerResolution> liveTimerResolution;
 #endif
-  framebus_writer_t *writer = framebus_writer_open(
-      options.framebusName.c_str(), options.width, options.height, options.fps, kSlotCount);
-  if (writer == nullptr) {
-    std::cout << "{\"type\":\"error\",\"code\":\"framebus_open_failed\",\"message\":\"Could not create FrameBus segment.\"}" << std::endl;
-    return;
-  }
+  FramebusWriterPtr framebusWriter(nullptr, framebus_writer_close);
 
   const uint32_t targetFps = options.fps == 0 ? 30u : options.fps;
   const auto frameInterval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -2129,6 +2160,7 @@ void runFramePipeline(const Options &options,
       runtime.autoDirectorThreshold = state.autoDirectorThreshold;
       runtime.cameraRotationByIndex = state.cameraRotationByIndex;
     }
+    followFramebusOutput(framebusWriter, runtime, state, options);
 
     // Conference auto-director: cut the program to the loudest camera. Runs
     // before rendering so a cut takes effect on this very frame. The evaluator
@@ -3768,7 +3800,7 @@ void runFramePipeline(const Options &options,
           staticHeartbeatDue);
       if (shouldWriteFramebus) {
         framebus_writer_write_rgba(
-            writer,
+            framebusWriter.get(),
             programFrame.data(),
             programFrame.size(),
             hasCameraFrame ? latestCameraFrame.timestampNs : nowNs());
@@ -3997,7 +4029,6 @@ void runFramePipeline(const Options &options,
     }
 #endif
   }
-  framebus_writer_close(writer);
 }
 
 }  // namespace broadify::meeting

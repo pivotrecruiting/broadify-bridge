@@ -100,7 +100,7 @@ Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
     "compositor_adapter": "Apple M2", // string|null, required, seit Bestand
     "preview_clients": 1, // number, required, seit Bestand
     "vcam_clients": 1, // number, required, seit Bestand
-    "framebus_running": true, // boolean, required, seit Bestand
+    "framebus_running": true, // boolean, required, seit Bestand; false nach fehlgeschlagenem Anlegen des Segments (framebus_open_failed)
     "program_dirty": false, // boolean, required, volatil, seit Bestand
     "graphics_dirty": false, // boolean, required, volatil, seit Bestand
     "program_revision": 42, // number, optional fuer aeltere Clients, seit Bestand
