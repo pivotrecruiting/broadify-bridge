@@ -22,6 +22,13 @@ export const MEETING_HELPER_DEFAULT_RPC_TIMEOUT_MS = 5_000;
  * - camera.start first joins a possibly sleeping reopen-backoff thread and
  *   flushes the old capture session, then MediaFoundation device activation
  *   can block well past 5 s when another app (Teams/OBS) holds the device.
+ * - camera.select opens the selected camera through the same warm switch
+ *   while a camera runs (macOS): the session start plus up to 4 s for its
+ *   first frame. It is a fast relay command (12 s relay timeout), so its
+ *   timeout stays below that and the bridge answers before the relay gives
+ *   up. A select that joins a running reopen attempt of the same camera (up
+ *   to 15 s for a first frame) can still pass it; the helper then finishes
+ *   the switch on its own.
  * - camera.open_set does all of the above for several devices sequentially.
  * - camera.rotation.set reopens the program camera when its capture size
  *   changes with the rotation (portrait: 4K upright vs 1080p turned).
@@ -32,6 +39,8 @@ export const MEETING_HELPER_DEFAULT_RPC_TIMEOUT_MS = 5_000;
  */
 export const MEETING_HELPER_RPC_TIMEOUTS_MS: Readonly<Record<string, number>> = {
   "camera.start": 20_000,
+  // Below the 12 s relay timeout of meeting_camera_select (a fast command).
+  "camera.select": 11_000,
   // Reopens the program camera when its capture size changes with the rotation.
   "camera.rotation.set": 20_000,
   "camera.open_set": 25_000,
