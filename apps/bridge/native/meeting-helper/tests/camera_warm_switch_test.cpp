@@ -3,6 +3,7 @@
 #include <chrono>
 #include <iostream>
 
+using broadify::meeting::cameraHeardByAutoDirector;
 using broadify::meeting::decideWarmStart;
 using broadify::meeting::kWarmFrameMaxAgeNs;
 using broadify::meeting::kWarmStartFirstFrameTimeout;
@@ -121,6 +122,19 @@ int main() {
     ok &= expect(warmSwitchExpired(deadline, deadline + std::chrono::milliseconds(1)),
                  "a switch without its frame ends once its deadline has passed");
   }
+
+  // The auto-director hears the program camera, and any other camera only
+  // once it has a picture and no pending switch waits for it.
+  ok &= expect(cameraHeardByAutoDirector(true, false, false),
+               "the program camera is heard, with or without a frame");
+  ok &= expect(cameraHeardByAutoDirector(false, true, false),
+               "a standby with a picture is heard");
+  ok &= expect(!cameraHeardByAutoDirector(false, false, false),
+               "a standby without a picture is not heard");
+  ok &= expect(!cameraHeardByAutoDirector(false, false, true),
+               "the camera a pending switch waits for is not heard");
+  ok &= expect(!cameraHeardByAutoDirector(false, true, true),
+               "an awaited standby in the pause after its first frame is not heard");
 
   // Boundary: a frame exactly at the age limit is stale; one tick younger is fresh.
   ok &= expect(decideWarmStart(true, openTarget(false, true, kNow - kWarmFrameMaxAgeNs + 1), kNow) ==

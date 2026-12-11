@@ -1090,11 +1090,18 @@ class AvFoundationCameraSource final : public CameraSource {
     it->second->audioLevel = 0.6f * it->second->audioLevel + 0.4f * rms;
   }
 
+  // Only the cameras the auto-director may cut to (cameraHeardByAutoDirector):
+  // a committed stream without a picture yet, or the one a pending warm
+  // switch waits for, is left out although its microphone already runs.
   std::map<int, float> cameraAudioLevels() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     std::map<int, float> levels;
     for (const auto &entry : streams_) {
-      levels[entry.first] = entry.second->audioLevel;
+      const CameraStream &stream = *entry.second;
+      const bool awaited = pendingProgramToken_ != 0u && stream.token == pendingProgramToken_;
+      if (cameraHeardByAutoDirector(entry.first == programIndex_, stream.hasFrame, awaited)) {
+        levels[entry.first] = stream.audioLevel;
+      }
     }
     return levels;
   }

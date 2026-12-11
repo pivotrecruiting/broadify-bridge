@@ -44,6 +44,9 @@ struct SyntheticCameraDevice {
   // (a mode the device refuses).
   bool openFails = false;
   std::vector<uint32_t> openFailsAtWidths;
+  // Level (0..1) of its paired microphone while the auto-director listens
+  // (setAudioLevelsEnabled); from the open on, also before the first frame.
+  float audioLevel = 0.0f;
 };
 
 // What the control server and the program loop did with the synthetic camera.
@@ -87,10 +90,12 @@ struct SyntheticCameraCounters {
 // events of the pending switch (camera_program_switch_pending,
 // camera_program_switched, camera_first_frame_timeout,
 // camera_program_switch_cancelled).
+// The auto-director hears the scripted microphone level of the cameras the
+// macOS backend reports (cameraHeardByAutoDirector).
 // What it does not model: asynchronous reopen jobs, their first-frame wait
 // and back-off (recoverCamera reopens at once and commits the session before
 // its first frame), sessions that are still starting (no `pending` stream),
-// the 20 s start timeout, microphones, and every Media Foundation rule.
+// the 20 s start timeout, real microphones, and every Media Foundation rule.
 class SyntheticCameraSource : public CameraSource {
  public:
   using Clock = std::function<std::chrono::steady_clock::time_point()>;
@@ -154,6 +159,7 @@ class SyntheticCameraSource : public CameraSource {
   std::vector<CameraStreamStatus> openCameraStatus() const override;
   int pendingProgramCameraIndex() const override;
   bool cancelPendingProgramSwitch() override;
+  std::map<int, float> cameraAudioLevels() const override;
 
  private:
   using TimePoint = std::chrono::steady_clock::time_point;

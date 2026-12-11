@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -381,6 +382,37 @@ int main() {
     lateMs += 200;
     CHECK(lateCamera.activeCameraIndex() == 0 && lateCamera.pendingProgramCameraIndex() == -1);
     CHECK(eventsOf(since, "camera_first_frame_timeout") == 1);
+  }
+
+  // The auto-director hears a camera's microphone only once the camera has a
+  // picture: the program camera, not the slow camera a pending switch waits
+  // for (its microphone runs from the open), not a standby without a frame.
+  // With its first frame the awaited camera takes the program and is heard.
+  {
+    std::atomic<int64_t> audioMs{400'000};
+    SyntheticCameraDevice quiet = device("quiet", 30);
+    quiet.audioLevel = 0.1f;
+    SyntheticCameraDevice loudSlow = device("loud-slow", 60);
+    loudSlow.firstFrameDelay = milliseconds(6000);
+    loudSlow.audioLevel = 0.6f;
+    SyntheticCameraDevice mute = device("mute", 90);
+    mute.delivering = false;
+    mute.audioLevel = 0.9f;
+    SyntheticCameraSource audioCamera({quiet, loudSlow, mute}, [&audioMs] {
+      return steady_clock::time_point{} + milliseconds(audioMs.load());
+    });
+    using Levels = std::map<int, float>;
+    audioCamera.setAudioLevelsEnabled(true);
+    CHECK(audioCamera.startSet({0, 2}, 64, 36, 30));
+    CHECK((audioCamera.cameraAudioLevels() == Levels{{0, 0.1f}}));
+    CHECK(audioCamera.start(1, 64, 36, 30));
+    CHECK(audioCamera.pendingProgramCameraIndex() == 1);
+    CHECK((audioCamera.cameraAudioLevels() == Levels{{0, 0.1f}}));
+    audioMs += 6'000;
+    CHECK(audioCamera.activeCameraIndex() == 1);
+    CHECK((audioCamera.cameraAudioLevels() == Levels{{0, 0.1f}, {1, 0.6f}}));
+    audioCamera.setAudioLevelsEnabled(false);
+    CHECK((audioCamera.cameraAudioLevels() == Levels{{0, 0.0f}, {1, 0.0f}}));
   }
 
   // Every explicit program choice ends a pending switch, once, with

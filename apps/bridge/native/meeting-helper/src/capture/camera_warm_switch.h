@@ -80,6 +80,17 @@ inline bool warmSwitchExpired(CameraStartupClock::time_point deadline,
   return now > deadline;
 }
 
+// Whether the auto-director hears an open camera
+// (CameraSource::cameraAudioLevels): the program camera always, any other
+// only once it delivered a picture and while no pending warm switch waits for
+// it. Its microphone runs from the open, its picture may take seconds: a cut
+// to it before would keep the last picture of the camera before on air (and
+// end the switch), while the awaited camera takes the program with its frame
+// anyway.
+inline bool cameraHeardByAutoDirector(bool isProgram, bool hasFrame, bool awaitedBySwitch) {
+  return isProgram || (hasFrame && !awaitedBySwitch);
+}
+
 inline WarmStartAction decideWarmStart(bool running, const WarmStartTarget &target,
                                        uint64_t nowNs,
                                        uint64_t maxFrameAgeNs = kWarmFrameMaxAgeNs) {

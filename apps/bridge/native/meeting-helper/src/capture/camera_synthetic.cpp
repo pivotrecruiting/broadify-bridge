@@ -492,6 +492,24 @@ bool SyntheticCameraSource::cancelPendingProgramSwitch() {
   return pending;
 }
 
+std::map<int, float> SyntheticCameraSource::cameraAudioLevels() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const TimePoint at = now();
+  settlePendingProgramLocked(at);
+  std::map<int, float> levels;
+  for (auto &entry : streams_) {
+    Stream &stream = entry.second;
+    advanceLocked(stream, at);
+    const bool awaited = pendingProgram_ && pendingProgram_->cameraIndex == entry.first;
+    if (cameraHeardByAutoDirector(running_ && entry.first == programIndex_, stream.frames > 0u,
+                                  awaited)) {
+      levels[entry.first] =
+          audioLevelsEnabled_ ? devices_.at(stream.stableKey).audioLevel : 0.0f;
+    }
+  }
+  return levels;
+}
+
 // --- Internals ----------------------------------------------------------------
 
 SyntheticCameraSource::TimePoint SyntheticCameraSource::now() const {

@@ -523,6 +523,46 @@ void checkSlowCameraWarmSwitch() {
   }
 }
 
+// The auto-director and a warm switch to a slow camera (recovery on, sessions
+// as on macOS). B is loud from its open on (its microphone runs at once), A
+// on air is quiet. While the switch waits for B's first frame the director
+// does not cut to B, which would keep A's last picture on air and end the
+// switch; B takes the program with its first frame. Before, the director cut
+// to B after its dwell (0.9 s) and the switch was cancelled.
+void checkAutoDirectorWaitsForPicture() {
+  SyntheticCameraDevice loudB = device("camera-loud-b", kCameraBColor);
+  loudB.firstFrameDelay = milliseconds(5000);
+  loudB.audioLevel = 0.5f;
+  ProgramLoop program(loopOptions(/*stallRecovery=*/true),
+                      {device("camera-a", kCameraAColor), loudB});
+  program.camera.reportsSessions.store(true);
+  if (program.rpc("{\"id\":\"ad1\",\"method\":\"camera.start\",\"stable_key\":\"camera-a\"}")
+              .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return shows(program.store, kCameraAColor); }, milliseconds(3000))) {
+    failLoop(program, "auto-director: camera A did not come on air");
+  }
+  if (program.rpc("{\"id\":\"ad2\",\"method\":\"camera.auto_director\",\"enabled\":true}")
+          .find("\"auto_director\":true") == std::string::npos) {
+    failLoop(program, "auto-director: it did not turn on");
+  }
+  const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+  const std::string selected = program.rpc(
+      "{\"id\":\"ad3\",\"method\":\"camera.select\",\"stable_key\":\"camera-loud-b\"}");
+  const auto selectedAt = steady_clock::now();
+  if (selected.find("\"switch_pending\":true") == std::string::npos) {
+    failLoop(program, "auto-director: the select of the slow camera did not leave a pending switch");
+  }
+  if (!waitUntil([&] { return shows(program.store, kCameraBColor); }, milliseconds(7000)) ||
+      steady_clock::now() < selectedAt + milliseconds(4500)) {
+    failLoop(program, "auto-director: the slow camera did not take the program on its first frame");
+  }
+  if (program.camera.counters().programSelectCalls != 0 ||
+      eventsOf(eventsBefore, "camera_program_switch_cancelled") != 0 ||
+      eventsOf(eventsBefore, "camera_program_switched") != 1) {
+    failLoop(program, "auto-director: it cut to a camera without a picture");
+  }
+}
+
 // A camera that never delivers, with sessions as on macOS (grace shortened
 // to 4 s per session by sessionAgeMs) and a capture plan that differs from
 // the canvas (portrait program, upright camera with 4K at the program rate:
@@ -604,6 +644,7 @@ int main() {
   checkStallRecoveryOff();
   checkSlowStartingCamera();
   checkSlowCameraWarmSwitch();
+  checkAutoDirectorWaitsForPicture();
   checkStalledCameraWithSessions();
 
   ProgramLoop program(loopOptions(/*stallRecovery=*/true),
