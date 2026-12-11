@@ -62,25 +62,39 @@ bool testReopenJobs() {
     const auto job = jobs.takeDue(now);
     ok &= expect(job.has_value() && job->cameraId == "cam-a" && jobs.attempting(),
                  "the due job is attempted");
-    jobs.finishAttempt(/*reopened=*/false, now);
+    jobs.finishAttempt("cam-a", /*reopened=*/false, now);
     ok &= expect(jobs.has("cam-a") && !jobs.attempting() &&
                      lists(jobs.pendingOpens(), "cam-a") && jobs.nextDueAt() == now + wait,
                  "a failed attempt leaves the job pending with its next backoff");
     now += wait;
   }
 
-  // One attempt at a time; a reopened camera's job ends.
+  // One attempt per device, the devices side by side: an attempt that waits
+  // for its first frame (up to 15 s) does not hold up another camera's
+  // reopen. A reopened camera's job ends.
   {
-    CameraReopenJobs single;
-    single.schedule(jobFor("cam-a"), t0);
-    single.schedule(jobFor("cam-b"), t0);
-    const auto first = single.takeDue(t0 + milliseconds(500));
-    ok &= expect(first.has_value() && !single.takeDue(t0 + milliseconds(500)) &&
-                     !single.nextDueAt(),
-                 "one attempt at a time");
-    single.finishAttempt(/*reopened=*/true, t0 + milliseconds(600));
-    ok &= expect(!single.has(first->cameraId) && single.takeDue(t0 + milliseconds(600)),
-                 "a reopened camera's job ends, the next one follows");
+    CameraReopenJobs perDevice;
+    perDevice.schedule(jobFor("cam-a"), t0);
+    perDevice.schedule(jobFor("cam-b"), t0);
+    const auto first = perDevice.takeDue(t0 + milliseconds(500));
+    const auto second = perDevice.takeDue(t0 + milliseconds(500));
+    ok &= expect(first.has_value() && second.has_value() && first->cameraId != second->cameraId &&
+                     perDevice.attempting(first->cameraId) &&
+                     perDevice.attempting(second->cameraId),
+                 "another device's job goes on beside a running attempt");
+    ok &= expect(!perDevice.takeDue(t0 + seconds(60)) && !perDevice.nextDueAt(),
+                 "at most one attempt per device");
+    perDevice.finishAttempt(first->cameraId, /*reopened=*/true, t0 + milliseconds(600));
+    ok &= expect(!perDevice.has(first->cameraId) && perDevice.attempting(second->cameraId) &&
+                     !perDevice.attempting(first->cameraId),
+                 "a reopened camera's job ends, the other attempt runs on");
+    perDevice.finishAttempt(second->cameraId, /*reopened=*/false, t0 + seconds(15));
+    ok &= expect(perDevice.has(second->cameraId) && !perDevice.attempting() &&
+                     perDevice.nextDueAt() == t0 + seconds(15) + milliseconds(1000),
+                 "a failed attempt keeps its job with the next backoff");
+    perDevice.finishAttempt(second->cameraId, /*reopened=*/true, t0 + seconds(16));
+    ok &= expect(perDevice.has(second->cameraId),
+                 "finishing a device without a running attempt changes nothing");
   }
 
   // A camera set: no attempt starts while it opens cameras; its devices
@@ -114,7 +128,7 @@ bool testReopenJobs() {
     ok &= expect(joined.mustJoin(onB) && joined.mustJoin(wholeSet),
                  "a call on the attempting device and a camera set wait for the attempt");
     joined.beginControl(onB);
-    joined.finishAttempt(/*reopened=*/false, t0 + milliseconds(600));
+    joined.finishAttempt("cam-b", /*reopened=*/false, t0 + milliseconds(600));
     ok &= expect(!joined.mustJoin(onB) && joined.has("cam-b"),
                  "the join ends with the attempt; a failed attempt keeps its job");
     // Holds nest (start opening through startSet): the set stops every
@@ -126,7 +140,7 @@ bool testReopenJobs() {
     const auto freeJob = joined.takeDue(t0 + seconds(10));
     ok &= expect(freeJob.has_value() && freeJob->cameraId == "cam-a",
                  "the held device's job waits, another device's job goes on");
-    joined.finishAttempt(/*reopened=*/true, t0 + seconds(10));
+    joined.finishAttempt("cam-a", /*reopened=*/true, t0 + seconds(10));
     ok &= expect(!joined.takeDue(t0 + seconds(10)) && !joined.nextDueAt(),
                  "no attempt of a held device");
     joined.endControl(onB);
@@ -151,7 +165,7 @@ bool testReopenJobs() {
                      set.takeDue(t0 + milliseconds(1)).has_value(),
                  "a connect makes the job due at once");
     set.clear();
-    set.finishAttempt(/*reopened=*/false, t0 + milliseconds(2));
+    set.finishAttempt("cam-a", /*reopened=*/false, t0 + milliseconds(2));
     ok &= expect(set.empty() && !set.attempting(), "stop ends every job");
   }
 
@@ -183,8 +197,8 @@ bool testReopenJobs() {
                    "a job that stays after a re-plan opens at the re-plan's size");
       if (job.has_value()) {
         attempted.push_back(job->cameraId);
+        calls.finishAttempt(job->cameraId, /*reopened=*/false, at);
       }
-      calls.finishAttempt(/*reopened=*/false, at);
     }
     ok &= expect(lists(attempted, "cam-b") && lists(attempted, "cam-unplugged"),
                  "both jobs are attempted after the re-plan");

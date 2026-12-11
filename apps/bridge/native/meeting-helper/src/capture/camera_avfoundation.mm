@@ -955,6 +955,7 @@ class AvFoundationCameraSource final : public CameraSource {
         stream.firstFrameAt = stream.lastFrameAt;
         // A warm switch or a reopen waits for exactly this.
         frameCv_.notify_all();
+        reopenCv_.notify_all();
       }
       if (pendingProgramToken_ == streamToken) {
         // The frame a pending warm switch waits for: it moves the program
@@ -1474,18 +1475,6 @@ class AvFoundationCameraSource final : public CameraSource {
     }
   }
 
-  // Blocks until the stream delivered its first frame, the timeout passed or
-  // the source was stopped.
-  bool waitForFirstFrame(const std::shared_ptr<CameraStream> &stream,
-                         std::chrono::steady_clock::duration timeout) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    const uint64_t generation = sessionGeneration_;
-    frameCv_.wait_for(lock, timeout, [&] {
-      return stream->hasFrame || sessionGeneration_ != generation;
-    });
-    return stream->hasFrame && sessionGeneration_ == generation;
-  }
-
   // Opens `camera` beside whatever runs and makes it the program: at once, or
   // (`awaitFirstFrame`) as an open standby that takes the program on its
   // first frame (awaitProgramSwitch); the running program camera stays on
@@ -1855,46 +1844,103 @@ class AvFoundationCameraSource final : public CameraSource {
     }
   }
 
+  // A reopen attempt whose new session waits for its first frame
+  // (kCameraReopenFirstFrameTimeout from its start). Not committed meanwhile;
+  // the worker goes on with the jobs of other devices.
+  struct ReopenWait {
+    CameraReopenJob job;
+    int cameraIndex = -1;
+    std::string label;
+    std::shared_ptr<CameraStream> stream;
+    std::chrono::steady_clock::time_point deadline{};
+  };
+
   // One worker for all pending reopens: sleeps until the earliest job is due
-  // (or a device connect, stop, new job or the end of a control call wakes
-  // it), tries it, and either commits the new session or leaves the job with
-  // the next backoff.
+  // or a waiting session's first frame or deadline comes (or a device
+  // connect, stop, new job or the end of a control call wakes it). It opens
+  // one session at a time; a session that waits for its first frame does so
+  // beside the attempts of other devices (camera_reopen_policy.h). Each
+  // attempt either commits its new session or leaves its job with the next
+  // backoff.
   void runReopenWorker(uint64_t generation) {
     while (true) {
-      CameraReopenJob job;
+      std::optional<CameraReopenJob> job;
+      std::vector<ReopenWait> ended;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
-          if (!running_ || sessionGeneration_ != generation || reopenJobs_.empty()) {
+          const bool stopped = !running_ || sessionGeneration_ != generation;
+          const auto now = std::chrono::steady_clock::now();
+          // Waits that ended: a first frame, the deadline or a stop.
+          for (auto wait = reopenWaits_.begin(); wait != reopenWaits_.end();) {
+            if (stopped || wait->stream->hasFrame || now >= wait->deadline) {
+              ended.push_back(std::move(*wait));
+              wait = reopenWaits_.erase(wait);
+            } else {
+              ++wait;
+            }
+          }
+          if (!ended.empty()) {
+            break;
+          }
+          const bool noJobs = stopped || reopenJobs_.empty();
+          if (noJobs && reopenWaits_.empty()) {
             reopenThreadRunning_ = false;
             return;
           }
-          const auto now = std::chrono::steady_clock::now();
-          if (std::optional<CameraReopenJob> due = reopenJobs_.takeDue(now)) {
-            job = std::move(*due);
-            break;
+          if (!noJobs) {
+            if (std::optional<CameraReopenJob> due = reopenJobs_.takeDue(now)) {
+              job = std::move(due);
+              break;
+            }
           }
-          if (const auto dueAt = reopenJobs_.nextDueAt()) {
-            reopenCv_.wait_until(lock, *dueAt);
+          std::optional<std::chrono::steady_clock::time_point> wakeAt;
+          if (!noJobs) {
+            wakeAt = reopenJobs_.nextDueAt();
+          }
+          for (const ReopenWait &wait : reopenWaits_) {
+            if (!wakeAt || wait.deadline < *wakeAt) {
+              wakeAt = wait.deadline;
+            }
+          }
+          if (wakeAt) {
+            reopenCv_.wait_until(lock, *wakeAt);
           } else {
             reopenCv_.wait(lock);
           }
         }
       }
-      attemptReopen(job, generation);
+      for (const ReopenWait &wait : ended) {
+        finishReopenWait(wait, generation);
+      }
+      if (job) {
+        attemptReopen(*job, generation);
+      }
     }
   }
 
-  // Ends the running attempt (camera_reopen_policy.h): reopened ends the
-  // job, a failure leaves it with the next backoff and its error as the
+  // Ends the attempt on `cameraId` (camera_reopen_policy.h): reopened ends
+  // the job, a failure leaves it with the next backoff and its error as the
   // sticky error (lastError_ is not touched here).
-  void finishReopenAttempt(bool reopened, const std::string &error) {
+  void finishReopenAttempt(const std::string &cameraId, bool reopened,
+                           const std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    reopenJobs_.finishAttempt(reopened, std::chrono::steady_clock::now());
+    reopenJobs_.finishAttempt(cameraId, reopened, std::chrono::steady_clock::now());
     if (!error.empty()) {
       setStickyErrorLocked(error);
     }
     reopenCv_.notify_all();
+  }
+
+  // A failed attempt: its event, and its job keeps the next backoff.
+  void failReopenAttempt(const CameraReopenJob &job, int cameraIndex, const std::string &error) {
+    std::ostringstream failure;
+    failure << "{\"type\":\"camera_reopen_failure\",\"camera_index\":" << cameraIndex
+            << ",\"attempt\":" << (job.attempt + 1) << ",\"error\":\"" << jsonEscape(error)
+            << "\"}";
+    emitHelperEvent(failure.str());
+    finishReopenAttempt(job.cameraId, /*reopened=*/false,
+                        error.empty() ? "Could not reopen the camera." : error);
   }
 
   void attemptReopen(const CameraReopenJob &job, uint64_t generation) {
@@ -1908,7 +1954,8 @@ class AvFoundationCameraSource final : public CameraSource {
                      cameraReopenJobObsolete(job, entry.second->lastFrameAt);
             });
         if (delivering != streams_.end()) {
-          reopenJobs_.finishAttempt(/*reopened=*/true, std::chrono::steady_clock::now());
+          reopenJobs_.finishAttempt(job.cameraId, /*reopened=*/true,
+                                    std::chrono::steady_clock::now());
           stickyError_.clear();
           stickyErrorAtMs_ = 0;
           reopenCv_.notify_all();
@@ -1919,7 +1966,7 @@ class AvFoundationCameraSource final : public CameraSource {
       const CameraInfo *camera = findCameraById(cameras, job.cameraId);
       if (camera == nullptr) {
         // Unplugged: wait for the connect notification (or the next backoff).
-        finishReopenAttempt(/*reopened=*/false, "");
+        finishReopenAttempt(job.cameraId, /*reopened=*/false, "");
         return;
       }
       std::ostringstream attemptEvent;
@@ -1952,31 +1999,66 @@ class AvFoundationCameraSource final : public CameraSource {
       // The new session applies the planned format again (openStream: device
       // format and frame rate for the job's size, verified after
       // startRunning), so a camera another app switched to another mode
-      // comes back in ours. It gets the full first-frame wait: a camera may
-      // need several seconds after each stream start.
+      // comes back in ours. It gets the full first-frame wait from its start
+      // (a camera may need several seconds after each stream start); the
+      // worker goes on with other devices meanwhile.
       std::string error;
       auto stream = openStream(camera->cameraIndex, camera->cameraId, job.width,
                                job.height, job.fps, error);
-      if (stream != nullptr) {
-        startStreams({stream});
-        if (!waitForFirstFrame(stream, kCameraReopenFirstFrameTimeout)) {
-          closeStream(stream);
-          stream = nullptr;
-          error = "Camera delivered no frame within " +
-                  std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
-                                     kCameraReopenFirstFrameTimeout)
-                                     .count()) +
-                  " s of the reopen.";
+      if (stream == nullptr) {
+        failReopenAttempt(job, camera->cameraIndex, error);
+        return;
+      }
+      startStreams({stream});
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!stream->hasFrame && running_ && sessionGeneration_ == generation) {
+          ReopenWait wait;
+          wait.job = job;
+          wait.cameraIndex = camera->cameraIndex;
+          wait.label = camera->label;
+          wait.stream = stream;
+          wait.deadline = std::chrono::steady_clock::now() + kCameraReopenFirstFrameTimeout;
+          reopenWaits_.push_back(std::move(wait));
+          return;
         }
       }
-      if (stream == nullptr) {
-        std::ostringstream failure;
-        failure << "{\"type\":\"camera_reopen_failure\",\"camera_index\":" << camera->cameraIndex
-                << ",\"attempt\":" << (job.attempt + 1) << ",\"error\":\""
-                << jsonEscape(error) << "\"}";
-        emitHelperEvent(failure.str());
-        finishReopenAttempt(/*reopened=*/false,
-                            error.empty() ? "Could not reopen the camera." : error);
+      // Delivered during its start (or stopped meanwhile): ends at once.
+      ReopenWait immediate;
+      immediate.job = job;
+      immediate.cameraIndex = camera->cameraIndex;
+      immediate.label = camera->label;
+      immediate.stream = stream;
+      finishReopenWait(immediate, generation);
+    }
+  }
+
+  // Ends an attempt whose session waited for its first frame: commits it,
+  // or closes it and leaves the job with its next backoff. After a stop the
+  // session goes away without an event.
+  void finishReopenWait(const ReopenWait &wait, uint64_t generation) {
+    @autoreleasepool {
+      const CameraReopenJob &job = wait.job;
+      std::shared_ptr<CameraStream> stream = wait.stream;
+      bool stopped = false;
+      bool delivered = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopped = !running_ || sessionGeneration_ != generation;
+        delivered = stream->hasFrame;
+      }
+      if (stopped || !delivered) {
+        closeStream(stream);
+        if (stopped) {
+          finishReopenAttempt(job.cameraId, /*reopened=*/false, "");
+          return;
+        }
+        failReopenAttempt(job, wait.cameraIndex,
+                          "Camera delivered no frame within " +
+                              std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+                                                 kCameraReopenFirstFrameTimeout)
+                                                 .count()) +
+                              " s of the reopen.");
         return;
       }
 
@@ -1996,7 +2078,7 @@ class AvFoundationCameraSource final : public CameraSource {
           // have shifted after a replug) moves programIndex_ along.
           const CameraReopenCommit commit = resolveCameraReopenCommit(
               sessionCameraIds, programIndex_, programCameraId_, job.cameraId,
-              camera->cameraIndex);
+              wait.cameraIndex);
           if (commit.staleSessionIndex >= 0) {
             const auto staleIt = streams_.find(commit.staleSessionIndex);
             if (staleIt != streams_.end()) {
@@ -2004,11 +2086,11 @@ class AvFoundationCameraSource final : public CameraSource {
               streams_.erase(staleIt);
             }
           }
-          const auto oldIt = streams_.find(camera->cameraIndex);
+          const auto oldIt = streams_.find(wait.cameraIndex);
           if (oldIt != streams_.end()) {
             old = oldIt->second;
           }
-          streams_[camera->cameraIndex] = stream;
+          streams_[wait.cameraIndex] = stream;
           programIndex_ = commit.newProgramIndex;
           if (commit.becomesProgram) {
             programCameraId_ = job.cameraId;
@@ -2017,14 +2099,15 @@ class AvFoundationCameraSource final : public CameraSource {
           stickyError_.clear();
           stickyErrorAtMs_ = 0;
         }
-        reopenJobs_.finishAttempt(/*reopened=*/true, std::chrono::steady_clock::now());
+        reopenJobs_.finishAttempt(job.cameraId, /*reopened=*/true,
+                                  std::chrono::steady_clock::now());
         reopenCv_.notify_all();
       }
       closeStream(old);
       closeStream(stale);
       std::ostringstream success;
-      success << "{\"type\":\"camera_reopen_success\",\"camera_index\":" << camera->cameraIndex
-              << ",\"device_name\":\"" << jsonEscape(camera->label) << "\"}";
+      success << "{\"type\":\"camera_reopen_success\",\"camera_index\":" << wait.cameraIndex
+              << ",\"device_name\":\"" << jsonEscape(wait.label) << "\"}";
       emitHelperEvent(success.str());
     }
   }
@@ -2060,6 +2143,8 @@ class AvFoundationCameraSource final : public CameraSource {
   uint64_t sessionGeneration_ = 0;
   CameraReopenJobs reopenJobs_;
   std::condition_variable reopenCv_;
+  // The attempts that wait for their first frame (runReopenWorker).
+  std::vector<ReopenWait> reopenWaits_;
   std::thread reopenThread_;
   bool reopenThreadRunning_ = false;
   std::vector<id> deviceNotificationTokens_;
