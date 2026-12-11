@@ -148,6 +148,8 @@ describe("RelayClient", () => {
       getEnrollmentPublicKey: async () => {
         throw new Error("no identity");
       },
+      // The middle of the jitter: the first wait is exactly 1 s.
+      random: () => 0.5,
     });
 
     await client.connect();

@@ -503,7 +503,20 @@ sequenceDiagram
 ```
 
 ## Reconnect‑Strategie
-- Exponentieller Backoff (1s → 60s)
+- Abstand zwischen den Versuchen: 1 s, verdoppelnd bis 60 s, ohne Ende, mit ±20 % Streuung (`ReconnectScheduler`,
+  derselbe Baustein wie bei den Geraeteverbindungen). Die Streuung verhindert, dass nach einem Relay‑Deploy alle
+  Bridges im selben Moment zurueckkommen.
+- Der Abstand beginnt erst wieder beim kuerzesten, wenn eine Verbindung mindestens 30 s gehalten hat. Ein Relay, das
+  die Bridge direkt nach jedem Verbinden abweist (`bridge_auth_error`), wird so mit wachsendem Abstand versucht statt
+  im Sekundentakt.
+- Verbindungsaufbau mit Zeitgrenze (15 s, `BRIDGE_RELAY_WS_CONNECT_TIMEOUT_MS`): Ein Aufbau, der weder oeffnet noch
+  scheitert, wird aufgegeben und neu versucht. Ein Socket, der sein Ende spaet oder nie meldet, beruehrt die neue
+  Verbindung nicht.
+- Pause erkannt (Rechner hat geschlafen, Ereignisschleife stand): Feuert ein 5‑s‑Takt 15 s oder mehr zu spaet, prueft
+  die Bridge die Verbindung sofort statt erst beim naechsten Heartbeat (bis zu 45 s): Ping, 5 s Zeit fuer ein
+  Lebenszeichen, sonst Socket beenden und neu verbinden. Wartet sie gerade auf den naechsten Versuch, versucht sie es
+  sofort.
+- Heartbeat (15 s, zwei verpasste Antworten) und Leerlauf‑Waechter (90 s) erkennen tote Verbindungen im Betrieb.
 - Reconnect nur wenn nicht shutting down
 
 ## Security
