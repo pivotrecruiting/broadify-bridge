@@ -21,6 +21,7 @@ jest.mock("./engine-adapter.js", () => ({
   engineAdapter: {
     getState: jest.fn(() => ({ status: "disconnected", macros: [] })),
     getConnectedSince: jest.fn(() => null),
+    getConnectionStats: jest.fn(() => ({ drops: 0 })),
     getLastError: jest.fn(() => null),
     getMacros: jest.fn(() => []),
     getStatus: jest.fn(() => "disconnected"),
@@ -592,6 +593,28 @@ describe("command-router", () => {
           connectedSince: 1234567890,
         }),
       });
+    });
+
+    it("engine_get_status returns the connection counters next to the state", async () => {
+      const { engineAdapter } = require("./engine-adapter.js");
+      const stats = {
+        since: 1,
+        connects: 2,
+        drops: 1,
+        recoveries: 1,
+        failedAttempts: 3,
+        lastConnectedAt: 5,
+        lastDropAt: 3,
+        downSince: null,
+        lastRecoveryMs: 2,
+        longestRecoveryMs: 2,
+        lastError: null,
+      };
+      engineAdapter.getConnectionStats.mockReturnValue(stats);
+
+      const result = await commandRouter.handleCommand("engine_get_status", {});
+
+      expect(result.data).toMatchObject({ stats });
     });
 
     it("engine_get_macros returns error when not connected", async () => {

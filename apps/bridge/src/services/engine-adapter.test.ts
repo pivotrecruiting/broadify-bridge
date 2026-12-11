@@ -244,6 +244,98 @@ describe("EngineAdapterService", () => {
       ).toBe(true);
     });
 
+    it("counts a drop, the failed attempts and the recovery, and logs both ends", async () => {
+      const adapter1 = new FakeAdapter();
+      const adapter2 = new FakeAdapter();
+      const adapter3 = new FakeAdapter();
+      adapter2.connectImpl = async () => {
+        throw new Error("no switcher");
+      };
+      adapter3.connectImpl = async () => {
+        adapter3.emitState({ status: "connected", type: "atem", transport: "usb", macros: [] });
+      };
+      let now = 10_000;
+      const { service } = createServiceWithAdapters([adapter1, adapter2, adapter3], {
+        random: () => 0.5,
+        now: () => now,
+      });
+
+      await service.connect({ type: "atem", transport: "usb", ip: "", port: 0 });
+      now = 20_000;
+      adapter1.emitState({
+        status: "disconnected",
+        type: "atem",
+        transport: "usb",
+        macros: [],
+        error: "usb gone",
+      });
+
+      expect(service.getConnectionStats()).toMatchObject({
+        connects: 1,
+        drops: 1,
+        recoveries: 0,
+        lastDropAt: 20_000,
+        downSince: 20_000,
+      });
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        "[Engine] Connection dropped (atem, usb): usb gone",
+      );
+
+      now = 21_000;
+      await jest.advanceTimersByTimeAsync(1000);
+      now = 23_000;
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(service.getStatus()).toBe("connected");
+      expect(service.getConnectionStats()).toMatchObject({
+        connects: 2,
+        drops: 1,
+        recoveries: 1,
+        failedAttempts: 1,
+        downSince: null,
+        lastRecoveryMs: 3_000,
+        longestRecoveryMs: 3_000,
+      });
+      expect(mockLogger.info).toHaveBeenCalledWith(
+        "[Engine] Connection recovered after 3000 ms and 1 failed attempt(s) (atem, usb)",
+      );
+    });
+
+    it("counts a manual disconnect as no drop", async () => {
+      const { service } = createService();
+      await service.connect({ type: "atem", ip: "10.0.0.1", port: 9910 });
+
+      await service.disconnect();
+
+      expect(service.getConnectionStats()).toMatchObject({
+        connects: 1,
+        drops: 0,
+        downSince: null,
+      });
+      expect(mockLogger.warn).not.toHaveBeenCalledWith(
+        expect.stringContaining("Connection dropped"),
+      );
+    });
+
+    it("counts failed attempts of an engine that never came up, without a drop", async () => {
+      const { service, adapter } = createService();
+      adapter.connectImpl = async () => {
+        throw new Error("unreachable");
+      };
+
+      await expect(
+        service.connect({ type: "atem", ip: "10.0.0.1", port: 9910 }),
+      ).rejects.toThrow("unreachable");
+
+      expect(service.getConnectionStats()).toMatchObject({
+        connects: 0,
+        drops: 0,
+        recoveries: 0,
+        failedAttempts: 1,
+        lastError: "unreachable",
+      });
+    });
+
     it("auto-reconnects a usb drop through a fresh adapter", async () => {
       const adapter1 = new FakeAdapter();
       const adapter2 = new FakeAdapter();

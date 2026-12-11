@@ -23,6 +23,7 @@ type EngineRouteDepsT = {
     | "disconnect"
     | "getState"
     | "getConnectedSince"
+    | "getConnectionStats"
     | "getLastError"
     | "getMacros"
     | "getStatus"
@@ -181,6 +182,7 @@ export async function registerEngineRoute(
           connectedSince: connectedSince || undefined,
           lastError: lastError || undefined,
         },
+        stats: deps.engineAdapter.getConnectionStats(),
       };
     } catch (error: unknown) {
       const errorMessage =

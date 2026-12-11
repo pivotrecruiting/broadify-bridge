@@ -102,3 +102,23 @@ are published too.
 The same supervisor also observes vMix adapter drops. vMix polling failures that
 move the adapter to `error` are therefore auto-reconnected through the same
 fresh-adapter path.
+
+## Connection counters
+
+`EngineAdapterService` counts what the engine connection does since the bridge
+started (`services/shared/connection-stats.ts`): connects, drops, recoveries,
+failed attempts, the time of the last drop, how long the last and the longest
+recovery took, and since when the engine is down.
+
+- A **drop** is a connected engine that stops being connected without
+  `disconnect()`. A manual disconnect and the shutdown disconnect count none.
+- A **recovery** is a drop that ends in `connected` again, by the library's
+  self-heal or by the supervisor. An outage the operator ends with a
+  disconnect is over, not recovered.
+- A **failed attempt** is an `openSession` that threw, manual or supervised.
+
+`GET /engine/status` and the relay command `engine_get_status` return the
+snapshot as `stats` next to `state`. Each drop logs one warn line
+(`[Engine] Connection dropped (<type>, <transport>): <error>`), each recovery
+one info line with its duration and the failed attempts it took. The counters
+are not persisted and not published as events.

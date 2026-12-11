@@ -33,6 +33,10 @@ import {
   STARTUP_AUTO_CONNECT_DELAY_MS,
 } from "./engine/engine-connection-supervisor.js";
 import { ReconnectScheduler } from "./shared/backoff.js";
+import {
+  ConnectionStats,
+  type ConnectionStatsSnapshotT,
+} from "./shared/connection-stats.js";
 import { isSameEngineConnectConfig } from "./engine/engine-connect-schema.js";
 import { isSessionLogEnabled, recordSwitcherEvent } from "./session-log/session-log-service.js";
 import type { SwitcherEventT } from "./session-log/session-log-types.js";
@@ -52,6 +56,8 @@ type EngineAdapterServiceDepsT = {
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
   random?: () => number;
+  /** Clock of the connection counters. */
+  now?: () => number;
   /** Sink for switcher events (post-production SessionEventLog). */
   switcherEventSink?: (event: SwitcherEventT) => void;
   /**
@@ -129,10 +135,15 @@ export class EngineAdapterService {
    * whose error states arrive after the first connect promise settled.
    */
   private startupRestoreActive = false;
+  /** Drops, failed attempts and recovery times since the bridge started. */
+  private readonly connectionStats: ConnectionStats;
+  /** True while `disconnect()` closes the session: that loss is no drop. */
+  private closeRequested = false;
 
   constructor(deps: EngineAdapterServiceDepsT = defaultDeps) {
     this.deps = { ...defaultDeps, ...deps };
     this.stateStore = new EngineStateStore();
+    this.connectionStats = new ConnectionStats({ now: this.deps.now });
     this.supervisor = new EngineConnectionSupervisor({
       driver: {
         open: (config, origin = "manual") => this.openSession(config, origin),
@@ -181,6 +192,14 @@ export class EngineAdapterService {
    */
   getMacros(): MacroT[] {
     return this.stateStore.getState().macros;
+  }
+
+  /**
+   * Counters of the engine connection since the bridge started: drops,
+   * failed attempts and how long a recovery took.
+   */
+  getConnectionStats(): ConnectionStatsSnapshotT {
+    return this.connectionStats.snapshot();
   }
 
   /**
@@ -325,6 +344,9 @@ export class EngineAdapterService {
         await this.persistConnection(config);
       }
     } catch (error: unknown) {
+      this.connectionStats.attemptFailed(
+        error instanceof Error ? error.message : String(error)
+      );
       if (adapter && this.adapter === adapter) {
         await this.closeSession();
       } else if (adapter) {
@@ -411,15 +433,20 @@ export class EngineAdapterService {
   async disconnect(): Promise<void> {
     this.cancelStartupAutoConnectTimer();
     this.startupRestoreActive = false;
-    await this.supervisor.disconnect();
-    this.connectPromise = null;
-    this.connectConfig = null;
-    this.connectOrigin = null;
+    this.closeRequested = true;
+    try {
+      await this.supervisor.disconnect();
+      this.connectPromise = null;
+      this.connectConfig = null;
+      this.connectOrigin = null;
 
-    // Reset state
-    this.stateStore.reset();
-    const disconnectedState = this.stateStore.getState();
-    this.broadcastStateChanges(disconnectedState);
+      // Reset state
+      this.stateStore.reset();
+      const disconnectedState = this.stateStore.getState();
+      this.broadcastStateChanges(disconnectedState);
+    } finally {
+      this.closeRequested = false;
+    }
   }
 
   /**
@@ -526,6 +553,7 @@ export class EngineAdapterService {
    * Broadcast state changes via WebSocket Manager
    */
   private broadcastStateChanges(state: EngineStateT): void {
+    this.recordConnectionStats(state);
     const didStatusChange =
       !this.previousState ||
       this.previousState.status !== state.status ||
@@ -670,6 +698,36 @@ export class EngineAdapterService {
     }
 
     this.previousState = { ...state };
+  }
+
+  /**
+   * Feed the connection counters and log the drop or recovery this state
+   * completed. A loss during `disconnect()` was asked for and counts no drop.
+   */
+  private recordConnectionStats(state: EngineStateT): void {
+    const event = this.connectionStats.observe(state.status === "connected", {
+      requested: this.closeRequested,
+      error: state.error,
+    });
+    if (!event) {
+      return;
+    }
+    // A drop can arrive with the device fields already cleared.
+    const type = state.type ?? this.previousState?.type ?? "engine";
+    const transport =
+      state.transport ?? this.previousState?.transport ?? "network";
+    const logger = getBridgeContext().logger;
+    if (event.kind === "drop") {
+      logger.warn(
+        `[Engine] Connection dropped (${type}, ${transport})${
+          event.error ? `: ${event.error}` : ""
+        }`
+      );
+      return;
+    }
+    logger.info(
+      `[Engine] Connection recovered after ${event.downMs} ms and ${event.failedAttempts} failed attempt(s) (${type}, ${transport})`
+    );
   }
 
   private setReconnectInfo(info: EngineStateT["reconnect"]): void {

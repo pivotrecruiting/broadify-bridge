@@ -299,6 +299,7 @@ export class CommandRouter {
                 connectedSince: connectedSince || undefined,
                 lastError: lastError || undefined,
               },
+              stats: engineAdapter.getConnectionStats(),
             },
           };
         }
