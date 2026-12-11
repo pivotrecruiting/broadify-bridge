@@ -1335,6 +1335,7 @@ describe("meeting-helper-manager", () => {
       "camera_resumed",
       "camera_program_switched",
       "camera_program_switch_pending",
+      "camera_program_switch_cancelled",
     ])(
       "forwards %s as a status publish without an error event",
       (type) => {
