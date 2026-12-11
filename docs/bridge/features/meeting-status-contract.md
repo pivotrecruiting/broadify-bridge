@@ -528,6 +528,8 @@ Kontrakt:
   die Kamera wieder ein Bild liefert oder keine Kamera laeuft. Unter Windows
   wird ein Stillstand standardmaessig nur gemeldet, nicht neu geoeffnet
   (`BROADIFY_MEETING_STALL_RECOVERY`, siehe `meeting-camera-lifecycle.md`).
+  Eine frisch geoeffnete Kamera (macOS) setzt die Flaggen in den ersten 15 s
+  nicht (Anlauf-Schonfrist): sie darf so lange fuer ihr erstes Bild brauchen.
 - `engine.helper_events` ist der Transportweg der Helper-Events unter macOS
   (stdout nicht verbunden); die Bridge verarbeitet sie beim Poll und reicht
   sie nicht an Clients weiter. Clients lesen die daraus folgenden
@@ -1082,7 +1084,11 @@ Belegte Forced-/Edge-Reasons:
   `camera_first_frame_timeout` (ADR-0012; unter macOS ueber
   `engine.helper_events` statt stdout). `camera_runtime_error`,
   `camera_disconnected` und `camera_first_frame_timeout` loesen zusaetzlich je
-  einen `meeting_error` mit demselben Code aus.
+  einen `meeting_error` mit demselben Code aus, `camera_stalled` (ohne
+  `event: "reopen"`) ebenso. Dessen Text verspricht eine Wiederherstellung nur,
+  wenn das Event `recovery: true` traegt (oder das Feld fehlt, aeltere Helper);
+  mit `recovery: false` (Wiederherstellung aus) lautet er "Camera stopped
+  delivering frames; restart the camera if it does not come back.".
 - Kamera-Kommandos: `camera_select`, `camera_start`, `camera_stop`,
   `camera_program_select`, `camera_open_set`, `camera_pip_set`.
 - Kamera-Permission: `camera_permission_preflight`,

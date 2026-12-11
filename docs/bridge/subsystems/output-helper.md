@@ -127,8 +127,15 @@ die Wiederherstellung aus diesem Bildstand standardmaessig aus
 (`BROADIFY_MEETING_STALL_RECOVERY=1` schaltet sie ein): die Schleife meldet den
 Stillstand nur, wie bisher. Unter Windows sieht sie nur die Programmkamera.
 
+Das Event `camera_stalled` traegt `recovery: true|false`; die Bridge verspricht
+im Fehlertext nur mit `recovery: true` eine Wiederherstellung.
+
 Unter macOS (ADR-0012) ist die Wiederherstellung an: nach zwei Fenstern ohne
 Bild (3 s) ruft die Schleife `recoverCamera`, danach mit Backoff 5/10/20/30 s.
+Eine frisch geoeffnete Session (Steuerbefehl oder Reopen) zaehlt die ersten 15 s
+nicht (Anlauf-Schonfrist): eine Kamera darf so lange fuer ihr erstes Bild
+brauchen und in den ersten Sekunden Pausen machen. Ein Reopen-Versuch wartet
+bis zu 15 s auf das erste Bild und setzt dabei das geplante Format erneut.
 Die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
 mit denselben Backoff-Stufen wie unter Windows neu, ebenso nach
 `AVCaptureSessionRuntimeErrorNotification` (`camera_runtime_error`) und nach

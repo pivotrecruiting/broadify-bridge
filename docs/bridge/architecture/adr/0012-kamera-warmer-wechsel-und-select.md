@@ -63,6 +63,21 @@ Reopen-Worker oeffnete Geraete ohne Absprache mit den Steuerbefehlen.
 
 Details: `docs/bridge/features/meeting-camera-lifecycle.md`, Abschnitt "Wiederherstellung". Nicht am Geraet gemessen.
 
+## Nachtrag 2026-12-11: Anlauf-Schonfrist und laengeres Warten des Reopens
+Am Geraet zeigte sich: eine USB-Kamera kann nach jedem Start ihres Bildstroms mehrere Sekunden bis zum ersten Bild
+brauchen und in den ersten Sekunden Pausen machen. Die Ueberwachung meldete sie 1,5 s nach dem Oeffnen als haengend
+und oeffnete sie nach 3 s neu; der Reopen wartete 4 s auf das erste Bild und startete den Strom danach von vorn. So
+kam die Kamera nie. Ohne Wiederherstellung lief sie.
+
+- **Anlauf-Schonfrist** (`kCameraStallStartupGrace`, 15 s): jede neue Session wird fuer sich beurteilt; bis 15 s nach
+  ihrem Oeffnen zaehlt die Ueberwachung nicht. Danach gelten die Schwellen oben. Nur fuer Backends, die ihre Sessions
+  melden (macOS); Windows bleibt unveraendert.
+- **Reopen wartet 15 s** auf das erste Bild (`kCameraReopenFirstFrameTimeout`). Der warme Wechsel eines Steuerbefehls
+  bleibt bei 4 s, weil er den Steuerkanal haelt.
+- **Die Wiederherstellung bleibt an.** Sie ist der Weg, eine Kamera zurueckzuholen, die eine andere App umgestellt hat:
+  der Reopen setzt unser Format erneut.
+- **Ehrlicher Fehlertext:** ist die Wiederherstellung aus, verspricht der Fehler zu `camera_stalled` keine mehr.
+
 ## Alternativen
 - `camera.select` bei laufender Kamera ablehnen (`camera_select_not_open`): klar, aber bricht den bestehenden
   Web-Ablauf; verworfen.
