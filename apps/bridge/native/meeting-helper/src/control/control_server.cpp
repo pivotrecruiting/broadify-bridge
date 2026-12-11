@@ -484,12 +484,21 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   // with 4K at the program rate where the host allows it.
   const CameraCapturePlan plan = planProgramCamera(state, options, cameras, cameraIndex);
   const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
+  // The pending camera first, then the program (as the loop settles them),
+  // so a switch made between the two reads still counts as made.
   const bool switchPending = started && camera.pendingProgramCameraIndex() == cameraIndex;
+  const bool onAir = started && !switchPending && camera.activeCameraIndex() == cameraIndex;
   if (switchPending) {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.pendingProgramCameraPlan = MeetingState::PendingProgramCameraPlan{cameraIndex, plan};
-  } else if (started) {
+  } else if (onAir) {
     rememberProgramCameraPlan(state, plan);
+  } else if (started) {
+    // Opened, but an explicit choice beside this call (an auto-director cut
+    // of the program loop) ended the switch and holds the program: the plan
+    // of the camera on air stays, and no switch waits any more.
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pendingProgramCameraPlan.reset();
   }
   if (started) {
     rememberCameraPlanReasons(state, options, cameras, camera.activeCameraSet());

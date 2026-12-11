@@ -1229,10 +1229,14 @@ class AvFoundationCameraSource final : public CameraSource {
       return end;
     }
     const auto stream = streamsByToken_.find(pendingProgramToken_);
+    cancelledProgramToken_ = pendingProgramToken_;
     pendingProgramToken_ = 0;
     if (stream != streamsByToken_.end()) {
       end.cancelledIndex = stream->second->cameraIndex;
     }
+    // A control call may wait for this switch (awaitProgramSwitch): it ends
+    // now, not at the end of its wait.
+    frameCv_.notify_all();
     return end;
   }
 
@@ -1655,8 +1659,10 @@ class AvFoundationCameraSource final : public CameraSource {
   // frame: the frame handler moves the pointer (handleSampleBuffer). Waits
   // kWarmStartFirstFrameTimeout for that frame; without it the switch stays
   // pending until its deadline (warmSwitchDeadline), and the call answers
-  // true (state: switch pending). False when the session or the source went
-  // away meanwhile.
+  // true (state: switch pending). True also when an explicit choice beside
+  // it (an auto-director cut) ends the switch first: the camera is open, the
+  // program is where that choice put it. False when the session or the
+  // source went away meanwhile.
   bool awaitProgramSwitch(const CameraInfo &camera,
                           const std::shared_ptr<CameraStream> &stream, uint64_t generation) {
     {
@@ -1678,16 +1684,25 @@ class AvFoundationCameraSource final : public CameraSource {
         return pendingProgramToken_ != token || sessionGeneration_ != generation;
       });
       const auto after = streams_.find(camera.cameraIndex);
-      const bool switched = running_ && sessionGeneration_ == generation &&
-                            programIndex_ == camera.cameraIndex && after != streams_.end() &&
-                            after->second == stream;
+      const bool committedAfter = running_ && sessionGeneration_ == generation &&
+                                  after != streams_.end() && after->second == stream;
+      const bool switched = committedAfter && programIndex_ == camera.cameraIndex;
       if (switched) {
         lastError_.clear();
         return true;
       }
+      if (committedAfter && pendingProgramToken_ != token &&
+          cancelledProgramToken_ == token) {
+        // An explicit program choice beside this call (an auto-director cut
+        // of the program loop) ended the switch: the camera is open as a
+        // standby, and the program is where that choice put it. No failure,
+        // no sticky error; the cancel has its own event.
+        lastError_.clear();
+        return true;
+      }
       if (pendingProgramToken_ != token || sessionGeneration_ != generation) {
-        // Given up meanwhile (the session ended, a frame after its grace) or
-        // stopped: the program stays where it was.
+        // Given up meanwhile (the session ended: a stall reopen closed it)
+        // or stopped: the program stays where it was.
         if (pendingProgramToken_ == token) {
           pendingProgramToken_ = 0;
         }
@@ -2243,6 +2258,9 @@ class AvFoundationCameraSource final : public CameraSource {
   // (expirePendingProgramLocked).
   mutable uint64_t pendingProgramToken_ = 0;
   std::chrono::steady_clock::time_point pendingProgramUntil_{};
+  // The token of the last switch an explicit choice cancelled: the call
+  // that waits for it answers success, not a missing frame.
+  uint64_t cancelledProgramToken_ = 0;
   bool running_ = false;
   int programIndex_ = 0;
   // Device id of the program camera: the identity a reopen follows.

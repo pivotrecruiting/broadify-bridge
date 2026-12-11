@@ -110,6 +110,25 @@ void setDelivering(SyntheticCameraSource &camera, const std::string &stableKey,
   }
 }
 
+// The test camera with an auto-director cut to `cutTo` right after a start
+// returns: the program loop cuts beside a control call (macOS: while the
+// call waits for its frame, or between its return and the control server's
+// next read). One cut, then `cutTo` is -1 again.
+class CutAfterStartCamera : public SyntheticCameraSource {
+ public:
+  using SyntheticCameraSource::SyntheticCameraSource;
+  std::atomic<int> cutTo{-1};
+
+  bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
+    const bool started = SyntheticCameraSource::start(cameraIndex, width, height, fps);
+    const int target = cutTo.exchange(-1);
+    if (started && target >= 0) {
+      (void)setProgramCamera(target);
+    }
+    return started;
+  }
+};
+
 // handleRpc on a state of its own with the given test camera, no socket.
 class DirectRpc {
  public:
@@ -2014,6 +2033,41 @@ int main() {
     loopTick();
     if (planCamera.activeCameraIndex() != 1 || planWidth() != 1920u || pendingPlan()) {
       fail("a warm switch that was made did not take the plan of its camera");
+    }
+  }
+
+  // An auto-director cut to an open camera C ends the pending switch beside
+  // the select of B: B is open, C is on air. The answer is ok (no failure, no
+  // pending switch), and the plan of B (4K, an upright camera with 4K at the
+  // program rate) does not become the program plan of C.
+  {
+    CutAfterStartCamera cutCamera(
+        {testCamera("camera-a-key", "Camera A"),
+         testCamera("camera-b-key", "Camera B", std::vector<uint32_t>{30u}),
+         testCamera("camera-c-key", "Camera C")});
+    DirectRpc rpc(cutCamera, uhdPortraitOptions);
+    const auto planWidth = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraPlan.width;
+    };
+    const auto pendingPlan = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().pendingProgramCameraPlan.has_value();
+    };
+    (void)rpc("{\"id\":\"s32a\",\"method\":\"camera.open_set\",\"camera_indices\":[0,2],"
+              "\"camera_stable_keys\":[\"camera-a-key\",\"camera-c-key\"]}");
+    if (cutCamera.activeCameraIndex() != 0 || planWidth() != 1920u) {
+      fail("the set of A and C was not opened at 1080p with A on air");
+    }
+    setDelivering(cutCamera, "camera-b-key", false);
+    cutCamera.cutTo.store(2);
+    const std::string selected =
+        rpc("{\"id\":\"s32b\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}");
+    if (!contains(selected, "\"ok\":true") || !contains(selected, "\"camera_index\":2") ||
+        contains(selected, "switch_pending") || cutCamera.activeCameraIndex() != 2 ||
+        planWidth() != 1920u || pendingPlan()) {
+      std::cerr << selected << std::endl;
+      fail("a cut beside a warm switch recorded the plan of the awaited camera for the camera on air");
     }
   }
 
