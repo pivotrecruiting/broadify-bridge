@@ -419,7 +419,7 @@ Timeline runSession(CameraStallWatch &watch, CameraStallClock::duration tick,
     CameraStallTick next;
     next.at = kBase + since;
     next.sessionId = 1u;
-    next.sessionOpenedAt = kBase;
+    next.sessionStartedAt = kBase;
     shape(since, next);
     const CameraStallStep step = watch.tick(next);
     if (step.stalled) {
@@ -517,7 +517,7 @@ void testReopenedSessionHasItsOwnGrace() {
         watch, tick, seconds(40), [&](CameraStallClock::duration since, CameraStallTick &next) {
           if (since >= reopenedAt) {
             next.sessionId = 2u;
-            next.sessionOpenedAt = kBase + reopenedAt;
+            next.sessionStartedAt = kBase + reopenedAt;
             next.latestFrameNs = newestFrameNs(since, {}, reopenedAt + seconds(8), kNever);
           }
         });
@@ -534,7 +534,7 @@ void testReopenedSessionHasItsOwnGrace() {
         watch, tick, seconds(45), [&](CameraStallClock::duration since, CameraStallTick &next) {
           if (since >= reopenedAt) {
             next.sessionId = 2u;
-            next.sessionOpenedAt = kBase + reopenedAt;
+            next.sessionStartedAt = kBase + reopenedAt;
             stalledThroughGrace = stalledThroughGrace && watch.stalled();
           }
         });
@@ -577,11 +577,62 @@ void testStopAfterNormalRunning() {
   }
 }
 
+// A first frame late in the grace keeps the pauses that follow it: the
+// grace runs at least 8 s past the first frame. Before, a first frame 13 s
+// after the start and a 6 s pause after it were stalled at 16.5 s and
+// reopened at 18 s, which killed the stream that had just come up. A stop
+// right after a late first frame is judged once that part ends.
+void testLateFirstFrame() {
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    {
+      CameraStallWatch watch;
+      const Timeline timeline = runSession(
+          watch, tick, seconds(35), [](CameraStallClock::duration since, CameraStallTick &next) {
+            next.latestFrameNs = newestFrameNs(since, {seconds(13)}, seconds(19), kNever);
+          });
+      expect(quiet(timeline) && !watch.stalled() && watch.reopens() == 0u,
+             at(fps, "a first frame at 13 s and a 6 s pause after it are no stall"));
+    }
+    {
+      CameraStallWatch watch;
+      const Timeline timeline = runSession(
+          watch, tick, seconds(30), [](CameraStallClock::duration since, CameraStallTick &next) {
+            next.latestFrameNs = newestFrameNs(since, {}, seconds(12), seconds(13));
+          });
+      expect(timeline.stalled.size() == 1u && around(timeline.stalled[0], milliseconds(21500), tick),
+             at(fps, "a stop after a first frame at 12 s is stalled 1.5 s after first frame + 8 s"));
+      expect(!timeline.reopens.empty() && around(timeline.reopens[0], seconds(23), tick),
+             at(fps, "and reopened two windows after that"));
+    }
+  }
+}
+
+// The grace counts from the session's start, not its open: a session whose
+// start has not returned (startRunning, the format re-apply) reports the
+// read time, and its grace begins when the start returns.
+void testGraceCountsFromTheStart() {
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    CameraStallWatch watch;
+    const auto startedAt = seconds(6);
+    const Timeline timeline = runSession(
+        watch, tick, seconds(30), [&](CameraStallClock::duration since, CameraStallTick &next) {
+          next.sessionStartedAt = kBase + std::min<CameraStallClock::duration>(since, startedAt);
+        });
+    expect(timeline.stalled.size() == 1u &&
+               around(timeline.stalled[0], startedAt + milliseconds(16500), tick),
+           at(fps, "a camera without frames is stalled 16.5 s after its start returned"));
+    expect(!timeline.reopens.empty() && around(timeline.reopens[0], startedAt + seconds(18), tick),
+           at(fps, "and reopened 18 s after it"));
+  }
+}
+
 CameraStallStream sessionStream(const std::string &key, int index, CameraStallRole role,
                                 uint64_t latestFrameNs) {
   CameraStallStream result = stream(key, index, role, latestFrameNs);
   result.sessionId = static_cast<uint64_t>(index) + 1u;
-  result.sessionOpenedAt = kBase;
+  result.sessionStartedAt = kBase;
   return result;
 }
 
@@ -647,6 +698,8 @@ int main() {
   testNeverDeliveringCamera();
   testReopenedSessionHasItsOwnGrace();
   testStopAfterNormalRunning();
+  testLateFirstFrame();
+  testGraceCountsFromTheStart();
   testStartupGraceForEveryRole();
   std::cout << "frame_pipeline_stall_test passed" << std::endl;
   return 0;

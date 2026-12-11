@@ -1,9 +1,12 @@
 #pragma once
 
+#include "capture/camera_startup_grace.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,18 +30,19 @@ namespace broadify::meeting {
 //   last rate window does not count toward the reopen.
 // - A tick while an open of the camera is pending (a reopen job waits or runs,
 //   a control call opens it) or while the wake grace runs does not count.
-// - Startup grace, for backends that report their capture sessions
-//   (sessionId): a new session (a control call or a reopen opened the camera)
-//   is judged on its own, and no tick counts until kCameraStallStartupGrace
-//   after its open, before or after its first frame. A camera may need
-//   several seconds after each stream start for its first frame and may
-//   pause for seconds between its first frames; a stall or a reopen in that
-//   time would restart the stream it is waiting for. A stall reported before
-//   the new session stays until a frame comes. After the grace the usual
-//   rules apply: a camera that never delivered is stalled 1.5 s later and its
-//   reopen is due after two windows, with the backoff it already has. A
-//   camera that runs past the grace and then stops (another app reconfigured
-//   it) is stalled after 1.5 s as before.
+// - Startup grace (capture/camera_startup_grace.h), for backends that report
+//   their capture sessions (sessionId): a new session (a control call or a
+//   reopen opened the camera) is judged on its own, and no tick counts while
+//   its grace runs: kCameraStallStartupGrace after its start, and at least
+//   kCameraFirstFrameGrace after its first frame, before or after that
+//   frame. A camera may need several seconds after each stream start for its
+//   first frame and may pause for seconds between its first frames; a stall
+//   or a reopen in that time would restart the stream it is waiting for. A
+//   stall reported before the new session stays until a frame comes. After
+//   the grace the usual rules apply: a camera that never delivered is
+//   stalled 1.5 s later and its reopen is due after two windows, with the
+//   backoff it already has. A camera that runs past the grace and then stops
+//   (another app reconfigured it) is stalled after 1.5 s as before.
 
 using CameraStallClock = std::chrono::steady_clock;
 
@@ -51,11 +55,10 @@ inline constexpr double kCameraStallVcamUsableFps = 10.0;
 // After a wake or an unlock of the machine (camera.wake) the watch does not
 // count for this long: a session the system resumes by itself is no stall.
 inline constexpr auto kCameraWakeGrace = std::chrono::milliseconds(3000);
-// After the open of a capture session the watch does not count for this long
-// (startup grace above). Longer than the slowest first frame and the pauses
-// of a camera's first seconds that devices have shown, and as long as the
-// macOS reopen worker waits for a first frame (kCameraReopenFirstFrameTimeout).
-inline constexpr auto kCameraStallStartupGrace = std::chrono::seconds(15);
+// After the start of a capture session the watch does not count for this
+// long, and not until kCameraFirstFrameGrace after its first frame (startup
+// grace above).
+inline constexpr auto kCameraStallStartupGrace = kCameraStartupGrace;
 
 // One camera on one program tick.
 struct CameraStallTick {
@@ -68,9 +71,11 @@ struct CameraStallTick {
   // The virtual-camera rule above holds on this tick.
   bool vcamHoldsPicture = false;
   // The capture session `latestFrameNs` belongs to, unique per open (0: the
-  // backend reports no sessions, no startup grace), and when it was opened.
+  // backend reports no sessions, no startup grace), and when its stream
+  // started in the planned format (CameraStreamStatus::sessionStartedAt;
+  // the newest value counts).
   uint64_t sessionId = 0;
-  CameraStallClock::time_point sessionOpenedAt{};
+  CameraStallClock::time_point sessionStartedAt{};
 };
 
 // What one tick means for the camera.
@@ -90,14 +95,21 @@ class CameraStallWatch {
       // A new session: counted on its own once its startup grace is over.
       // The stall flag and the reopen backoff stay with the camera.
       sessionId_ = tick.sessionId;
-      sessionOpenedAt_ = tick.sessionOpenedAt;
+      sessionFirstFrameAt_.reset();
       withoutFrame_ = CameraStallClock::duration::zero();
       windows_ = 0u;
       windowsTowardReopen_ = 0u;
     }
+    if (tick.sessionId != 0u) {
+      // A session whose start has not returned yet reports the read time.
+      sessionStartedAt_ = tick.sessionStartedAt;
+    }
     const bool frameArrived = tick.latestFrameNs != 0u && tick.latestFrameNs != lastFrameNs_;
     if (tick.latestFrameNs != 0u) {
       lastFrameNs_ = tick.latestFrameNs;
+    }
+    if (frameArrived && sessionId_ != 0u && !sessionFirstFrameAt_) {
+      sessionFirstFrameAt_ = tick.at;
     }
     const CameraStallClock::duration sinceLastTick =
         lastTickAt_ == CameraStallClock::time_point{}
@@ -147,7 +159,7 @@ class CameraStallWatch {
   uint32_t reopens() const { return reopens_; }
   // The startup grace of the current session runs at `at`.
   bool starting(CameraStallClock::time_point at) const {
-    return sessionId_ != 0u && at - sessionOpenedAt_ < kCameraStallStartupGrace;
+    return sessionId_ != 0u && at < cameraStartupGraceEnd(sessionStartedAt_, sessionFirstFrameAt_);
   }
 
  private:
@@ -161,9 +173,11 @@ class CameraStallWatch {
   uint32_t reopens_ = 0u;
   CameraStallClock::time_point lastReopenAt_{};
   CameraStallClock::duration backoff_ = kCameraStallFirstBackoff;
-  // The current session (0: none reported) and its open.
+  // The current session (0: none reported), its start and its first frame
+  // as this watch saw it.
   uint64_t sessionId_ = 0u;
-  CameraStallClock::time_point sessionOpenedAt_{};
+  CameraStallClock::time_point sessionStartedAt_{};
+  std::optional<CameraStallClock::time_point> sessionFirstFrameAt_;
 };
 
 enum class CameraStallRole { Program, Pip, Standby };
@@ -188,7 +202,7 @@ struct CameraStallStream {
   uint64_t latestFrameNs = 0;
   // Its capture session (CameraStallTick); 0 for a backend without sessions.
   uint64_t sessionId = 0;
-  CameraStallClock::time_point sessionOpenedAt{};
+  CameraStallClock::time_point sessionStartedAt{};
 };
 
 // A step of one camera that the loop reports (and acts on).
@@ -237,7 +251,7 @@ class CameraStallWatches {
       tick.at = at;
       tick.latestFrameNs = stream.latestFrameNs;
       tick.sessionId = stream.sessionId;
-      tick.sessionOpenedAt = stream.sessionOpenedAt;
+      tick.sessionStartedAt = stream.sessionStartedAt;
       tick.paused = graceActive || pending(stream.stableKey);
       tick.vcamHoldsPicture =
           stream.role == CameraStallRole::Program && vcamHoldsProgramPicture;

@@ -237,7 +237,7 @@ int main() {
     CHECK(slowCamera.startSet({1}, 64, 36, 30));
     const auto openedAt = steady_clock::time_point{} + milliseconds(50'000);
     const auto status = [&slowCamera] { return slowCamera.openCameraStatus().at(0); };
-    CHECK(status().sessionId != 0u && status().sessionOpenedAt == openedAt);
+    CHECK(status().sessionId != 0u && status().sessionStartedAt == openedAt);
     const uint64_t firstSession = status().sessionId;
     step(4999);
     CHECK(status().frames == 0u && status().latestFrameNs == 0u);
@@ -251,7 +251,7 @@ int main() {
     CHECK(status().frames == 5u && status().sessionId == firstSession);
     CHECK(slowCamera.recoverCamera(1, 64, 36, 30));
     CHECK(status().sessionId != firstSession && status().frames == 0u);
-    CHECK(status().sessionOpenedAt == openedAt + milliseconds(8100));
+    CHECK(status().sessionStartedAt == openedAt + milliseconds(8100));
     step(5000);
     CHECK(status().frames == 1u);
 

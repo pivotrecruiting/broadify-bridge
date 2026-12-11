@@ -103,29 +103,28 @@ bool shows(const PreviewFrameStore &store, const Rgb &expected) {
   return true;
 }
 
-// Sessions of the test camera count as opened this long ago unless a check
-// turns that off: longer than the stall watch's startup grace (15 s), so the
-// checks of a camera that ran and then stopped need not wait it out.
-constexpr auto kAgedSessions = std::chrono::minutes(1);
-
-// The test camera with two traits of the device backends. Their stop: they
+// The test camera with three traits of the device backends. Their stop: they
 // stop running at once but return only after closing every session
 // (stopRunning, capture-thread joins), and they can take their lock late;
 // `whileStopping` runs before and after the stop. Their pending opens (macOS:
-// a reopen job waits or runs): set by setPendingOpens. Its sessions are aged
-// by kAgedSessions while `agedSessions` holds.
+// a reopen job waits or runs): set by setPendingOpens. Their sessions: the
+// macOS backend reports them (the stall watch's startup grace), the Windows
+// backend does not. Unless a check sets `reportsSessions`, the test camera
+// reports none, so the stall checks of a camera that ran and then stopped
+// follow the rules without a grace and need not wait it out.
 class DeviceLikeCameraSource : public SyntheticCameraSource {
  public:
   using SyntheticCameraSource::SyntheticCameraSource;
   std::function<void()> whileStopping;
-  std::atomic<bool> agedSessions{true};
+  std::atomic<bool> reportsSessions{false};
 
   std::vector<broadify::meeting::CameraStreamStatus> openCameraStatus() const override {
     std::vector<broadify::meeting::CameraStreamStatus> streams =
         SyntheticCameraSource::openCameraStatus();
-    if (agedSessions.load()) {
+    if (!reportsSessions.load()) {
       for (auto &stream : streams) {
-        stream.sessionOpenedAt -= kAgedSessions;
+        stream.sessionId = 0u;
+        stream.sessionStartedAt = {};
       }
     }
     return streams;
@@ -377,7 +376,7 @@ void checkSlowStartingCamera() {
   slow.firstFrameDelay = milliseconds(5000);
   slow.startupGap = milliseconds(3500);
   ProgramLoop program(loopOptions(/*stallRecovery=*/true), {slow});
-  program.camera.agedSessions.store(false);
+  program.camera.reportsSessions.store(true);
   const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
   const auto openedAt = steady_clock::now();
   if (program.rpc("{\"id\":\"slow1\",\"method\":\"camera.open_set\",\"camera_indices\":[0],"

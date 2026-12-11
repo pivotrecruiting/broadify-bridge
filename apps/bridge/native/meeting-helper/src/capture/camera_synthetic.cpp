@@ -433,7 +433,7 @@ std::vector<CameraStreamStatus> SyntheticCameraSource::openCameraStatus() const 
                                        .count());
     status.latestFrameNs = stream.frames == 0u ? 0u : timePointNs(stream.lastFrameAt);
     status.sessionId = stream.sessionId;
-    status.sessionOpenedAt = stream.openedAt;
+    status.sessionStartedAt = stream.openedAt;
     result.push_back(std::move(status));
   }
   return result;

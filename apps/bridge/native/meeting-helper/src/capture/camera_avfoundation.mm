@@ -681,7 +681,8 @@ class AvFoundationCameraSource final : public CameraSource {
           stream.hasFrame ? static_cast<int64_t>(steadyAgeMs(stream.lastFrameAt, now)) : -1;
       status.latestFrameNs = stream.hasFrame ? stream.latestFrame.timestampNs : 0u;
       status.sessionId = stream.token;
-      status.sessionOpenedAt = stream.openedAt;
+      // Still in startRunning or the format re-apply: its grace has not begun.
+      status.sessionStartedAt = stream.sessionStarted ? stream.startedAt : now;
       const auto committed = streams_.find(stream.cameraIndex);
       status.pending = committed == streams_.end() || committed->second.get() != &stream;
       result.push_back(status);
@@ -1027,11 +1028,12 @@ class AvFoundationCameraSource final : public CameraSource {
     bool hasFrame = false;
     uint64_t frames = 0;
     std::chrono::steady_clock::time_point lastFrameAt{};
-    // startRunning returned (set by startStreams; guarded by mutex_).
+    // startRunning and the format re-apply returned (set by startStreams;
+    // guarded by mutex_), and when: the stream runs in the planned format
+    // from then on, and its startup grace counts from there
+    // (CameraStreamStatus::sessionStartedAt; the session id is `token`).
     bool sessionStarted = false;
-    // When the session was opened: the stall watch's startup grace runs from
-    // here (CameraStreamStatus::sessionOpenedAt; the session id is `token`).
-    std::chrono::steady_clock::time_point openedAt{};
+    std::chrono::steady_clock::time_point startedAt{};
     // V3 auto-director: paired microphone level (smoothed RMS, 0..1).
     AVCaptureDeviceInput *audioInput = nil;
     AVCaptureAudioDataOutput *audioOutput = nil;
@@ -1287,7 +1289,6 @@ class AvFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stream->token = ++nextStreamToken_;
-      stream->openedAt = std::chrono::steady_clock::now();
       streamsByToken_[stream->token] = stream;
       noteCameraSessionOpened(cameraId);
     }
@@ -1379,6 +1380,7 @@ class AvFoundationCameraSource final : public CameraSource {
           captured->reportedFormat = reportedCaptureFormat(
               active, captured->appliedFormat, captured->requestedFps);
           captured->sessionStarted = true;
+          captured->startedAt = std::chrono::steady_clock::now();
         }
       });
     }

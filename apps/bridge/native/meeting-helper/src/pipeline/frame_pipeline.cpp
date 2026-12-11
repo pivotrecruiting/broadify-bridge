@@ -887,7 +887,7 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
                                                          : CameraStallRole::Standby;
     stream.latestFrameNs = status.latestFrameNs;
     stream.sessionId = status.sessionId;
-    stream.sessionOpenedAt = status.sessionOpenedAt;
+    stream.sessionStartedAt = status.sessionStartedAt;
     programListed = programListed || stream.role == CameraStallRole::Program;
     streams.push_back(std::move(stream));
   }

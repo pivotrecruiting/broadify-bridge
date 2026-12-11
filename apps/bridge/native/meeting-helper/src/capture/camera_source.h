@@ -81,11 +81,13 @@ struct CameraStreamStatus {
   // first: the program loop's stall watch. Not in the JSON.
   uint64_t latestFrameNs = 0;
   // The capture session behind this stream: an id unique per open (0: the
-  // backend does not report its sessions) and when it was opened. The stall
-  // watch gives every new session its startup grace from there. Not in the
-  // JSON.
+  // backend does not report its sessions) and when its stream started in the
+  // planned format (macOS: startRunning and the format re-apply returned). A
+  // session whose start has not returned yet reports the time of the read.
+  // The stall watch gives every new session its startup grace from there
+  // (camera_startup_grace.h). Not in the JSON.
   uint64_t sessionId = 0;
-  std::chrono::steady_clock::time_point sessionOpenedAt{};
+  std::chrono::steady_clock::time_point sessionStartedAt{};
 };
 
 struct VideoFrame {
