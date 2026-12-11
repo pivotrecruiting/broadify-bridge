@@ -77,6 +77,9 @@ ever and report connecting" would therefore lock the operator out whenever the e
   - The active phase still disables the web app's engine controls for up to about a minute and a half.
   - Changed tests: the two "gives up after five attempts" supervisor tests and the service test for the
     silent give-up are replaced by tests of the two phases.
+  - Startup retries now carry the same 20 % jitter as session retries (one scheduler pair). The test of a
+    failing startup restore from the previous branch depended on exact delays and failed now and then; it
+    fixes its random source now (15 runs of the two engine suites in a row: no failure).
 - Handoff to human (if any): none
 
 ## Verification
