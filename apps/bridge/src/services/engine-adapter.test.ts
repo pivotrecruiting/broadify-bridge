@@ -18,6 +18,9 @@ const mockEngineConnectionSave = jest.fn().mockResolvedValue(undefined);
 jest.mock("./engine/engine-connection-store.js", () => ({
   engineConnectionStore: {
     save: (...args: unknown[]) => mockEngineConnectionSave(...args),
+    load: jest.fn().mockResolvedValue(null),
+    loadChoice: jest.fn().mockResolvedValue(null),
+    markDisconnected: jest.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -592,6 +595,255 @@ describe("EngineAdapterService", () => {
       expect(service.getConnectionStats().failedAttempts).toBe(0);
     });
 
+    const ATEM_NETWORK = { type: "atem", ip: "192.168.178.70", port: 9910 } as const;
+
+    const createConnectingAdapter = (): FakeAdapter => {
+      const adapter = new FakeAdapter();
+      adapter.connectImpl = async () => {
+        adapter.emitState({ status: "connected", ...ATEM_NETWORK, macros: [] });
+      };
+      return adapter;
+    };
+
+    it("a startup restore never gives up: after the active retries it probes quietly and connects when the engine appears", async () => {
+      const { service, createAdapter } = createServiceWithAdapters(
+        [...createFailingRestoreAdapters(7), createConnectingAdapter()],
+        {
+          loadPersistedConnection: jest.fn().mockResolvedValue({ ...ATEM_NETWORK }),
+          setTimeoutFn: setTimeout,
+          clearTimeoutFn: clearTimeout,
+          random: () => 0.5,
+        },
+      );
+
+      service.startPersistedAutoConnect();
+      // The first attempt after 3 s, then five active retries: 1, 2, 4, 8, 16 s.
+      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 4000 + 8000 + 16000 + 100);
+
+      expect(createAdapter).toHaveBeenCalledTimes(6);
+      expect(service.getState()).toMatchObject({
+        status: "disconnected",
+        error: "Connection timeout",
+        reconnect: { probing: true, lastError: "Connection timeout" },
+      });
+
+      mockPublishBridgeEvent.mockClear();
+      await jest.advanceTimersByTimeAsync(30_000);
+
+      // A failed probe changes nothing the operator sees.
+      expect(createAdapter).toHaveBeenCalledTimes(7);
+      expect(service.getStatus()).toBe("disconnected");
+      expect(publishedEngineStatuses()).not.toContain("connecting");
+      expect(publishedEngineStatuses()).not.toContain("error");
+      expect(publishedEngineErrors()).toHaveLength(0);
+
+      await jest.advanceTimersByTimeAsync(30_000);
+
+      expect(createAdapter).toHaveBeenCalledTimes(8);
+      expect(service.getState()).toMatchObject({ status: "connected", reconnect: null });
+    });
+
+    it("a reconnect after a drop probes quietly after the active retries instead of connecting forever", async () => {
+      const adapter1 = new FakeAdapter();
+      const { service } = createServiceWithAdapters(
+        [adapter1, ...createFailingRestoreAdapters(6), createConnectingAdapter()],
+        { random: () => 0.5 },
+      );
+      await service.connect({ ...ATEM_NETWORK });
+      adapter1.emitState({
+        status: "error",
+        ...ATEM_NETWORK,
+        error: "Socket closed",
+        macros: [{ id: 1, name: "Macro 1", status: "idle" }],
+      });
+
+      await jest.advanceTimersByTimeAsync(1000 + 2000 + 4000 + 8000 + 16000 + 100);
+
+      expect(service.getState()).toMatchObject({
+        status: "disconnected",
+        macros: [],
+        reconnect: { probing: true },
+      });
+
+      await jest.advanceTimersByTimeAsync(30_000 + 30_000);
+
+      expect(service.getStatus()).toBe("connected");
+    });
+
+    it("keeps trying after a failed manual connect to the last known engine", async () => {
+      const { service } = createServiceWithAdapters(
+        [...createFailingRestoreAdapters(1), createConnectingAdapter()],
+        {
+          loadPersistedChoice: jest.fn().mockResolvedValue({ ...ATEM_NETWORK }),
+          random: () => 0.5,
+        },
+      );
+
+      await expect(service.connect({ ...ATEM_NETWORK })).rejects.toMatchObject({
+        code: EngineErrorCode.CONNECTION_TIMEOUT,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(service.getState()).toMatchObject({
+        status: "connecting",
+        reconnect: { attempt: 1, lastError: "Connection timeout" },
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(service.getStatus()).toBe("connected");
+    });
+
+    it("does not retry a failed manual connect to an engine that never worked", async () => {
+      const { service, createAdapter } = createServiceWithAdapters(
+        [...createFailingRestoreAdapters(1), createConnectingAdapter()],
+        {
+          loadPersistedChoice: jest.fn().mockResolvedValue({
+            type: "atem",
+            ip: "10.0.0.99",
+            port: 9910,
+          }),
+          random: () => 0.5,
+        },
+      );
+
+      await expect(service.connect({ ...ATEM_NETWORK })).rejects.toMatchObject({
+        code: EngineErrorCode.CONNECTION_TIMEOUT,
+      });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(createAdapter).toHaveBeenCalledTimes(1);
+      expect(service.getState()).toMatchObject({ status: "error", reconnect: null });
+    });
+
+    it("makes the last known engine the one to restore again when a manual connect to it fails", async () => {
+      const { service, persistConnection } = createServiceWithAdapters(
+        createFailingRestoreAdapters(1),
+        { loadPersistedChoice: jest.fn().mockResolvedValue({ ...ATEM_NETWORK }) },
+      );
+
+      await service.connect({ ...ATEM_NETWORK }).catch(() => undefined);
+
+      expect(persistConnection).toHaveBeenCalledWith({ ...ATEM_NETWORK });
+      await service.disconnect();
+    });
+
+    it("returns the connect error when the lookup of the last known engine fails", async () => {
+      const { service } = createServiceWithAdapters(createFailingRestoreAdapters(1), {
+        loadPersistedChoice: jest.fn().mockRejectedValue(new Error("disk gone")),
+      });
+
+      await expect(service.connect({ ...ATEM_NETWORK })).rejects.toMatchObject({
+        code: EngineErrorCode.CONNECTION_TIMEOUT,
+      });
+      expect(service.getState()).toMatchObject({ status: "error", reconnect: null });
+    });
+
+    it("does not start a second restore while the supervisor probes", async () => {
+      const loadPersistedConnection = jest.fn().mockResolvedValue({ ...ATEM_NETWORK });
+      const { service, createAdapter } = createServiceWithAdapters(
+        createFailingRestoreAdapters(8),
+        {
+          loadPersistedConnection,
+          setTimeoutFn: setTimeout,
+          clearTimeoutFn: clearTimeout,
+          random: () => 0.5,
+        },
+      );
+      service.startPersistedAutoConnect();
+      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 4000 + 8000 + 16000 + 100);
+      expect(service.getState()).toMatchObject({
+        status: "disconnected",
+        reconnect: { probing: true },
+      });
+
+      // A reload or a second device announces Studio again.
+      service.startPersistedAutoConnect();
+      await jest.advanceTimersByTimeAsync(3000);
+
+      expect(loadPersistedConnection).toHaveBeenCalledTimes(1);
+      expect(createAdapter).toHaveBeenCalledTimes(6);
+      expect(service.getStatus()).toBe("disconnected");
+    });
+
+    it("a manual connect to another engine replaces the one being probed", async () => {
+      const { service, createAdapter } = createServiceWithAdapters(
+        [...createFailingRestoreAdapters(6), createConnectingAdapter()],
+        {
+          loadPersistedConnection: jest.fn().mockResolvedValue({ ...ATEM_NETWORK }),
+          setTimeoutFn: setTimeout,
+          clearTimeoutFn: clearTimeout,
+          random: () => 0.5,
+        },
+      );
+      service.startPersistedAutoConnect();
+      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 4000 + 8000 + 16000 + 100);
+
+      await service.connect({ type: "atem", ip: "10.0.0.10", port: 9910 });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(service.getStatus()).toBe("connected");
+      expect(createAdapter).toHaveBeenCalledTimes(7);
+    });
+
+    it("does not remember the disconnect of a shutdown", async () => {
+      const persistDisconnect = jest.fn().mockResolvedValue(undefined);
+      const { service } = createServiceWithAdapters([createConnectingAdapter()], {
+        persistDisconnect,
+      });
+      await service.connect({ ...ATEM_NETWORK });
+
+      await service.disconnect("shutdown");
+
+      expect(persistDisconnect).not.toHaveBeenCalled();
+      expect(service.getStatus()).toBe("disconnected");
+    });
+
+    it("disconnects even when remembering it fails", async () => {
+      const { service } = createServiceWithAdapters([createConnectingAdapter()], {
+        persistDisconnect: jest.fn().mockRejectedValue(new Error("disk full")),
+      });
+      await service.connect({ ...ATEM_NETWORK });
+
+      await expect(service.disconnect()).resolves.toBeUndefined();
+
+      expect(service.getStatus()).toBe("disconnected");
+    });
+
+    it("stops probing when the operator disconnects", async () => {
+      const { service, createAdapter } = createServiceWithAdapters(
+        createFailingRestoreAdapters(8),
+        {
+          loadPersistedConnection: jest.fn().mockResolvedValue({ ...ATEM_NETWORK }),
+          setTimeoutFn: setTimeout,
+          clearTimeoutFn: clearTimeout,
+          random: () => 0.5,
+        },
+      );
+      service.startPersistedAutoConnect();
+      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 4000 + 8000 + 16000 + 100);
+
+      await service.disconnect();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(createAdapter).toHaveBeenCalledTimes(6);
+      expect(service.getStatus()).toBe("disconnected");
+      expect(service.getState().reconnect ?? null).toBeNull();
+      expect(service.getState().error).toBeUndefined();
+    });
+
+    it("remembers a disconnect by the operator", async () => {
+      const persistDisconnect = jest.fn().mockResolvedValue(undefined);
+      const { service } = createServiceWithAdapters([createConnectingAdapter()], {
+        persistDisconnect,
+      });
+      await service.connect({ ...ATEM_NETWORK });
+
+      await service.disconnect();
+
+      expect(persistDisconnect).toHaveBeenCalledTimes(1);
+    });
+
     it("publishes engine_error for a failing manual connect", async () => {
       const { service } = createServiceWithAdapters(createFailingRestoreAdapters(1), {
         setTimeoutFn: setTimeout,
@@ -699,37 +951,6 @@ describe("EngineAdapterService", () => {
       expect(service.getStatus()).toBe("connected");
       expect(adapter2.disconnectCalls).toBe(0);
       expect(adapter1.disconnectCalls).toBe(1);
-    });
-
-    it("startup auto-connect gives up silently and leaves the state disconnected", async () => {
-      const adapters = Array.from({ length: 5 }, () => {
-        const adapter = new FakeAdapter();
-        adapter.connectImpl = async () => {
-          throw new Error("no switcher");
-        };
-        return adapter;
-      });
-      const loadPersistedConnection = jest.fn().mockResolvedValue({
-        type: "atem",
-        transport: "usb",
-        ip: "",
-        port: 0,
-      });
-      const { service, broadcasts, createAdapter } = createServiceWithAdapters(adapters, {
-        loadPersistedConnection,
-        setTimeoutFn: setTimeout,
-        clearTimeoutFn: clearTimeout,
-      });
-
-      service.startPersistedAutoConnect();
-      await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 4000 + 8000 + 100);
-
-      expect(createAdapter).toHaveBeenCalledTimes(5);
-      expect(service.getStatus()).toBe("disconnected");
-      expect(service.getState().reconnect).toBeNull();
-      expect(
-        broadcasts.some((entry) => entry.message.type === "engine.error"),
-      ).toBe(false);
     });
 
     it("still rejects a second manual connect with a different config while connecting", async () => {

@@ -1,10 +1,11 @@
 import type { EngineConnectConfig } from "./engine-adapter-interface.js";
 import type { EngineReconnectInfoT, EngineStatusT } from "../engine-types.js";
 import {
+  ACTIVE_RETRY_ATTEMPTS,
   EngineConnectionSupervisor,
+  PROBE_INTERVAL_MS,
   RECONNECT_BASE_DELAY_MS,
   SELF_HEAL_GRACE_MS,
-  STARTUP_MAX_ATTEMPTS,
 } from "./engine-connection-supervisor.js";
 import { ReconnectScheduler } from "../shared/backoff.js";
 
@@ -15,7 +16,12 @@ const config: EngineConnectConfig = {
   port: 0,
 };
 
-const createSupervisor = () => {
+/** The active phase from its first scheduled retry to its last: 1, 2, 4, 8, 16 s. */
+const ACTIVE_PHASE_MS = 1000 + 2000 + 4000 + 8000 + 16000;
+
+const createSupervisor = (
+  keepTryingAfterManualFailure?: (config: EngineConnectConfig) => Promise<boolean>,
+) => {
   let status: EngineStatusT = "disconnected";
   const events: string[] = [];
   const reconnectInfos: Array<EngineReconnectInfoT | null> = [];
@@ -36,11 +42,13 @@ const createSupervisor = () => {
     driver,
     getStatus: () => status,
     onReconnectStateChange: (info) => reconnectInfos.push(info),
+    keepTryingAfterManualFailure,
     createScheduler: (kind) =>
       new ReconnectScheduler({
-        baseMs: kind === "startup" ? 1000 : RECONNECT_BASE_DELAY_MS,
-        maxMs: 30_000,
+        baseMs: kind === "probe" ? PROBE_INTERVAL_MS : RECONNECT_BASE_DELAY_MS,
+        maxMs: kind === "probe" ? PROBE_INTERVAL_MS : 30_000,
         jitterRatio: 0,
+        maxAttempts: kind === "probe" ? undefined : ACTIVE_RETRY_ATTEMPTS,
         setTimeoutFn: setTimeout,
         clearTimeoutFn: clearTimeout,
         now: () => Date.now(),
@@ -135,27 +143,164 @@ describe("EngineConnectionSupervisor", () => {
     expect(driver.open).toHaveBeenCalledTimes(1);
   });
 
-  it("startup gives up after STARTUP_MAX_ATTEMPTS and closes silently", async () => {
-    const { supervisor, driver } = createSupervisor();
+  it("a startup connect never gives up: active retries, then a probe every PROBE_INTERVAL_MS", async () => {
+    const { supervisor, driver, reconnectInfos } = createSupervisor();
     driver.open.mockRejectedValue(new Error("no switcher"));
 
     await supervisor.connect(config, "startup");
-    for (let i = 0; i < STARTUP_MAX_ATTEMPTS; i += 1) {
-      await jest.advanceTimersByTimeAsync(1000 * 2 ** i);
-    }
+    await jest.advanceTimersByTimeAsync(ACTIVE_PHASE_MS);
 
-    expect(driver.open).toHaveBeenCalledTimes(STARTUP_MAX_ATTEMPTS);
-    expect(driver.close).toHaveBeenCalledTimes(1);
+    // The immediate attempt plus the active retries.
+    expect(driver.open).toHaveBeenCalledTimes(1 + ACTIVE_RETRY_ATTEMPTS);
+    expect(driver.open.mock.calls.map(([, mode]) => mode)).toEqual([
+      "retry",
+      "retry",
+      "retry",
+      "retry",
+      "retry",
+      "retry",
+    ]);
+    expect(driver.close).not.toHaveBeenCalled();
+    expect(supervisor.isSupervising()).toBe(true);
+    expect(reconnectInfos.at(-1)).toMatchObject({
+      attempt: ACTIVE_RETRY_ATTEMPTS + 1,
+      lastError: "no switcher",
+      probing: true,
+    });
+
+    await jest.advanceTimersByTimeAsync(PROBE_INTERVAL_MS * 3);
+
+    expect(driver.open).toHaveBeenCalledTimes(1 + ACTIVE_RETRY_ATTEMPTS + 3);
+    expect(driver.open.mock.calls.at(-1)?.[1]).toBe("probe");
+    expect(reconnectInfos.at(-1)).toMatchObject({ probing: true });
   });
 
-  it("startup failure opens exactly STARTUP_MAX_ATTEMPTS times", async () => {
-    const { supervisor, driver } = createSupervisor();
+  it("reports the active phase as not probing", async () => {
+    const { supervisor, driver, reconnectInfos } = createSupervisor();
     driver.open.mockRejectedValue(new Error("no switcher"));
 
     await supervisor.connect(config, "startup");
-    await jest.advanceTimersByTimeAsync(60_000);
 
-    expect(driver.open).toHaveBeenCalledTimes(STARTUP_MAX_ATTEMPTS);
+    expect(reconnectInfos.at(-1)).toMatchObject({ attempt: 1, probing: false });
+  });
+
+  it("a probe that comes up ends the recovery", async () => {
+    const { supervisor, driver, reconnectInfos } = createSupervisor();
+    driver.open.mockRejectedValue(new Error("no switcher"));
+    await supervisor.connect(config, "startup");
+    await jest.advanceTimersByTimeAsync(ACTIVE_PHASE_MS);
+
+    driver.open.mockResolvedValue(undefined);
+    await jest.advanceTimersByTimeAsync(PROBE_INTERVAL_MS);
+    const opens = driver.open.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(PROBE_INTERVAL_MS * 3);
+
+    expect(reconnectInfos.at(-1)).toBeNull();
+    expect(driver.open).toHaveBeenCalledTimes(opens);
+  });
+
+  it("a drop after a recovery starts with the active phase again", async () => {
+    const { supervisor, driver, reconnectInfos } = createSupervisor();
+    driver.open.mockRejectedValue(new Error("no switcher"));
+    await supervisor.connect(config, "startup");
+    await jest.advanceTimersByTimeAsync(ACTIVE_PHASE_MS);
+    driver.open.mockResolvedValue(undefined);
+    await jest.advanceTimersByTimeAsync(PROBE_INTERVAL_MS);
+
+    supervisor.handleSessionStatus("connected", "disconnected");
+
+    expect(reconnectInfos.at(-1)).toMatchObject({ attempt: 1, probing: false });
+  });
+
+  it("a session reconnect probes after its active retries", async () => {
+    const { supervisor, driver, reconnectInfos } = createSupervisor();
+    await supervisor.connect(config, "manual");
+    driver.open.mockRejectedValue(new Error("gone"));
+
+    supervisor.handleSessionStatus("connected", "error");
+    await jest.advanceTimersByTimeAsync(ACTIVE_PHASE_MS);
+
+    expect(driver.open).toHaveBeenCalledTimes(1 + ACTIVE_RETRY_ATTEMPTS);
+    expect(reconnectInfos.at(-1)).toMatchObject({ probing: true, lastError: "gone" });
+    expect(driver.close).not.toHaveBeenCalled();
+  });
+
+  it("a failed manual connect to an unknown engine is not retried and not supervised", async () => {
+    const { supervisor, driver } = createSupervisor(async () => false);
+    driver.open.mockRejectedValue(new Error("typo"));
+
+    await expect(supervisor.connect(config, "manual")).rejects.toThrow("typo");
+    await jest.advanceTimersByTimeAsync(120_000);
+
+    expect(driver.open).toHaveBeenCalledTimes(1);
+    expect(supervisor.isSupervising()).toBe(false);
+  });
+
+  it("a failed manual connect without a rule for it is not retried", async () => {
+    const { supervisor, driver } = createSupervisor();
+    driver.open.mockRejectedValue(new Error("typo"));
+
+    await expect(supervisor.connect(config, "manual")).rejects.toThrow("typo");
+    await jest.advanceTimersByTimeAsync(120_000);
+
+    expect(driver.open).toHaveBeenCalledTimes(1);
+    expect(supervisor.isSupervising()).toBe(false);
+  });
+
+  it("a failed manual connect to the known engine is retried and still rejects", async () => {
+    const { supervisor, driver, reconnectInfos } = createSupervisor(async () => true);
+    driver.open
+      .mockRejectedValueOnce(new Error("switched off"))
+      .mockResolvedValueOnce(undefined);
+
+    await expect(supervisor.connect(config, "manual")).rejects.toThrow("switched off");
+
+    expect(supervisor.isSupervising()).toBe(true);
+    expect(reconnectInfos.at(-1)).toMatchObject({
+      attempt: 1,
+      lastError: "switched off",
+      probing: false,
+    });
+
+    await jest.advanceTimersByTimeAsync(1000);
+
+    expect(driver.open).toHaveBeenCalledTimes(2);
+    expect(driver.open.mock.calls[1]?.[1]).toBe("retry");
+    expect(reconnectInfos.at(-1)).toBeNull();
+  });
+
+  it("rejects with the connect error when the rule for a manual failure throws", async () => {
+    const { supervisor, driver } = createSupervisor(async () => {
+      throw new Error("disk gone");
+    });
+    driver.open.mockRejectedValue(new Error("switched off"));
+
+    await expect(supervisor.connect(config, "manual")).rejects.toThrow("switched off");
+
+    expect(supervisor.isSupervising()).toBe(false);
+  });
+
+  it("a disconnect while the rule for a manual failure is pending wins", async () => {
+    let answer: (keep: boolean) => void = () => {};
+    const { supervisor, driver } = createSupervisor(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    driver.open.mockRejectedValue(new Error("switched off"));
+    const connecting = supervisor.connect(config, "manual").catch(() => undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await supervisor.disconnect();
+    answer(true);
+    await connecting;
+    await jest.advanceTimersByTimeAsync(120_000);
+
+    expect(driver.open).toHaveBeenCalledTimes(1);
+    expect(supervisor.isSupervising()).toBe(false);
   });
 
   it("a manual connect during an in-flight startup attempt invalidates it", async () => {

@@ -704,7 +704,9 @@ describe("server", () => {
         "Received SIGTERM, shutting down gracefully..."
       );
       expect(mockEngineBeginShutdown).toHaveBeenCalled();
-      expect(mockEngineDisconnect).toHaveBeenCalled();
+      // A shutdown is not the operator's disconnect: the engine must be
+      // restored after the next start.
+      expect(mockEngineDisconnect).toHaveBeenCalledWith("shutdown");
       expect(mockRelayDisconnect).toHaveBeenCalled();
       expect(order).toEqual([
         "engine.beginShutdown",

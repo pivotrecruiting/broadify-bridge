@@ -56,7 +56,7 @@ Protocol-Typen: `BridgeModeT`, `ModeActivationRestoreTargetT`,
 ## Was je Modus wiederhergestellt wird
 | Modus | Engine-Auto-Connect | Persistierte Graphics-Output-Config | `restored` |
 | --- | --- | --- | --- |
-| `studio` | ja (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, 5 Versuche) | ja (`graphicsManager.applyPersistedOutput()`) | `["engine_autoconnect", "graphics_output"]` |
+| `studio` | ja (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, danach ohne Ende: aktive Versuche, dann stilles Prüfen alle 30 s; nicht nach einem Trennen durch den Anwender) | ja (`graphicsManager.applyPersistedOutput()`) | `["engine_autoconnect", "graphics_output"]` |
 | `conference` (nur noch von älteren Web-Apps gesendet) | ja | ja | `["engine_autoconnect", "graphics_output"]` |
 | `meeting` | nein | nein | `[]` |
 

@@ -1,85 +1,89 @@
-# Task: Honest engine status while the bridge reconnects (`fix/engine-reconnect-honest-status`)
+# Task: The engine supervisor never gives up, and remembers a disconnect (`fix/engine-never-give-up`)
 
 ## Raw request
-Audit of the device connections, 2026-12-11, findings C2, C3 and C4. The engine connection feels unstable
-although the device is fine, because the status the bridge reports jumps while its own supervisor is working:
+Audit of the device connections, 2026-12-11, findings B1, B2 and A9:
 
-- C2: after a drop the state is reset to `disconnected` although the next attempt is already scheduled.
-- C3: every failed background attempt sets `error` and publishes `engine_error`, against the documented
-  contract ("auto-reconnect failures stay on connecting"). The existing test did not see it, because its fake
-  adapter threw without reporting an error state first, unlike the real adapters.
-- C4: a manual disconnect during a connect that is still in flight is overwritten up to 10 s later by that
-  attempt's failure.
+- B1: the startup restore makes five attempts (about 70 s) and then gives up for the rest of the bridge run.
+  A switcher that is switched on later is never found.
+- B2: a manual connect that fails is never retried, not even to the engine that worked yesterday.
+- A9: a disconnect by the operator is not remembered. The persisted choice stays, and the next
+  `mode_activate` connects the engine again.
 
 Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `fix/engine-reconnect-honest-status`, stacked on
-  `feature/connection-stats`
+- Worktree / branch: worktree `connection-stats`, `fix/engine-never-give-up`, stacked on
+  `fix/engine-reconnect-honest-status`
 - Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: `apps/bridge/src/services/engine-adapter.ts`, `apps/bridge/src/services/engine`
-  (supervisor, state store), `apps/bridge/src/services/mode` (comment only), docs.
+- Zones touched: `apps/bridge/src/services/engine` (supervisor, connection store),
+  `apps/bridge/src/services/engine-adapter.ts`, `apps/bridge/src/services/engine-types.ts`,
+  `apps/bridge/src/server.ts` (one argument), docs.
 - Not touched: adapters, native helpers, SDKs, the relay, the protocol package, the web app.
 
+## A constraint found on the way
+The web app disables its engine controls while the engine is `connecting`: the form, the footer "Connect" and
+the "Disconnect" button (`connection-button.tsx`: `disconnectOnly ? !isConnected || isLoading`). "Retry for
+ever and report connecting" would therefore lock the operator out whenever the engine is gone for good
+(another venue). The design below does not depend on a web app change.
+
 ## Plan
-1. Tests first, with an adapter that reports `error` before its connect rejects (the existing
-   `createFailingRestoreAdapters`): a reconnected drop, a failing startup restore, a disconnect during a connect.
-   They have to fail on the old code.
-2. Supervisor: the driver gets `release()` (close the adapter, keep the state) next to `close()` (end the
-   session, reset the state). A drop and the take-over after the self-heal grace release; a disconnect and a
-   give-up close. `isSupervising()` says whether a loss is reconnected.
-3. Service: `reportedStatus()` maps what the adapter says to what the bridge reports. While the supervisor
-   owns the recovery (a background attempt, or a session that came up), a loss or a failed attempt is
-   `connecting`, with the reason in `error` / `reconnect.lastError`. The first retry after a drop keeps the
-   reason of the drop.
-4. Service: a failure of a session that a disconnect or a newer connect took away writes no state and counts
-   as no failed attempt.
-5. The gate "publish restore errors only in a Studio mode" (`startupRestoreActive`, `isStudioRestoreActive`
-   dependency) goes: background attempts no longer produce an error state at all.
-6. State store: `connectedSince` is cleared whenever the status is not `connected`.
-7. Docs: `engine-connection-lifecycle.md`, `mode-activation.md`, `relay-protocol.md`.
+1. Tests first for: a restore that connects when the engine appears after the old give-up point; a reconnect
+   after a drop that does not stay on `connecting` for ever; a manual failure to the known engine that is
+   retried; a disconnect that is remembered. They have to fail on the old code.
+2. Supervisor: one recovery for the startup restore, a drop and a retried manual failure, in two phases.
+   Active: `ACTIVE_RETRY_ATTEMPTS` (5) retries with the existing backoff, reported as `connecting`. Probing:
+   one quiet attempt every `PROBE_INTERVAL_MS` (30 s) without an end, reported as `disconnected` with
+   `reconnect.probing: true`. No give-up. The driver's `open` takes the mode (`manual`, `retry`, `probe`).
+   The two schedulers `startup` / `session` become `retry` / `probe`.
+3. Service: a probe is quiet (no state change, no adapter state applied until it comes up). Entering the
+   probing phase reports `disconnected` and clears the macro list. `startPersistedAutoConnect()` does nothing
+   while the supervisor is supervising.
+4. Manual failure: retried only for the persisted choice (`keepTryingAfterManualFailure`); a config that
+   never worked ends the desired config. A failing lookup never replaces the connect error.
+5. Connection store: `markDisconnected()` adds `desired: false`; `load()` returns only a desired choice;
+   `loadChoice()` returns it either way. `disconnect()` takes the reason; the shutdown passes `shutdown` and
+   is not remembered.
+6. Docs: `engine-connection-lifecycle.md`, `mode-activation.md`.
 
 ## Acceptance criteria
-1. After a drop of a connected engine with a desired config, no `engine_status` with `disconnected` or `error`
-   is published until the engine is connected again or the operator disconnects; the state is `connecting`
-   with the reason of the drop, then with `reconnect`.
-2. A failed background attempt (startup restore or session reconnect) with an adapter that reports `error`
-   first leaves the state on `connecting` with `reconnect.lastError`, publishes no `engine_error` and
-   broadcasts no `engine.error`, whatever mode is active.
-3. A manual connect that fails still reports `error`, publishes `engine_error` with the adapter's code and
-   broadcasts `engine.error`.
-4. A manual disconnect during an in-flight connect leaves `disconnected` without an error when that attempt
-   fails later, and the attempt counts as no failed attempt.
-5. The three new tests fail without the production change (seen: 3 failed) and pass with it.
-6. All bridge tests pass.
+1. A startup restore whose engine is unreachable makes its attempts, then reports `disconnected` with
+   `reconnect.probing: true`, keeps probing every 30 s and connects when the engine is reachable.
+2. A failed probe publishes no `engine_status` with `connecting` or `error` and no `engine_error`.
+3. A reconnect after a drop follows the same two phases; the macro list is empty once it probes.
+4. A second `startPersistedAutoConnect()` while the supervisor probes starts nothing and leaves the status.
+5. A manual connect to another engine replaces the one being probed.
+6. A failed manual connect to the persisted choice rejects with its error and is retried; one to another
+   config is not retried and leaves no desired config; a failing lookup leaves the connect error.
+7. `engine_disconnect` writes `desired: false` and keeps the choice; the next restore does nothing; a manual
+   connect makes the choice desired again; the shutdown disconnect writes nothing. Files without the key
+   behave as before.
+8. A disconnect stops the probing.
+9. All bridge tests pass.
 
 ## Review
 - Round: 1/3
 - Verdict: PASS
 - Must-fix (open): none
 - Notes (non-blocking):
-  - The `engine_connect` command of an attempt that a disconnect took away still returns the attempt's late
-    error to its caller (up to 10 s later for ATEM). Ending it at once needs either a change in every adapter
-    or a race in the central connect path; left out on purpose.
-  - `ModeActivationState.isStudioRestoreActive()` has no reader in production code any more; kept with its
-    tests.
-  - Web app: its "Disconnect" button is disabled while the engine is `connecting`
-    (`connection-button.tsx`, `disconnectOnly ? !isConnected || isLoading`). With a reconnect loop that never
-    ends the operator cannot stop it or enter another device. That exists today after every drop; this branch
-    makes `connecting` steady instead of flickering. The web app must allow a disconnect while connecting
-    before this ships.
-  - Changed tests: two tests of the removed gate are replaced by one that asserts no `engine_error` in any
-    mode; two tests that expected `engine_error` for a drop of a connected engine now expect `connecting`
-    (drop) and a failing manual connect (error code).
-- Handoff to human (if any): the web app point above.
+  - Finding C10 (`get_status.engine.configured` reads the runtime config) is left out: the web app does not
+    read the field.
+  - While an engine is missing, a probe runs every 30 s without an end. For ATEM over USB that starts the
+    native helper each time, for ATEM over IP it is a 10 s connect attempt. Not measured on a device.
+  - After a failed manual connect to the known engine the web app sets `error` from the command result while
+    the bridge already reports `connecting`; the next status event (about 1 s later) corrects it.
+  - The web app shows nothing of `reconnect` yet, so in the probing phase the operator sees `disconnected`
+    without "the bridge keeps trying".
+  - The active phase still disables the web app's engine controls for up to about a minute and a half.
+  - Changed tests: the two "gives up after five attempts" supervisor tests and the service test for the
+    silent give-up are replaced by tests of the two phases.
+- Handoff to human (if any): none
 
 ## Verification
-- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 207 suites, 2994 tests passed
+- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 207 suites, 3018 tests passed
 - [x] Lint / type-check pass: `npx eslint` on the changed `.ts` files: clean; `npx tsc -p tsconfig.build.json
   --noEmit` in `apps/bridge`: no errors
 - [ ] Browser-verified (if UI-affecting): not run; the web app is not part of this branch
-- [x] Bug reproduced before the fix, gone after: the three new tests failed on the old production code
-  (the startup restore published `connecting, error, connecting, connecting, error, ...`), and pass now
-- Not run: no bridge started, no device opened. The status sequence is proven against the fake adapter that
-  behaves like the real ones, not against an ATEM, vMix or TriCaster.
+- [x] Bug reproduced before the fix, gone after: four new tests failed on the old production code and pass
+  now (the fifth, "never worked", is a guard that holds before and after)
+- Not run: no bridge started, no device opened.

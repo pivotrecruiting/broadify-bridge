@@ -3,30 +3,47 @@ import type { EngineReconnectInfoT, EngineStatusT } from "../engine-types.js";
 import { ReconnectScheduler } from "../shared/backoff.js";
 
 export const STARTUP_AUTO_CONNECT_DELAY_MS = 3000;
-export const STARTUP_MAX_ATTEMPTS = 5;
+/** Scheduled retries of the active phase; after them the supervisor probes. */
+export const ACTIVE_RETRY_ATTEMPTS = 5;
 export const RECONNECT_BASE_DELAY_MS = 1000;
 export const RECONNECT_MAX_DELAY_MS = 30_000;
 export const RECONNECT_JITTER_RATIO = 0.2;
+/** Distance of two quiet probes once the active retries are used up. */
+export const PROBE_INTERVAL_MS = 30_000;
 export const SELF_HEAL_GRACE_MS = 30_000;
 
 type EngineConnectOriginT = "manual" | "startup";
-type SchedulerKindT = "startup" | "session";
+/**
+ * How the driver opens a session:
+ * - `manual`: the operator asked; a failure is theirs to see.
+ * - `retry`: an attempt of the active phase; the engine is "connecting".
+ * - `probe`: a quiet attempt of the probing phase; nothing changes unless it
+ *   comes up.
+ */
+export type EngineOpenModeT = "manual" | "retry" | "probe";
+type SchedulerKindT = "retry" | "probe";
 type TimerT = ReturnType<typeof setTimeout>;
 
 type EngineConnectionSupervisorDepsT = {
   driver: {
-    open(config: EngineConnectConfig, origin?: EngineConnectOriginT): Promise<void>;
+    open(config: EngineConnectConfig, mode?: EngineOpenModeT): Promise<void>;
     /** End the session for good: close the adapter and reset the state. */
     close(): Promise<void>;
     /**
      * Close the adapter of a session the supervisor reconnects. The reported
-     * state stays as it is: between two attempts the engine is connecting,
-     * not disconnected.
+     * state stays as it is: what the engine is between two attempts follows
+     * from the phase (`onReconnectStateChange`), not from closing an adapter.
      */
     release(): Promise<void>;
   };
   getStatus: () => EngineStatusT;
   onReconnectStateChange: (info: EngineReconnectInfoT | null) => void;
+  /**
+   * Whether a manual connect that failed is retried in the background: true
+   * for the engine that worked before (it is probably just off), false for a
+   * config that never worked (it may be a typo). Without it nothing is retried.
+   */
+  keepTryingAfterManualFailure?: (config: EngineConnectConfig) => Promise<boolean>;
   createScheduler?: (kind: SchedulerKindT) => ReconnectScheduler;
   logger?: {
     debug?: (message: string) => void;
@@ -40,20 +57,36 @@ type EngineConnectionSupervisorDepsT = {
   random?: () => number;
 };
 
+/**
+ * Keeps the engine the operator asked for connected.
+ *
+ * A desired config exists from a connect until a disconnect or the shutdown.
+ * While it exists the supervisor never gives up: a lost session and a failed
+ * background attempt are retried in two phases.
+ *
+ * - Active: `ACTIVE_RETRY_ATTEMPTS` retries with exponential backoff. The
+ *   engine is reported as connecting.
+ * - Probing: one quiet attempt every `PROBE_INTERVAL_MS`, without an end. The
+ *   engine is reported as disconnected, so the operator is free to connect
+ *   something else, and it comes back by itself once it is reachable.
+ */
 export class EngineConnectionSupervisor {
   private desired: EngineConnectConfig | null = null;
   private shutdownRequested = false;
   private generation = 0;
-  private readonly sessionScheduler: ReconnectScheduler;
-  private readonly startupScheduler: ReconnectScheduler;
+  private readonly retryScheduler: ReconnectScheduler;
+  private readonly probeScheduler: ReconnectScheduler;
   private selfHealTimer: TimerT | null = null;
   private readonly deps: Required<
     Omit<
       EngineConnectionSupervisorDepsT,
-      "logger" | "createScheduler" | "random"
+      "logger" | "createScheduler" | "random" | "keepTryingAfterManualFailure"
     >
   > &
-    Pick<EngineConnectionSupervisorDepsT, "logger" | "random">;
+    Pick<
+      EngineConnectionSupervisorDepsT,
+      "logger" | "random" | "keepTryingAfterManualFailure"
+    >;
 
   constructor(deps: EngineConnectionSupervisorDepsT) {
     this.deps = {
@@ -62,27 +95,28 @@ export class EngineConnectionSupervisor {
       clearTimeoutFn: clearTimeout,
       ...deps,
     };
-    this.sessionScheduler =
-      deps.createScheduler?.("session") ??
+    const timing = {
+      setTimeoutFn: this.deps.setTimeoutFn,
+      clearTimeoutFn: this.deps.clearTimeoutFn,
+      now: this.deps.now,
+      random: deps.random,
+    };
+    this.retryScheduler =
+      deps.createScheduler?.("retry") ??
       new ReconnectScheduler({
         baseMs: RECONNECT_BASE_DELAY_MS,
         maxMs: RECONNECT_MAX_DELAY_MS,
         jitterRatio: RECONNECT_JITTER_RATIO,
-        setTimeoutFn: this.deps.setTimeoutFn ?? setTimeout,
-        clearTimeoutFn: this.deps.clearTimeoutFn ?? clearTimeout,
-        now: this.deps.now,
-        random: deps.random,
+        maxAttempts: ACTIVE_RETRY_ATTEMPTS,
+        ...timing,
       });
-    this.startupScheduler =
-      deps.createScheduler?.("startup") ??
+    this.probeScheduler =
+      deps.createScheduler?.("probe") ??
       new ReconnectScheduler({
-        baseMs: RECONNECT_BASE_DELAY_MS,
-        maxMs: RECONNECT_MAX_DELAY_MS,
-        jitterRatio: 0,
-        setTimeoutFn: this.deps.setTimeoutFn ?? setTimeout,
-        clearTimeoutFn: this.deps.clearTimeoutFn ?? clearTimeout,
-        now: this.deps.now,
-        random: deps.random,
+        baseMs: PROBE_INTERVAL_MS,
+        maxMs: PROBE_INTERVAL_MS,
+        jitterRatio: RECONNECT_JITTER_RATIO,
+        ...timing,
       });
   }
 
@@ -94,20 +128,25 @@ export class EngineConnectionSupervisor {
     const generation = this.generation;
     this.shutdownRequested = false;
     this.desired = config;
-    this.clearSelfHealTimer();
-    if (origin === "manual") {
-      this.cancelPending();
-      await this.deps.driver.open(config, origin);
-      if (generation !== this.generation) {
-        return;
-      }
-      this.sessionScheduler.reset();
-      this.deps.onReconnectStateChange(null);
+    this.cancelPending();
+    this.resetSchedulers();
+    if (origin !== "manual") {
+      await this.runAttempt(generation, "retry");
       return;
     }
 
-    this.startupScheduler.reset();
-    await this.runStartupAttempt(generation);
+    try {
+      await this.deps.driver.open(config, "manual");
+    } catch (error) {
+      if (generation === this.generation) {
+        await this.handleManualFailure(config, generation, error);
+      }
+      throw error;
+    }
+    if (generation !== this.generation) {
+      return;
+    }
+    this.deps.onReconnectStateChange(null);
   }
 
   async disconnect(): Promise<void> {
@@ -133,8 +172,8 @@ export class EngineConnectionSupervisor {
   }
 
   cancelPending(): void {
-    this.sessionScheduler.cancel();
-    this.startupScheduler.cancel();
+    this.retryScheduler.cancel();
+    this.probeScheduler.cancel();
     this.clearSelfHealTimer();
     this.deps.onReconnectStateChange(null);
   }
@@ -155,94 +194,101 @@ export class EngineConnectionSupervisor {
       prev === "connected" &&
       (next === "disconnected" || next === "error")
     ) {
-      this.sessionScheduler.cancel();
-      void this.deps.driver.release();
-      this.scheduleSessionReconnect(this.generation);
+      this.beginRecovery(this.generation);
     }
   }
 
-  private async runStartupAttempt(generation: number): Promise<void> {
-    const config = this.desired;
-    if (!config || this.shutdownRequested || generation !== this.generation) {
+  /**
+   * A manual connect failed. The engine that worked before is retried like a
+   * lost session; anything else is not desired any more.
+   */
+  private async handleManualFailure(
+    config: EngineConnectConfig,
+    generation: number,
+    error: unknown
+  ): Promise<void> {
+    // The answer may come from disk: whatever goes wrong there, the caller
+    // gets the error of its connect, not of this lookup.
+    const keepTrying = await Promise.resolve()
+      .then(() => this.deps.keepTryingAfterManualFailure?.(config) ?? false)
+      .catch(() => false);
+    if (generation !== this.generation || this.shutdownRequested) {
       return;
     }
-    try {
-      await this.deps.driver.open(config, "startup");
-      if (generation !== this.generation) {
-        return;
-      }
-      this.startupScheduler.reset();
-      this.deps.onReconnectStateChange(null);
-    } catch (error) {
-      if (generation !== this.generation || !this.desired) {
-        return;
-      }
-      if (this.startupScheduler.attempt >= STARTUP_MAX_ATTEMPTS - 1) {
-        this.deps.logger?.info?.("[Engine] Startup auto-connect gave up");
-        this.desired = null;
-        await this.deps.driver.close();
-        this.deps.onReconnectStateChange(null);
-        return;
-      }
-      const scheduled = this.startupScheduler.schedule(() =>
-        this.runStartupAttempt(generation)
-      );
-      if (!scheduled) {
-        this.deps.logger?.info?.("[Engine] Startup auto-connect gave up");
-        this.desired = null;
-        await this.deps.driver.close();
-        this.deps.onReconnectStateChange(null);
-        return;
-      }
-      this.deps.onReconnectStateChange({
-        attempt: this.startupScheduler.attempt,
-        nextRetryAt: this.startupScheduler.getNextRetryAt(),
-        lastError: this.errorMessage(error),
-      });
+    if (!keepTrying) {
+      this.desired = null;
+      return;
     }
+    this.scheduleNext(generation, this.errorMessage(error));
   }
 
-  private async startSessionReconnect(generation: number): Promise<void> {
-    this.sessionScheduler.cancel();
+  /** A working session is lost: release it and start the two phases anew. */
+  private beginRecovery(generation: number): void {
+    this.retryScheduler.cancel();
+    this.probeScheduler.cancel();
+    this.clearSelfHealTimer();
     void this.deps.driver.release();
     if (!this.desired || this.shutdownRequested || generation !== this.generation) {
       return;
     }
-    this.scheduleSessionReconnect(generation);
+    this.resetSchedulers();
+    this.scheduleNext(generation);
   }
 
-  private scheduleSessionReconnect(generation: number, lastError?: string): void {
-    const scheduled = this.sessionScheduler.schedule(() =>
-      this.runSessionReconnectAttempt(generation)
-    );
-    if (!scheduled) {
-      return;
-    }
-    this.deps.onReconnectStateChange({
-      attempt: this.sessionScheduler.attempt,
-      nextRetryAt: this.sessionScheduler.getNextRetryAt(),
-      lastError,
-    });
-  }
-
-  private async runSessionReconnectAttempt(generation: number): Promise<void> {
+  private async runAttempt(
+    generation: number,
+    mode: "retry" | "probe"
+  ): Promise<void> {
     const config = this.desired;
     if (!config || this.shutdownRequested || generation !== this.generation) {
       return;
     }
     try {
-      await this.deps.driver.open(config, "startup");
+      await this.deps.driver.open(config, mode);
       if (generation !== this.generation) {
         return;
       }
-      this.sessionScheduler.reset();
+      this.resetSchedulers();
       this.deps.onReconnectStateChange(null);
     } catch (error) {
-      if (!this.desired || generation !== this.generation) {
+      if (!this.desired || this.shutdownRequested || generation !== this.generation) {
         return;
       }
-      this.scheduleSessionReconnect(generation, this.errorMessage(error));
+      this.scheduleNext(generation, this.errorMessage(error));
     }
+  }
+
+  /**
+   * Schedule the next attempt: an active retry while there are any left,
+   * otherwise a quiet probe.
+   */
+  private scheduleNext(generation: number, lastError?: string): void {
+    const wasProbing = this.probeScheduler.attempt > 0;
+    const retrying = this.retryScheduler.schedule(() =>
+      this.runAttempt(generation, "retry")
+    );
+    if (!retrying) {
+      this.probeScheduler.schedule(() => this.runAttempt(generation, "probe"));
+      if (!wasProbing) {
+        this.deps.logger?.info?.(
+          `[Engine] Active retries used up; probing every ${Math.round(
+            PROBE_INTERVAL_MS / 1000
+          )} s until the engine is back`
+        );
+      }
+    }
+    const scheduler = retrying ? this.retryScheduler : this.probeScheduler;
+    this.deps.onReconnectStateChange({
+      attempt: this.retryScheduler.attempt + this.probeScheduler.attempt,
+      nextRetryAt: scheduler.getNextRetryAt(),
+      lastError,
+      probing: !retrying,
+    });
+  }
+
+  private resetSchedulers(): void {
+    this.retryScheduler.reset();
+    this.probeScheduler.reset();
   }
 
   private armSelfHealGrace(generation: number): void {
@@ -252,7 +298,7 @@ export class EngineConnectionSupervisor {
       if (this.deps.getStatus() === "connected") {
         return;
       }
-      void this.startSessionReconnect(generation);
+      this.beginRecovery(generation);
     }, SELF_HEAL_GRACE_MS);
     this.selfHealTimer.unref?.();
   }

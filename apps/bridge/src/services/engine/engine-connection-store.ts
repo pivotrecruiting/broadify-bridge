@@ -26,6 +26,11 @@ const CONNECTION_FILE = "engine-connection.json";
  * it stays until the operator actively connects differently. The bridge uses
  * it to reconnect on startup, so a USB switcher is back without anyone having
  * to flip the webapp from network to USB after every restart.
+ *
+ * Whether the choice should be connected is a second fact: a disconnect by
+ * the operator adds `desired: false` to the file. The choice stays (`loadChoice`),
+ * but the bridge does not restore it (`load`) until the operator connects
+ * again. A file without the key is desired; older bridges ignore the key.
  */
 export class EngineConnectionStore {
   private filePath: string | null = null;
@@ -59,16 +64,58 @@ export class EngineConnectionStore {
   }
 
   /**
-   * Load the persisted connection, if any.
+   * Remember that the operator disconnected: the choice stays on disk, but
+   * `load` no longer returns it. Does nothing without a persisted choice.
+   */
+  async markDisconnected(): Promise<void> {
+    try {
+      const choice = await this.loadChoice();
+      if (!choice) {
+        return;
+      }
+      const filePath = await this.resolveFilePath();
+      await atomicWriteJson(filePath, {
+        ...toEngineConnectPayload(choice),
+        desired: false,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      getBridgeContext().logger.warn(
+        `[Engine] Failed to persist the disconnect: ${message}`
+      );
+    }
+  }
+
+  /**
+   * Load the connection the bridge should restore.
+   *
+   * @returns Validated config, or null when absent, invalid or disconnected
+   * by the operator.
+   */
+  async load(): Promise<EngineConnectConfig | null> {
+    const persisted = await this.read();
+    return persisted?.desired ? persisted.config : null;
+  }
+
+  /**
+   * Load the operator's last connection choice, whether or not it should be
+   * connected right now.
    *
    * @returns Validated config, or null when absent or invalid.
    */
-  async load(): Promise<EngineConnectConfig | null> {
+  async loadChoice(): Promise<EngineConnectConfig | null> {
+    return (await this.read())?.config ?? null;
+  }
+
+  private async read(): Promise<{
+    config: EngineConnectConfig;
+    desired: boolean;
+  } | null> {
     try {
       const filePath = await this.resolveFilePath();
-      const raw = await fs.readFile(filePath, "utf-8");
+      const raw: unknown = JSON.parse(await fs.readFile(filePath, "utf-8"));
       const parsed = EngineConnectPayloadSchema.safeParse(
-        stripLegacyUsbSentinels(JSON.parse(raw))
+        stripLegacyUsbSentinels(raw)
       );
       if (!parsed.success) {
         getBridgeContext().logger.warn(
@@ -76,7 +123,10 @@ export class EngineConnectionStore {
         );
         return null;
       }
-      return normalizeEngineConnectPayload(parsed.data);
+      return {
+        config: normalizeEngineConnectPayload(parsed.data),
+        desired: (raw as { desired?: unknown }).desired !== false,
+      };
     } catch {
       // Absent file is the normal first-run case.
       return null;

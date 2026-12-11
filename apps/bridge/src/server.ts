@@ -348,7 +348,7 @@ export async function startServer(
       // Stop the Stream Deck USB hot-plug watch.
       stopCommandRouter();
 
-      await withTimeout("engine disconnect", engineAdapter.disconnect(), 7000);
+      await withTimeout("engine disconnect", engineAdapter.disconnect("shutdown"), 7000);
 
       // Disconnect relay client
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

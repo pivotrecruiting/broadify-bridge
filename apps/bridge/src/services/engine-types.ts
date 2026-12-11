@@ -55,6 +55,11 @@ export type EngineReconnectInfoT = {
   attempt: number;
   nextRetryAt: number | null;
   lastError?: string;
+  /**
+   * True once the active retries are used up: the bridge keeps probing
+   * quietly and the engine is reported as disconnected, not as connecting.
+   */
+  probing?: boolean;
 };
 
 /**
