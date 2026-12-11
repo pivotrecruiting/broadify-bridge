@@ -1706,6 +1706,11 @@ class AvFoundationCameraSource final : public CameraSource {
         if (pendingProgramToken_ == token) {
           pendingProgramToken_ = 0;
         }
+        if (!running_ || sessionGeneration_ != generation) {
+          // camera.stop cleared the sticky error; the stop is no camera fault.
+          lastError_ = "The camera was stopped before it delivered a frame.";
+          return false;
+        }
         std::ostringstream message;
         message << "Camera \"" << camera.label
                 << "\" delivered no frame; the program stays on the current camera.";
