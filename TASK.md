@@ -1,83 +1,59 @@
-# Task: The graphics output is a connection the bridge keeps up (`feature/output-connection`)
+# Task: A connection that does not last is retried with a growing wait (`fix/supervisor-flap-backoff`)
 
 ## Raw request
-ADR-0014, stages 4 and 5 for the Studio graphics output (DeckLink / UltraStudio, display), and the product
-owner's goal "as stable and as automatic as Companion". Until now:
-
-- The saved output was applied only when a web app sent `mode_activate`, which depended on a visible tab and
-  on the buttons of the selected session.
-- The recovery made six attempts and then only reacted to "device added". An output whose device was there
-  but held by another application stayed down until the operator configured it again.
-- Every recovery attempt was loud: the status flipped to `configuring` and back to `error`, and each failure
-  published `graphics_error`.
-- Nothing listed the output as a connection.
+ADR-0014: one supervisor for all connection kinds that never gives up. Found while preparing the program source
+for it: the supervisor started its waits from the shortest again after every connect. A device that throws the
+bridge out right after each connect (a mixer whose connection limit is reached, a loose cable), or a helper
+that exits right after each start, was therefore opened again every second (output: every two seconds) without
+an end. Before the supervisor never gave up, the old limits (5 or 6 attempts) had bounded that.
 
 Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `feature/output-connection`, stacked on
-  `fix/output-recovery-keeps-saved-config`
+- Worktree / branch: worktree `connection-stats`, `fix/supervisor-flap-backoff`, stacked on
+  `feature/output-connection`
 - Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: `apps/bridge/src/services/graphics` (supervisor, manager, new connection entry),
-  `apps/bridge/src/services/connections` (supervisor: `adopt`, `recover`; registration), command router
-  (capability), `server.ts`, docs.
-- Not touched: the output adapters, the native helpers, the renderer, the transition service, the validation
-  of ports and formats, the meeting graphics planes (their managers get the same supervisor class, as before,
-  but are not registered as connections and restore nothing at start).
+- Zones touched: `apps/bridge/src/services/connections` (supervisor), `engine-adapter.ts` and
+  `graphics/graphics-output-supervisor.ts` (one option each), ADR-0014.
+- Not touched: adapters, helpers, SDKs, protocol.
 
 ## Plan
-1. `ConnectionSupervisor`: `adopt(config)` (a session opened outside is desired and connected) and
-   `recover(config, error)` (desired, not connected, first attempt after the first wait).
-2. `GraphicsOutputSupervisor` on top of it, with the interface the manager already uses (`start`, `cancel`,
-   `reset`, `getState`) plus `adopt`, `shutdown`, `getConnectionSnapshot`. Backoff 2 s to 60 s without an end;
-   an attempt only while every target port is in the device cache; a device that appears wakes it.
-3. Manager: the supervisor's apply is quiet (no `configuring`, no `graphics_error`; the reason as one status
-   when it changes). A manual configure of an output on a device is adopted. `restoreOutputOnStart()`: the
-   same apply as on `mode_activate` when the device is there; without the device no attempt, no event, and
-   the supervisor waits for it. A saved stub needs no device and is applied right away, so the bridge needs
-   `mode_activate` for nothing any more.
-4. `createGraphicsOutputConnection`: the output in the connection list (read-only).
-5. `startServer()` restores the output; the capability lists `graphics_output`.
+1. `ConnectionSupervisor`: option `stableAfterMs`. The backoff is no longer reset at a connect but when a
+   session ends, and only if that session lasted at least `stableAfterMs`. A session that recovers by itself
+   (`sessionImpaired`) is judged at the moment it was impaired. A new connect, an adopt and a disconnect start
+   fresh as before. Without the option nothing changes.
+2. Mixer: `STABLE_SESSION_MS = 10_000`. Output: `OUTPUT_STABLE_SESSION_MS = 30_000`.
+3. ADR-0014, decision 3.
 
 ## Acceptance criteria
-1. A bridge that starts with a saved output on a device restores it without any command; without the device it
-   publishes nothing and attempts nothing until the device is in the device cache.
-2. After a helper exit the output is brought back; with the device present and the helper failing, attempts go
-   on without an end, publish no `graphics_error`, and the output returns once the helper starts again.
-3. While the device is absent no attempt is made and one `output_recovery_scheduled` is published in total.
-4. A device that appears triggers an attempt at once; a device that is not the target does not.
-5. A manual configure of an output on a device makes it desired; a stub does not; a manual configure and the
-   shutdown end a running recovery.
-6. `mode_activate` after the restore at start starts nothing a second time.
-7. `connections_get` lists `graphics_output` with desired, phase, target ports, attempt, next attempt and the
-   reason; `connection_set_desired` for it answers `connection_not_switchable`.
-8. All bridge tests pass.
+1. Sessions lost 500 ms after each connect are retried after 1, 2, 4, 8, 16, 30, 30 s.
+2. After a session that lasted `stableAfterMs`, the next loss is retried after the shortest wait.
+3. A loss through the grace time counts the session from its connect.
+4. An adopted session and a new connect start fresh.
+5. Without `stableAfterMs` every lost session starts with the shortest wait (unchanged).
+6. Mixer and output behave accordingly through their own services (growing wait, reset after a stable run).
+7. Every existing test of the supervisor, the engine service and the graphics services passes unchanged.
+8. `npm run lint` and the bridge's jest suite pass.
 
 ## Review
 - Round: 1/3
 - Verdict: PASS
 - Must-fix (open): none
 - Notes (non-blocking):
-  - Not seen on a device. Every attempt on a device that is present runs the atomic output transition (renderer
-    session, helper start). How a DeckLink helper behaves when another application holds the device, how long
-    an attempt takes there, and whether the 60 s cadence is right, need the session with the UltraStudio.
-  - Consequence for operators (ADR-0014): whoever configured an output gets it back at every bridge start as
-    soon as the device is connected, also on a day with meetings only, until they reset it once.
-  - The reason `output_recovery_waiting_for_device` of the previous stage is gone again: there is no "attempts
-    used up" any more. `output_recovery_scheduled` now also covers the wait for a device.
-  - The entry is read-only. An output that is "off but remembered" (as the engine has it) would need the last
-    real config to be kept beside a reset; not built.
-  - Changed tests: the supervisor's suite is rewritten for the new behaviour (15 tests); one manager test
-    expects the exit's reason to be handed to the supervisor.
-- Handoff to human (if any): the device session for the output.
+  - The counter of failed attempts (`attempt`) still starts at 0 with every connect; only the wait keeps
+    growing. The legacy engine status ("probing" after five failed attempts) is therefore unchanged.
+  - A link that holds a few seconds and drops again is now retried less often than before (up to 30 s apart).
+    That is the usual rule for flapping connections; it trades a little availability of a broken link for not
+    hammering the device.
+  - Not seen with a device.
+- Handoff to human (if any): none
 
 ## Verification
-- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 210 suites, 3121 tests passed
-- [x] Lint / type-check pass: `npx eslint` on the changed folders and files: clean; `npx tsc -p
-  tsconfig.build.json --noEmit` in `apps/bridge`: no errors
-- [ ] Browser-verified (if UI-affecting): not UI-affecting
-- [x] Bug reproduced before the fix, gone after: with the new manager and the old supervisor expectations, six
-  tests failed for the replaced behaviour (give up after six attempts, loud attempts); the rewritten and new
-  tests pin the new behaviour
+- [x] Tests pass: `npm run test:jest`: 258 suites, 3676 tests passed
+- [x] Lint pass: `npm run lint`: exit code 0. `tsc --noEmit -p apps/bridge` reports nothing in the files of
+  this change; it reports errors in test files this branch does not touch (`module-registry.test.ts` and
+  others), as on dev.
+- [x] New behaviour red before, green after: before the production change the two supervisor tests of the
+  growing wait, the engine test and the output test of the growing wait failed; with the change all pass
 - Not run: no bridge started, no device opened.

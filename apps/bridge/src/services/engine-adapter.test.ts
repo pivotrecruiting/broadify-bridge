@@ -1,4 +1,4 @@
-import { EngineAdapterService } from "./engine-adapter.js";
+import { EngineAdapterService, STABLE_SESSION_MS } from "./engine-adapter.js";
 import { setBridgeContext } from "./bridge-context.js";
 import {
   EngineError,
@@ -360,6 +360,63 @@ describe("EngineAdapterService", () => {
 
       expect(createAdapter).toHaveBeenCalledTimes(2);
       expect(order).toEqual(["adapter1.disconnect", "adapter2.connect"]);
+      expect(service.getStatus()).toBe("connected");
+    });
+
+    it("tries a mixer that drops the bridge right after every connect with a growing wait", async () => {
+      const adapters = [0, 1, 2, 3, 4].map(() => new FakeAdapter());
+      for (const adapter of adapters) {
+        adapter.connectImpl = async () => {
+          adapter.emitState({ status: "connected", type: "atem", transport: "usb", macros: [] });
+        };
+      }
+      const { service } = createServiceWithAdapters([...adapters], {
+        random: () => 0.5,
+      });
+      const waitUntilConnected = async (): Promise<number> => {
+        let waitedMs = 0;
+        while (service.getStatus() !== "connected" && waitedMs < 60_000) {
+          await jest.advanceTimersByTimeAsync(100);
+          waitedMs += 100;
+        }
+        return waitedMs;
+      };
+
+      await service.connect({ type: "atem", transport: "usb", ip: "", port: 0 });
+      // Each session is lost 200 ms after it came up (the mixer's connection
+      // limit, a cable with a loose contact).
+      const waits: number[] = [];
+      for (const adapter of adapters.slice(0, 4)) {
+        await jest.advanceTimersByTimeAsync(200);
+        adapter.emitState({ status: "disconnected", type: "atem", transport: "usb", macros: [] });
+        waits.push(await waitUntilConnected());
+      }
+
+      expect(waits).toEqual([1000, 2000, 4000, 8000]);
+    });
+
+    it("starts with the shortest wait again for a mixer that was connected for a while", async () => {
+      const adapters = [0, 1, 2].map(() => new FakeAdapter());
+      for (const adapter of adapters) {
+        adapter.connectImpl = async () => {
+          adapter.emitState({ status: "connected", type: "atem", transport: "usb", macros: [] });
+        };
+      }
+      const { service } = createServiceWithAdapters([...adapters], {
+        random: () => 0.5,
+      });
+      await service.connect({ type: "atem", transport: "usb", ip: "", port: 0 });
+      await jest.advanceTimersByTimeAsync(200);
+      adapters[0].emitState({ status: "disconnected", type: "atem", transport: "usb", macros: [] });
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(service.getStatus()).toBe("connected");
+
+      await jest.advanceTimersByTimeAsync(STABLE_SESSION_MS);
+      adapters[1].emitState({ status: "disconnected", type: "atem", transport: "usb", macros: [] });
+      await jest.advanceTimersByTimeAsync(999);
+      expect(service.getStatus()).not.toBe("connected");
+      await jest.advanceTimersByTimeAsync(1);
+
       expect(service.getStatus()).toBe("connected");
     });
 

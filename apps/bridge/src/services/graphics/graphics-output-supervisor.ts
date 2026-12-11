@@ -8,6 +8,14 @@ import {
 import type { DeviceCacheChangeT } from "../device-cache.js";
 import type { GraphicsOutputConfigT } from "./graphics-schemas.js";
 
+/**
+ * How long an output has to run before a loss is retried at the shortest
+ * wait again. An output whose helper exits right after every start is
+ * brought back with a growing wait, not every two seconds without an end:
+ * every start touches the device.
+ */
+export const OUTPUT_STABLE_SESSION_MS = 30_000;
+
 export type GraphicsOutputRecoveryReasonT =
   | "init_failed"
   | "helper_exit"
@@ -59,6 +67,8 @@ type GraphicsOutputSupervisorDepsT = {
  *   says nothing. A device that appears wakes the supervisor at once.
  * - While the device is there and the output still fails (held by another
  *   application), the supervisor keeps trying without an end, quietly.
+ * - An output that fails again right after it came up is brought back with a
+ *   growing wait (`OUTPUT_STABLE_SESSION_MS`).
  */
 export class GraphicsOutputSupervisor {
   private readonly supervisor: ConnectionSupervisor<GraphicsOutputConfigT>;
@@ -77,6 +87,7 @@ export class GraphicsOutputSupervisor {
         release: async () => undefined,
       },
       canAttempt: (config) => this.deps.isTargetPresent(config),
+      stableAfterMs: OUTPUT_STABLE_SESSION_MS,
       onChange: (snapshot) => this.publishChange(snapshot),
       onEvent: (event) => {
         if (event.kind === "drop") {

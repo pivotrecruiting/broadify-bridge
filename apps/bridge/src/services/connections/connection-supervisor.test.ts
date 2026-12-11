@@ -15,6 +15,7 @@ type OptionsT = {
   keepTryingAfterManualFailure?: (config: ConfigT) => Promise<boolean>;
   canAttempt?: (config: ConfigT) => boolean | Promise<boolean>;
   selfHealGraceMs?: number;
+  stableAfterMs?: number;
 };
 
 const createSupervisor = (options: OptionsT = {}) => {
@@ -340,6 +341,93 @@ describe("ConnectionSupervisor", () => {
 
       expect(driver.open).toHaveBeenCalledTimes(1);
       expect(driver.release).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a session that does not last", () => {
+    /** Loses the session 500 ms after each connect and waits for the next one. */
+    const flap = async (
+      supervisor: ConnectionSupervisor<ConfigT>,
+      rounds: number
+    ): Promise<number[]> => {
+      const waits: number[] = [];
+      for (let round = 0; round < rounds; round += 1) {
+        await jest.advanceTimersByTimeAsync(500);
+        supervisor.sessionLost(new Error("thrown out"));
+        const wait = (supervisor.getSnapshot().nextAttemptAt ?? 0) - Date.now();
+        waits.push(wait);
+        await jest.advanceTimersByTimeAsync(wait);
+        expect(supervisor.getSnapshot().phase).toBe("connected");
+      }
+      return waits;
+    };
+
+    it("is tried again with a growing wait while each session is lost before it counts as stable", async () => {
+      const { supervisor, driver } = createSupervisor({ stableAfterMs: 10_000 });
+      await supervisor.connect(config, "manual");
+
+      // Every open works and the session is lost 500 ms later: a device that
+      // throws the bridge out again, a helper that crashes at its start.
+      const waits = await flap(supervisor, 7);
+
+      expect(waits).toEqual([1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]);
+      expect(driver.open).toHaveBeenCalledTimes(8);
+    });
+
+    it("starts with the shortest wait again once a session lasted", async () => {
+      const { supervisor } = createSupervisor({ stableAfterMs: 10_000 });
+      await supervisor.connect(config, "manual");
+      expect(await flap(supervisor, 3)).toEqual([1000, 2000, 4000]);
+
+      await jest.advanceTimersByTimeAsync(10_000);
+      supervisor.sessionLost();
+
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "waiting",
+        nextAttemptAt: Date.now() + 1000,
+      });
+    });
+
+    it("counts a session that recovers by itself from its connect, not from its recovery", async () => {
+      const { supervisor } = createSupervisor({
+        stableAfterMs: 10_000,
+        selfHealGraceMs: 5000,
+      });
+      await supervisor.connect(config, "manual");
+      expect(await flap(supervisor, 1)).toEqual([1000]);
+
+      // Lost again after 500 ms, this time through the grace time.
+      await jest.advanceTimersByTimeAsync(500);
+      supervisor.sessionImpaired(new Error("link down"));
+      await jest.advanceTimersByTimeAsync(5000);
+
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "waiting",
+        nextAttemptAt: Date.now() + 2000,
+      });
+    });
+
+    it("an adopted session and a new connect start fresh", async () => {
+      const { supervisor } = createSupervisor({ stableAfterMs: 10_000 });
+      await supervisor.connect(config, "manual");
+      await flap(supervisor, 3);
+
+      supervisor.adopt({ target: "device-b" });
+      await jest.advanceTimersByTimeAsync(500);
+      supervisor.sessionLost();
+
+      expect(supervisor.getSnapshot().nextAttemptAt).toBe(Date.now() + 1000);
+    });
+
+    it("without the rule every lost session starts with the shortest wait", async () => {
+      const { supervisor } = createSupervisor();
+      await supervisor.connect(config, "manual");
+      for (let round = 0; round < 3; round += 1) {
+        await jest.advanceTimersByTimeAsync(500);
+        supervisor.sessionLost();
+        expect(supervisor.getSnapshot().nextAttemptAt).toBe(Date.now() + 1000);
+        await jest.advanceTimersByTimeAsync(1000);
+      }
     });
   });
 

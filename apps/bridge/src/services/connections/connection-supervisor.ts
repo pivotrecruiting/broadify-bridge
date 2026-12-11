@@ -84,6 +84,15 @@ type ConnectionSupervisorDepsT<TConfig> = {
    * alone before the supervisor takes over. Without it there is no grace.
    */
   selfHealGraceMs?: number;
+  /**
+   * How long a session has to last to count as stable. A session that is
+   * lost sooner does not start the waits from the shortest again: a device
+   * that throws the bridge out right after every connect, or a helper that
+   * crashes at its start, is tried with a growing wait instead of at the
+   * shortest one without an end. Without it every lost session starts with
+   * the shortest wait.
+   */
+  stableAfterMs?: number;
   /** Extracts a stable code from a failure, if the kind has one. */
   errorCode?: (error: unknown) => string | null;
   createScheduler?: () => ReconnectScheduler;
@@ -99,8 +108,9 @@ type ConnectionSupervisorDepsT<TConfig> = {
  * A connection is desired from a connect until a disconnect of the operator.
  * While it is desired the supervisor never gives up: after a failed attempt
  * and after a lost session it waits (1 s, doubling, at most 30 s) and tries
- * again, without an end. What should be and what is are separate: `desired`
- * is the one, `phase` the other.
+ * again, without an end. The waits start from the shortest again once a
+ * session lasted (`stableAfterMs`). What should be and what is are separate:
+ * `desired` is the one, `phase` the other.
  *
  * The supervisor knows nothing about devices. The connection kind provides a
  * driver and tells the supervisor when a working session is lost, starts to
@@ -116,6 +126,8 @@ export class ConnectionSupervisor<TConfig> {
   /** Bumped by every connect, disconnect and shutdown; stale work compares against it. */
   private generation = 0;
   private selfHealTimer: TimerT | null = null;
+  /** When the session that works (or just stopped working) came up. */
+  private connectedAt: number | null = null;
   private readonly scheduler: ReconnectScheduler;
   private readonly stats: ConnectionStats;
   private readonly now: () => number;
@@ -276,6 +288,7 @@ export class ConnectionSupervisor<TConfig> {
       return;
     }
     this.noteDrop(error);
+    this.settleBackoffAfterSession();
     this.setPhase("connecting");
     const generation = this.generation;
     this.selfHealTimer = this.setTimeoutFn(() => {
@@ -301,7 +314,24 @@ export class ConnectionSupervisor<TConfig> {
     this.generation += 1;
     this.scheduler.reset();
     this.clearSelfHealTimer();
+    this.connectedAt = null;
     return this.generation;
+  }
+
+  /**
+   * A session just ended. One that lasted starts the waits from the shortest
+   * again; one that did not leaves them where they were.
+   */
+  private settleBackoffAfterSession(): void {
+    const connectedAt = this.connectedAt;
+    this.connectedAt = null;
+    if (connectedAt === null) {
+      return;
+    }
+    const stableAfterMs = this.deps.stableAfterMs ?? 0;
+    if (this.now() - connectedAt >= stableAfterMs) {
+      this.scheduler.reset();
+    }
   }
 
   /**
@@ -336,7 +366,8 @@ export class ConnectionSupervisor<TConfig> {
   /** A working session is lost: release it and start to try again. */
   private beginRecovery(generation: number, error?: unknown): void {
     const selfHealWasPending = this.selfHealTimer !== null;
-    this.scheduler.reset();
+    this.scheduler.cancel();
+    this.settleBackoffAfterSession();
     this.clearSelfHealTimer();
     void this.deps.driver.release();
     if (!this.isSupervising() || generation !== this.generation) {
@@ -412,7 +443,10 @@ export class ConnectionSupervisor<TConfig> {
   }
 
   private markConnected(): void {
-    this.scheduler.reset();
+    // The waits are not started from the shortest here: whether they are is
+    // decided when this session ends, by how long it lasted.
+    this.scheduler.cancel();
+    this.connectedAt = this.now();
     this.attempt = 0;
     this.lastError = null;
     const event = this.stats.observe(true);

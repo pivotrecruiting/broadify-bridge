@@ -32,6 +32,10 @@ davon, ob eine Web-App geöffnet, sichtbar oder mehrfach geöffnet ist.
 3. **Eine Überwachung für alle Verbindungsarten** (`ConnectionSupervisor`). Solange `desired` gilt, gibt sie nie auf:
    Versuche mit wachsendem Abstand bis 30 s, ohne Ende. Sie kennt einen billigen Vorab-Check („ist das Gerät da?“) und
    lässt sich wecken (Gerät angesteckt). Die Verbindungsart liefert nur einen Treiber: öffnen, schließen, „verloren“.
+   Der Abstand beginnt erst wieder beim kürzesten, wenn eine Verbindung eine Mindestzeit gehalten hat
+   (`stableAfterMs`: Mischer 10 s, Ausgang 30 s). Ein Gerät, das die Bridge direkt nach jedem Verbinden wieder
+   hinauswirft, oder ein Hilfsprogramm, das beim Start abstürzt, wird so mit wachsendem Abstand versucht statt im
+   Sekundentakt ohne Ende.
 4. **Hintergrundversuche sind still.** Sie ändern den Zustand der Verbindung, erzeugen aber keine Fehler-Events und
    keine Hinweise. Ein Fehler-Event bleibt dem vorbehalten, was der Anwender selbst ausgelöst hat.
 5. **Die Bridge verbindet beim eigenen Start**, was `desired` ist, ohne Web-App. `mode_activate` bleibt als Befehl für

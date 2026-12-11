@@ -89,6 +89,12 @@ export const STARTUP_AUTO_CONNECT_DELAY_MS = 3000;
  */
 export const SELF_HEAL_GRACE_MS = 30_000;
 /**
+ * How long a session has to last before a loss is retried at the shortest
+ * wait again. A mixer that drops the bridge right after every connect (its
+ * connection limit is reached, a loose cable) is tried with a growing wait.
+ */
+export const STABLE_SESSION_MS = 10_000;
+/**
  * Failed attempts after which the legacy `engine_status` shows a desired
  * engine as disconnected instead of connecting (ADR-0014, decision 7): web
  * apps that do not read the connection state lock their engine controls
@@ -162,6 +168,7 @@ export class EngineAdapterService {
       keepTryingAfterManualFailure: (config) =>
         this.keepTryingAfterManualFailure(config),
       selfHealGraceMs: SELF_HEAL_GRACE_MS,
+      stableAfterMs: STABLE_SESSION_MS,
       errorCode: (error) => getErrorCode(error) ?? null,
       now: this.deps.now,
       setTimeoutFn: this.deps.setTimeoutFn ?? setTimeout,

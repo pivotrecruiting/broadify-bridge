@@ -1,5 +1,8 @@
 import { ReconnectScheduler } from "../shared/backoff.js";
-import { GraphicsOutputSupervisor } from "./graphics-output-supervisor.js";
+import {
+  GraphicsOutputSupervisor,
+  OUTPUT_STABLE_SESSION_MS,
+} from "./graphics-output-supervisor.js";
 import type { GraphicsOutputConfigT } from "./graphics-schemas.js";
 
 const createConfig = (): GraphicsOutputConfigT => ({
@@ -18,7 +21,7 @@ describe("GraphicsOutputSupervisor", () => {
       | ((change: { moduleName: string; added: string[]; removed: string[]; devices: unknown[] }) => void)
       | null = null;
     const deps = {
-      reapply: jest.fn(async () => undefined),
+      reapply: jest.fn(async (): Promise<void> => undefined),
       subscribeDevices: jest.fn((listener) => {
         deviceListener = listener;
         return () => {
@@ -221,6 +224,42 @@ describe("GraphicsOutputSupervisor", () => {
         drops: 1,
         recoveries: 1,
       });
+    });
+
+    it("is brought back with a growing wait when it fails again right after every start", async () => {
+      const { supervisor, deps } = createSupervisor();
+      const config = createConfig();
+      supervisor.adopt(config);
+
+      // The helper exits 50 ms after every start.
+      const waits: number[] = [];
+      for (let round = 0; round < 4; round += 1) {
+        await jest.advanceTimersByTimeAsync(50);
+        supervisor.start({ reason: "helper_exit", config, error: new Error("helper exited") });
+        const wait = (supervisor.getState().nextRetryAt ?? 0) - Date.now();
+        waits.push(wait);
+        await jest.advanceTimersByTimeAsync(wait);
+        expect(supervisor.getConnectionSnapshot().phase).toBe("connected");
+      }
+
+      expect(waits).toEqual([100, 200, 400, 400]);
+      expect(deps.reapply).toHaveBeenCalledTimes(4);
+    });
+
+    it("is brought back at the shortest wait again once it ran for a while", async () => {
+      const { supervisor } = createSupervisor();
+      const config = createConfig();
+      supervisor.adopt(config);
+      for (let round = 0; round < 3; round += 1) {
+        await jest.advanceTimersByTimeAsync(50);
+        supervisor.start({ reason: "helper_exit", config });
+        await jest.advanceTimersByTimeAsync((supervisor.getState().nextRetryAt ?? 0) - Date.now());
+      }
+
+      await jest.advanceTimersByTimeAsync(OUTPUT_STABLE_SESSION_MS);
+      supervisor.start({ reason: "helper_exit", config });
+
+      expect(supervisor.getState().nextRetryAt).toBe(Date.now() + 100);
     });
 
     it("logs the drop and the recovery", async () => {
