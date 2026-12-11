@@ -1,0 +1,572 @@
+import { ReconnectScheduler } from "../shared/backoff.js";
+import {
+  ConnectionSupervisor,
+  RETRY_BASE_DELAY_MS,
+  RETRY_MAX_DELAY_MS,
+  type ConnectionSupervisorEventT,
+  type ConnectionSupervisorSnapshotT,
+} from "./connection-supervisor.js";
+
+type ConfigT = { target: string };
+
+const config: ConfigT = { target: "device-a" };
+
+type OptionsT = {
+  keepTryingAfterManualFailure?: (config: ConfigT) => Promise<boolean>;
+  canAttempt?: (config: ConfigT) => boolean | Promise<boolean>;
+  selfHealGraceMs?: number;
+};
+
+const createSupervisor = (options: OptionsT = {}) => {
+  const calls: string[] = [];
+  const snapshots: ConnectionSupervisorSnapshotT<ConfigT>[] = [];
+  const events: ConnectionSupervisorEventT[] = [];
+  const driver = {
+    open: jest.fn(async (_config: ConfigT, mode: string) => {
+      calls.push(`open:${mode}`);
+    }),
+    close: jest.fn(async () => {
+      calls.push("close");
+    }),
+    release: jest.fn(async () => {
+      calls.push("release");
+    }),
+  };
+  const supervisor = new ConnectionSupervisor<ConfigT>({
+    driver,
+    onChange: (snapshot) => snapshots.push(snapshot),
+    onEvent: (event) => events.push(event),
+    errorCode: (error) =>
+      error instanceof Error && "code" in error
+        ? String((error as Error & { code: unknown }).code)
+        : null,
+    createScheduler: () =>
+      new ReconnectScheduler({
+        baseMs: RETRY_BASE_DELAY_MS,
+        maxMs: RETRY_MAX_DELAY_MS,
+        jitterRatio: 0,
+        setTimeoutFn: setTimeout,
+        clearTimeoutFn: clearTimeout,
+        now: () => Date.now(),
+      }),
+    now: () => Date.now(),
+    setTimeoutFn: setTimeout,
+    clearTimeoutFn: clearTimeout,
+    ...options,
+  });
+  const phases = () => snapshots.map((snapshot) => snapshot.phase);
+  return { supervisor, driver, calls, snapshots, events, phases };
+};
+
+describe("ConnectionSupervisor", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_000_000);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("starts off: nothing desired, nothing scheduled", () => {
+    const { supervisor } = createSupervisor();
+
+    expect(supervisor.getSnapshot()).toMatchObject({
+      desired: false,
+      phase: "off",
+      config: null,
+      attempt: 0,
+      nextAttemptAt: null,
+      lastError: null,
+    });
+    expect(supervisor.isSupervising()).toBe(false);
+  });
+
+  describe("manual connect", () => {
+    it("goes through connecting to connected and is desired", async () => {
+      const { supervisor, phases, calls } = createSupervisor();
+
+      await supervisor.connect(config, "manual");
+
+      expect(calls).toEqual(["open:manual"]);
+      expect(phases()).toEqual(["connecting", "connected"]);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "connected",
+        config,
+        attempt: 0,
+        lastError: null,
+      });
+      expect(supervisor.getSnapshot().stats).toMatchObject({ connects: 1, drops: 0 });
+    });
+
+    it("rejects, is off and keeps the reason when nothing says to keep trying", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValue(Object.assign(new Error("typo"), { code: "DEVICE_UNREACHABLE" }));
+
+      await expect(supervisor.connect(config, "manual")).rejects.toThrow("typo");
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: false,
+        phase: "off",
+        config: null,
+        lastError: { code: "DEVICE_UNREACHABLE", message: "typo" },
+      });
+      expect(supervisor.isSupervising()).toBe(false);
+    });
+
+    it("rejects and keeps trying a target that worked before", async () => {
+      const { supervisor, driver } = createSupervisor({
+        keepTryingAfterManualFailure: async () => true,
+      });
+      driver.open
+        .mockRejectedValueOnce(new Error("switched off"))
+        .mockResolvedValueOnce(undefined);
+
+      await expect(supervisor.connect(config, "manual")).rejects.toThrow("switched off");
+
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 1,
+        nextAttemptAt: Date.now() + 1000,
+        lastError: { message: "switched off" },
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(driver.open.mock.calls.map(([, mode]) => mode)).toEqual(["manual", "background"]);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "connected",
+        attempt: 0,
+        lastError: null,
+      });
+    });
+
+    it("rejects with the connect error when the rule for a failure throws", async () => {
+      const { supervisor, driver } = createSupervisor({
+        keepTryingAfterManualFailure: async () => {
+          throw new Error("disk gone");
+        },
+      });
+      driver.open.mockRejectedValue(new Error("switched off"));
+
+      await expect(supervisor.connect(config, "manual")).rejects.toThrow("switched off");
+
+      expect(supervisor.getSnapshot()).toMatchObject({ desired: false, phase: "off" });
+    });
+
+    it("a disconnect while the rule for a failure is pending wins", async () => {
+      let answer: (keep: boolean) => void = () => {};
+      const { supervisor, driver } = createSupervisor({
+        keepTryingAfterManualFailure: () =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+          }),
+      });
+      driver.open.mockRejectedValue(new Error("switched off"));
+      const connecting = supervisor.connect(config, "manual").catch(() => undefined);
+      await jest.advanceTimersByTimeAsync(0);
+
+      await supervisor.disconnect();
+      answer(true);
+      await connecting;
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: false,
+        phase: "off",
+        lastError: null,
+      });
+    });
+  });
+
+  describe("restore", () => {
+    it("never rejects and never gives up: it waits and tries again without an end", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValue(new Error("no device"));
+
+      await expect(supervisor.connect(config, "restore")).resolves.toBeUndefined();
+      // 1, 2, 4, 8, 16 s, then every 30 s.
+      await jest.advanceTimersByTimeAsync(1000 + 2000 + 4000 + 8000 + 16000);
+      expect(driver.open).toHaveBeenCalledTimes(6);
+
+      await jest.advanceTimersByTimeAsync(30_000 * 10);
+
+      expect(driver.open).toHaveBeenCalledTimes(16);
+      expect(driver.close).not.toHaveBeenCalled();
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 16,
+        lastError: { message: "no device" },
+      });
+    });
+
+    it("reports connecting during an attempt and waiting between attempts", async () => {
+      let fail: (error: Error) => void = () => {};
+      const { supervisor, driver, phases } = createSupervisor();
+      driver.open.mockImplementation(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            fail = reject;
+          }),
+      );
+
+      void supervisor.connect(config, "restore");
+      await jest.advanceTimersByTimeAsync(0);
+      expect(supervisor.getSnapshot()).toMatchObject({ phase: "connecting", nextAttemptAt: null });
+
+      fail(new Error("no device"));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "waiting",
+        attempt: 1,
+        nextAttemptAt: Date.now() + 1000,
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(phases()).toEqual(["connecting", "waiting", "connecting"]);
+    });
+
+    it("connects when the device appears, however late", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValue(new Error("no device"));
+      await supervisor.connect(config, "restore");
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+
+      driver.open.mockResolvedValue(undefined);
+      await jest.advanceTimersByTimeAsync(30_000);
+
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "connected",
+        attempt: 0,
+        lastError: null,
+        nextAttemptAt: null,
+      });
+      const opens = driver.open.mock.calls.length;
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      expect(driver.open).toHaveBeenCalledTimes(opens);
+    });
+  });
+
+  describe("a lost session", () => {
+    it("is released, waits and is opened again", async () => {
+      const { supervisor, calls } = createSupervisor();
+      await supervisor.connect(config, "manual");
+
+      supervisor.sessionLost(new Error("cable pulled"));
+
+      expect(calls).toEqual(["open:manual", "release"]);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 0,
+        nextAttemptAt: Date.now() + 1000,
+        lastError: { message: "cable pulled" },
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(calls).toEqual(["open:manual", "release", "open:background"]);
+      expect(supervisor.getSnapshot()).toMatchObject({ phase: "connected", lastError: null });
+    });
+
+    it("counts the drop and the recovery and reports both", async () => {
+      const { supervisor, driver, events } = createSupervisor();
+      await supervisor.connect(config, "manual");
+      driver.open
+        .mockRejectedValueOnce(new Error("still gone"))
+        .mockResolvedValueOnce(undefined);
+
+      supervisor.sessionLost(new Error("cable pulled"));
+      await jest.advanceTimersByTimeAsync(1000 + 2000);
+
+      expect(events).toEqual([
+        { kind: "drop", error: "cable pulled" },
+        { kind: "recovery", downMs: 3000, failedAttempts: 1 },
+      ]);
+      expect(supervisor.getSnapshot().stats).toMatchObject({
+        connects: 2,
+        drops: 1,
+        recoveries: 1,
+        failedAttempts: 1,
+        lastRecoveryMs: 3000,
+      });
+    });
+
+    it("starts with the shortest wait again after a recovery", async () => {
+      const { supervisor, driver } = createSupervisor();
+      await supervisor.connect(config, "manual");
+      driver.open
+        .mockRejectedValueOnce(new Error("gone"))
+        .mockRejectedValueOnce(new Error("gone"))
+        .mockResolvedValue(undefined);
+      supervisor.sessionLost();
+      await jest.advanceTimersByTimeAsync(1000 + 2000 + 4000);
+      expect(supervisor.getSnapshot().phase).toBe("connected");
+
+      supervisor.sessionLost();
+
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "waiting",
+        attempt: 0,
+        nextAttemptAt: Date.now() + 1000,
+      });
+    });
+
+    it("is ignored when the connection is not connected", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValue(new Error("no device"));
+      await supervisor.connect(config, "restore");
+      const before = supervisor.getSnapshot();
+
+      supervisor.sessionLost(new Error("again"));
+
+      expect(driver.release).not.toHaveBeenCalled();
+      expect(supervisor.getSnapshot()).toEqual(before);
+    });
+
+    it("is not reconnected after a disconnect", async () => {
+      const { supervisor, driver } = createSupervisor();
+      await supervisor.connect(config, "manual");
+      await supervisor.disconnect();
+
+      supervisor.sessionLost();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(driver.release).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a session that recovers by itself", () => {
+    it("is left alone for the grace time and is connected again when it reports back", async () => {
+      const { supervisor, driver, events } = createSupervisor({ selfHealGraceMs: 30_000 });
+      await supervisor.connect(config, "manual");
+
+      supervisor.sessionImpaired(new Error("link lost"));
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "connecting",
+        lastError: { message: "link lost" },
+      });
+
+      await jest.advanceTimersByTimeAsync(5000);
+      supervisor.sessionRestored();
+      await jest.advanceTimersByTimeAsync(60_000);
+
+      expect(driver.release).not.toHaveBeenCalled();
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(supervisor.getSnapshot()).toMatchObject({ phase: "connected", lastError: null });
+      expect(events).toEqual([
+        { kind: "drop", error: "link lost" },
+        { kind: "recovery", downMs: 5000, failedAttempts: 0 },
+      ]);
+    });
+
+    it("is taken over after the grace time, counting one drop", async () => {
+      const { supervisor, calls, events } = createSupervisor({ selfHealGraceMs: 30_000 });
+      await supervisor.connect(config, "manual");
+
+      supervisor.sessionImpaired(new Error("link lost"));
+      await jest.advanceTimersByTimeAsync(29_999);
+      expect(calls).toEqual(["open:manual"]);
+
+      await jest.advanceTimersByTimeAsync(1);
+      expect(calls).toEqual(["open:manual", "release"]);
+      expect(supervisor.getSnapshot().phase).toBe("waiting");
+
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(calls).toEqual(["open:manual", "release", "open:background"]);
+      expect(events.filter((event) => event.kind === "drop")).toHaveLength(1);
+    });
+
+    it("is taken over at once when it reports the loss itself", async () => {
+      const { supervisor, calls, events } = createSupervisor({ selfHealGraceMs: 30_000 });
+      await supervisor.connect(config, "manual");
+      supervisor.sessionImpaired(new Error("link lost"));
+
+      supervisor.sessionLost(new Error("gave up"));
+
+      expect(calls).toEqual(["open:manual", "release"]);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "waiting",
+        lastError: { message: "gave up" },
+      });
+      expect(events.filter((event) => event.kind === "drop")).toHaveLength(1);
+    });
+
+    it("is treated as lost at once without a grace time", async () => {
+      const { supervisor, calls } = createSupervisor();
+      await supervisor.connect(config, "manual");
+
+      supervisor.sessionImpaired();
+
+      expect(calls).toEqual(["open:manual", "release"]);
+      expect(supervisor.getSnapshot().phase).toBe("waiting");
+    });
+  });
+
+  describe("the cheap check before an attempt", () => {
+    it("skips the attempt while it says no, and the connection keeps waiting", async () => {
+      let present = false;
+      const { supervisor, driver } = createSupervisor({ canAttempt: () => present });
+
+      await supervisor.connect(config, "restore");
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+
+      expect(driver.open).not.toHaveBeenCalled();
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 0,
+      });
+
+      present = true;
+      await jest.advanceTimersByTimeAsync(30_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(supervisor.getSnapshot().phase).toBe("connected");
+    });
+
+    it("does not stop the supervisor when it throws: the attempt is made", async () => {
+      const { supervisor, driver } = createSupervisor({
+        canAttempt: () => {
+          throw new Error("device list broken");
+        },
+      });
+
+      await supervisor.connect(config, "restore");
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not asked for a manual connect", async () => {
+      const canAttempt = jest.fn(() => false);
+      const { supervisor, driver } = createSupervisor({ canAttempt });
+
+      await supervisor.connect(config, "manual");
+
+      expect(canAttempt).not.toHaveBeenCalled();
+      expect(driver.open).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("wake", () => {
+    it("tries at once instead of at the scheduled time", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValue(new Error("no device"));
+      await supervisor.connect(config, "restore");
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+      const opens = driver.open.mock.calls.length;
+      driver.open.mockResolvedValue(undefined);
+
+      supervisor.wake();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(driver.open).toHaveBeenCalledTimes(opens + 1);
+      expect(supervisor.getSnapshot().phase).toBe("connected");
+    });
+
+    it("does nothing while connected, connecting or off", async () => {
+      const { supervisor, driver } = createSupervisor();
+      supervisor.wake();
+      await supervisor.connect(config, "manual");
+      supervisor.wake();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("disconnect and shutdown", () => {
+    it("a disconnect ends the desire, stops the retries and closes", async () => {
+      const { supervisor, driver, calls } = createSupervisor();
+      driver.open.mockRejectedValue(new Error("no device"));
+      await supervisor.connect(config, "restore");
+
+      await supervisor.disconnect();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(calls.at(-1)).toBe("close");
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: false,
+        phase: "off",
+        config: null,
+        attempt: 0,
+        nextAttemptAt: null,
+        lastError: null,
+      });
+    });
+
+    it("a disconnect of a working connection counts no drop", async () => {
+      const { supervisor, events } = createSupervisor();
+      await supervisor.connect(config, "manual");
+
+      await supervisor.disconnect();
+
+      expect(events).toEqual([]);
+      expect(supervisor.getSnapshot().stats).toMatchObject({ drops: 0, downSince: null });
+    });
+
+    it("a shutdown stops everything and reconnects nothing", async () => {
+      const { supervisor, driver } = createSupervisor();
+      await supervisor.connect(config, "manual");
+
+      supervisor.beginShutdown();
+      supervisor.sessionLost();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(driver.release).not.toHaveBeenCalled();
+      expect(supervisor.isSupervising()).toBe(false);
+    });
+  });
+
+  describe("a newer connect", () => {
+    it("makes a late failure of the older attempt harmless", async () => {
+      let rejectOld: (error: Error) => void = () => {};
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectOld = reject;
+          }),
+      );
+      const older = supervisor.connect(config, "restore");
+      await jest.advanceTimersByTimeAsync(0);
+
+      await supervisor.connect({ target: "device-b" }, "manual");
+      rejectOld(new Error("stale failure"));
+      await older;
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(2);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "connected",
+        config: { target: "device-b" },
+        lastError: null,
+      });
+    });
+
+    it("replaces a target that is being waited for", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValueOnce(new Error("no device"));
+      await supervisor.connect(config, "restore");
+
+      await supervisor.connect({ target: "device-b" }, "manual");
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(2);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "connected",
+        config: { target: "device-b" },
+      });
+    });
+  });
+});

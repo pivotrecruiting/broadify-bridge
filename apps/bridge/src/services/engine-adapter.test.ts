@@ -558,9 +558,10 @@ describe("EngineAdapterService", () => {
       service.startPersistedAutoConnect();
       await jest.advanceTimersByTimeAsync(3000 + 1000 + 2000 + 100);
 
+      // Three attempts failed; the fourth is waiting.
       expect(service.getState()).toMatchObject({
         status: "connecting",
-        reconnect: { attempt: 3, lastError: "Connection timeout" },
+        reconnect: { attempt: 4, lastError: "Connection timeout" },
       });
       expect(publishedEngineStatuses()).not.toContain("error");
       expect(publishedEngineErrors()).toHaveLength(0);
@@ -686,9 +687,10 @@ describe("EngineAdapterService", () => {
       });
       await jest.advanceTimersByTimeAsync(0);
 
+      // The manual attempt failed; the second attempt is waiting.
       expect(service.getState()).toMatchObject({
         status: "connecting",
-        reconnect: { attempt: 1, lastError: "Connection timeout" },
+        reconnect: { attempt: 2, lastError: "Connection timeout" },
       });
 
       await jest.advanceTimersByTimeAsync(1000);
@@ -924,12 +926,32 @@ describe("EngineAdapterService", () => {
       const { service } = createServiceWithAdapters([adapter1, adapter2]);
 
       void service.connect({ type: "atem", transport: "usb", ip: "", port: 0 }, "startup");
+      // Let the startup attempt reach its adapter: it is in flight now.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(adapter1.connectCalls).toHaveLength(1);
       await service.connect({ type: "atem", ip: "10.0.0.10", port: 9910 });
 
       expect(adapter1.disconnectCalls).toBe(1);
       expect(adapter2.connectCalls).toEqual([
         { type: "atem", ip: "10.0.0.10", port: 9910 },
       ]);
+    });
+
+    it("a startup attempt that a manual connect overtakes before it opened creates no adapter", async () => {
+      const adapter1 = new FakeAdapter();
+      const adapter2 = new FakeAdapter();
+      const { service, createAdapter } = createServiceWithAdapters([adapter1, adapter2]);
+
+      void service.connect({ type: "atem", transport: "usb", ip: "", port: 0 }, "startup");
+      await service.connect({ type: "atem", ip: "10.0.0.10", port: 9910 });
+      await jest.advanceTimersByTimeAsync(0);
+
+      // One adapter for the manual connect; none left connecting beside it.
+      expect(createAdapter).toHaveBeenCalledTimes(1);
+      expect(adapter1.connectCalls).toEqual([
+        { type: "atem", ip: "10.0.0.10", port: 9910 },
+      ]);
+      expect(service.getStatus()).toBe("connected");
     });
 
     it("a failed superseded attempt does not tear down the newer manual session", async () => {

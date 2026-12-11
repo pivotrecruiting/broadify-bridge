@@ -40,59 +40,63 @@ USB switcher, for example when ATEM Software Control owns it, is mapped to
 
 ## Bridge supervisor
 
-`EngineAdapterService` owns an `EngineConnectionSupervisor` around the current
-adapter. The supervisor keeps the operator's desired config in memory from a
-connect until a disconnect or the shutdown. While it exists the supervisor
-never gives up; it recovers in two phases.
+`EngineAdapterService` keeps the engine connected through the general
+`ConnectionSupervisor` (`services/connections/connection-supervisor.ts`,
+ADR-0014). The same supervisor is meant for every connection the bridge owns;
+the engine provides only a driver (open, close, release) and tells the
+supervisor what happens to a working session.
 
-- **Active:** five retries with exponential backoff (1, 2, 4, 8, 16 s, 20 %
-  jitter). The engine is reported as `connecting`. With the 10 s connect
-  timeout of an ATEM this phase lasts about a minute and a half.
-- **Probing:** one quiet attempt every 30 s (20 % jitter), without an end. The
-  engine is reported as `disconnected` with `reconnect.probing: true`, the last
-  error in `error` and an empty macro list. A probe changes nothing anyone sees
-  unless it comes up; then the engine is `connected` as after any connect.
+What should be and what is are separate:
 
-The probing phase is why "never give up" is safe: an engine that is gone for
-good (another venue, a typo that once worked) does not hold the operator on
-`connecting`. They see `disconnected`, can connect something else, which
-replaces the desired config, and the old engine still comes back by itself
-when it is switched on again.
+- **desired**: a config exists from a connect until a disconnect of the
+  operator or the shutdown. While it exists the supervisor never gives up.
+- **phase**: `connected`, `connecting` (an attempt is under way), `waiting`
+  (desired, not connected, the next attempt is scheduled), `off` (not desired).
+  An error is not a phase: `lastError` says why it is not connected or why the
+  last attempt failed.
 
-Both phases apply to the startup restore, to a reconnect after a drop and to a
-manual connect to the last known engine that failed (see below). A new drop
-after a recovery starts with the active phase again.
+Retries: after a failed attempt and after a lost session the supervisor waits
+1 s, doubling up to 30 s, with 20 % jitter, and tries again, without an end.
+`RETRY_BASE_DELAY_MS`, `RETRY_MAX_DELAY_MS`, `RETRY_JITTER_RATIO`. `attempt`
+counts the failed attempts since the connection last worked.
 
-State machine (adapter status as the supervisor sees it):
-- `connected -> disconnected|error`: unsolicited drop. Bridge releases the old
-  adapter first, creates a fresh adapter, then reconnects with exponential
-  backoff.
-- `connected -> connecting`: passive self-heal window. ATEM IP can recover
-  inside the underlying library; Bridge waits `SELF_HEAL_GRACE_MS` (30 s).
-- `connected -> connecting -> connected`: self-heal succeeded; Bridge clears
-  reconnect metadata.
-- `connected -> connecting` for more than 30 s: Bridge takes over, releases the
-  old adapter, and starts the active phase.
-- `disconnected -> disconnected`: ignored, so duplicate USB drop events do not
-  arm duplicate retries.
+What the engine tells the supervisor (from the adapter's state, once the
+session came up):
+- `disconnected` or `error` → `sessionLost`: the adapter is released, a fresh
+  one is opened after the wait.
+- `connecting` → `sessionImpaired`: ATEM over IP reconnects inside its library.
+  The supervisor reports `connecting` and waits `SELF_HEAL_GRACE_MS` (30 s).
+- `connected` again → `sessionRestored`: the grace ends, nothing was reopened.
+- No word within the grace → the supervisor takes over as for a lost session.
 
-Constants:
-- Startup auto-connect delay: 3 s after `mode_activate` (studio/conference);
-  there is no auto-connect at bridge start any more.
-- Active retries: `ACTIVE_RETRY_ATTEMPTS` (5), 1 s base, exponential, capped at
-  30 s, with 20% jitter. A startup restore makes one immediate attempt first.
-- Probe interval: `PROBE_INTERVAL_MS` (30 s), with 20% jitter.
-- Self-heal grace: 30 s.
+What an adapter reports while an attempt is still connecting is ignored; the
+attempt's result reaches the supervisor through its connect promise.
+
+The supervisor can do two more things the engine does not use yet: a cheap
+check before an attempt (`canAttempt`, "is the device there"), and `wake()` to
+try at once (a device was plugged in).
+
+Join semantics of `EngineAdapterService.connect`:
+- Manual while manual connect with different config is in flight:
+  `ALREADY_CONNECTING`.
+- Manual while startup/auto connect with the same config is in flight: joins the
+  in-flight attempt.
+- Manual while startup/auto connect with a different config is in flight:
+  replaces it; the attempt in flight is closed.
+- Manual connect while the supervisor waits for another engine: replaces it.
+- An open that a newer open overtook before it created its adapter creates
+  none (`sessionSeq`): two sessions never connect side by side.
+- Manual disconnect ends the desire and stops every pending attempt.
 
 ## Manual connect that fails
 
 - To the engine that worked before (the persisted choice): the command returns
-  its error and the state is `error` for a moment, as for every manual
-  failure. Then the supervisor retries it in the two phases, because that
-  engine is probably just switched off. The choice becomes the engine to
-  restore again.
-- To a config that never worked: `error`, no retry, no desired config. It may
-  be a typo, and a bridge that probes a wrong address for ever helps nobody.
+  its error, and the connection stays desired and goes to `waiting`: that
+  engine is probably just switched off. No `error` status, no `engine_error`.
+  The choice becomes the engine to restore again.
+- To a config that never worked: the connection is `off` with `lastError`
+  (engine status `error`, `engine_error` published), no retry. It may be a
+  typo, and a bridge that tries a wrong address for ever helps nobody.
 
 ## Disconnect by the operator
 
@@ -106,43 +110,34 @@ as before, and older bridges ignore the key.
 The disconnect of the bridge shutdown (`disconnect("shutdown")`) is not
 remembered: the engine is restored after the next start.
 
-Join semantics:
-- Manual while manual connect with different config is in flight:
-  `ALREADY_CONNECTING`.
-- Manual while startup/auto connect with the same config is in flight: joins the
-  in-flight attempt.
-- Manual while startup/auto connect with a different config is in flight:
-  cancels the auto attempt and starts the manual config.
-- Manual disconnect cancels pending startup, self-heal, retry and probe timers.
-- Manual connect while the supervisor probes another engine: replaces it.
+## The engine status, derived from the connection state
 
-`engine_status` includes additive `reconnect` metadata while retries are armed:
-`attempt`, `nextRetryAt`, optional `lastError`, and `probing` (false in the
-active phase, true in the probing phase). Auto-reconnect failures stay on
-`connecting` plus `reconnect.lastError` in the active phase and on
-`disconnected` in the probing phase; they do not emit `engine_error`.
+`engine_status`, `GET /engine/status` and `engine_get_status` carry the older
+engine status (`connected`, `connecting`, `disconnected`, `error`). It is
+derived from the supervisor's state in one place
+(`EngineAdapterService.statusFields`), for everything that does not read the
+connection state yet (ADR-0014, decision 7):
 
-## Reported status while the supervisor recovers
+| Connection | Engine status |
+|---|---|
+| `connected` | `connected` |
+| desired, `connecting` or `waiting`, fewer than `LEGACY_ACTIVE_ATTEMPTS` (5) failed attempts | `connecting`, with `reconnect` once a retry is announced |
+| desired, `connecting` or `waiting`, 5 or more failed attempts | `disconnected` with `reconnect.probing: true` and an empty macro list |
+| `off` without an error | `disconnected` |
+| `off` with `lastError` (the operator's connect failed) | `error` |
 
-What the bridge reports is not always what the adapter says. While the
-supervisor owns the recovery, the engine is `connecting`: the bridge is working
-on it and the operator has nothing to do.
+The switch to `disconnected` after five failed attempts exists only for web
+apps that read this status alone: they lock their engine controls while it is
+`connecting`, and an engine that is gone for good would hold the operator
+there. The bridge keeps trying all the same.
 
-- A background attempt of the active phase (startup restore, session
-  reconnect) that fails: the adapters report `error` before their connect
-  rejects. The bridge reports `connecting` and puts the reason in `error` and
-  `reconnect.lastError`.
-- A probe: nothing the adapter says is reported until it says `connected`.
-- A session that came up and is lost (`disconnected` or `error` from the
-  adapter): reported as `connecting` with the reason of the loss in `error`,
-  then with `reconnect` once the first retry is scheduled. There is no
-  `disconnected` between two attempts: the supervisor releases the adapter
-  without resetting the state.
-- Neither publishes `engine_error` nor broadcasts `engine.error`.
+`reconnect` carries `attempt` (the number of the attempt that waits or runs),
+`nextRetryAt`, `lastError` and `probing`.
 
-`error` as a status remains for what the operator has to act on: a manual
-`engine_connect` that failed. `disconnected` remains for a manual disconnect
-and for the probing phase.
+Background attempts publish no `engine_error` and broadcast no `engine.error`:
+their failures are `lastError` of a desired connection, never the status
+`error`. `error` is left for a manual `engine_connect` that failed to a target
+that is not retried.
 
 A manual disconnect during a connect that is still in flight wins: when the
 abandoned attempt fails later (for example the ATEM adapter's 10 s connect
@@ -150,8 +145,8 @@ timeout), its error is not written into the state and counts as no failed
 attempt. The `engine_connect` command that started the attempt still returns
 that late error to its caller.
 
-`connectedSince` is cleared whenever the reported status is not `connected`,
-so a recovered session starts a new timestamp.
+`connectedSince` is cleared whenever the status is not `connected`, so a
+recovered session starts a new timestamp.
 
 ## Mode-driven startup restore
 
@@ -196,7 +191,7 @@ only liveness check. Two polls in a row without an answer move the adapter to
 
 ## Connection counters
 
-`EngineAdapterService` counts what the engine connection does since the bridge
+The supervisor counts what the engine connection does since the bridge
 started (`services/shared/connection-stats.ts`): connects, drops, recoveries,
 failed attempts, the time of the last drop, how long the last and the longest
 recovery took, and since when the engine is down.
@@ -206,7 +201,9 @@ recovery took, and since when the engine is down.
 - A **recovery** is a drop that ends in `connected` again, by the library's
   self-heal or by the supervisor. An outage the operator ends with a
   disconnect is over, not recovered.
-- A **failed attempt** is an `openSession` that threw, manual or supervised.
+- A **failed attempt** is an attempt that did not come up, manual or in the
+  background. An attempt that a disconnect or a newer connect took away counts
+  none.
 
 `GET /engine/status` and the relay command `engine_get_status` return the
 snapshot as `stats` next to `state`. Each drop logs one warn line

@@ -65,7 +65,7 @@ davon, ob eine Web-App geöffnet, sichtbar oder mehrfach geöffnet ist.
 | Stufe | Inhalt | Stand |
 |---|---|---|
 | 1 | Zustandsmodell im Protokoll, diese ADR | umgesetzt |
-| 2 | `ConnectionSupervisor`; der Mischer läuft darüber | offen |
+| 2 | `ConnectionSupervisor`; der Mischer läuft darüber | umgesetzt |
 | 3 | Verbindungsliste, `connections_status`, `connections_get`, `connection_set_desired`, Fähigkeit | offen |
 | 4 | Verbinden beim Bridge-Start | offen |
 | 5 | Programmquelle und Grafik-Ausgang über dieselbe Überwachung (Ausgang mit Gerätesitzung) | offen |
