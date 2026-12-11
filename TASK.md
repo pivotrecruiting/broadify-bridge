@@ -164,6 +164,13 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
     program with its first frame, without a cut or a cancel (fails when every committed camera is heard).
 22. `npm run lint` and the helper ctest pass; TypeScript unchanged in round 3.
 
+## Round 4 (owner-side decision on the last verification)
+24. Item 22 is reverted: `camera.start` of the camera on air that opens nothing ends a pending switch again, like
+    `camera.select` of it. The web app chooses cameras with `camera.start`, so this is the operator's way back;
+    cancelling is the safe direction (the program stays). Since 2026-12-11 the web app's connection flows send no
+    `camera.start` while a camera runs; an older web version can cancel a pending switch, and the operator then chooses
+    again. Test: `control_server_test` pins the cancel for both calls (the round-2 test again).
+
 ## Review
 - Round: 3/3
 - Verdict: round 3 findings handled: 4 should_fix fixed, 4 of 6 nits fixed, 2 nits documented as limits (reasons

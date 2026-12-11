@@ -71,10 +71,12 @@ Steuerserver ruft `cancelPendingProgramSwitch`), ein `camera.start`, das eine Ka
 oeffnet oder neu startet, `camera.program_select`, ein Schnitt des Auto-Directors,
 `camera.open_set`, Neuplanen und `camera.stop`. Event: `camera_program_switch_cancelled`
 mit dem `camera_index` der Kamera, auf die der Wechsel wartete; das Programm bleibt, wo die
-Wahl es hinsetzt, und ein spaeteres Bild dieser Kamera bewegt es nicht mehr. Ein
-`camera.start` der Kamera auf Sendung, das nichts oeffnet, beendet ihn nicht: die
-Verbindungsablaeufe anderer Clients senden es wiederholt mit der Kamera, die `state.get`
-nennt, und das ist bis zum Wechsel die Kamera auf Sendung. Beendet ein Schnitt des
+Wahl es hinsetzt, und ein spaeteres Bild dieser Kamera bewegt es nicht mehr. Auch ein
+`camera.start` der Kamera auf Sendung, das nichts oeffnet, beendet ihn: Die Web-App waehlt
+Kameras mit `camera.start`, also ist das der Weg zurueck. Abbrechen ist die sichere Richtung
+(das Programm bleibt). Die Web-App sendet in ihren Verbindungsablaeufen kein `camera.start`,
+solange eine Kamera laeuft (seit 2026-12-11); ein aelterer Web-Stand kann einen ausstehenden
+Wechsel so abbrechen, dann waehlt der Bediener die Kamera erneut. Beendet ein Schnitt des
 Auto-Directors den Wechsel, waehrend der Befehl noch auf das Bild wartet, antwortet der
 Befehl sofort `ok` (die neue Kamera ist offen, `camera_index` nennt die Kamera auf
 Sendung), ohne Fehler und ohne bleibenden Fehler.

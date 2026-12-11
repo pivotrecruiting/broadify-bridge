@@ -83,8 +83,10 @@ kam die Kamera nie. Ohne Wiederherstellung lief sie.
   (`camera_first_frame_timeout`), auch ohne jedes Bild. Eine offene Standby-Kamera, die noch
   anlaeuft, wird beim Waehlen nicht mehr geschlossen (`SwitchOnFrame`). Vorher schloss der Wechsel die Session nach
   4 s, und jedes erneute Waehlen startete die Kamera neu. Jede andere ausdrueckliche Programmwahl beendet den
-  ausstehenden Wechsel, auch `camera.select` der Kamera auf Sendung (`camera_program_switch_cancelled`); ein
-  `camera.start` der Kamera auf Sendung nicht, weil Verbindungsablaeufe anderer Clients es wiederholen. Bis zum
+  ausstehenden Wechsel, auch `camera.select` und `camera.start` der Kamera auf Sendung
+  (`camera_program_switch_cancelled`): Die Web-App waehlt mit `camera.start`, und Abbrechen ist die sichere Richtung.
+  Ein aelterer Web-Stand, der `camera.start` in Verbindungsablaeufen wiederholt, kann einen Wechsel abbrechen; dann
+  bleibt das Programm, und der Bediener waehlt erneut. Bis zum
   Wechsel bleibt der Erfassungsplan der Kamera auf Sendung der Programmplan; Keying prueft auch den wartenden Plan
   (4K nur ohne Keying). Der Auto-Director hoert eine Kamera erst, wenn sie ein Bild hat und kein Wechsel auf sie
   wartet.
