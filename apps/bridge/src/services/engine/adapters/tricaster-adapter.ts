@@ -34,6 +34,10 @@ export class TricasterAdapter extends EventEmitter implements EngineAdapter {
   private readonly requestTimeoutMs = 5000; // 5 seconds for individual requests
   private pollingInterval: NodeJS.Timeout | null = null;
   private readonly pollingIntervalMs = 2000; // Poll every 2 seconds
+  /** Polls in a row that no request answered before the system counts as lost. */
+  private readonly maxPollingFailures = 2;
+  private consecutivePollingFailures = 0;
+  private pollInFlight = false;
   private baseUrl: string = "";
   private authHeader: string | null = null;
 
@@ -62,6 +66,7 @@ export class TricasterAdapter extends EventEmitter implements EngineAdapter {
     });
 
     this.baseUrl = `http://${config.ip}:${config.port}`;
+    this.consecutivePollingFailures = 0;
 
     // Note: Authentication can be added later if needed
     // For now, we assume no authentication is required
@@ -89,43 +94,7 @@ export class TricasterAdapter extends EventEmitter implements EngineAdapter {
       // Start polling for status updates
       this.startPolling();
     } catch (error: unknown) {
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-
-      // Determine error type
-      let engineError: EngineError;
-      if (
-        errorMessage.includes("ECONNREFUSED") ||
-        errorMessage.includes("refused") ||
-        errorMessage.includes("ECONNRESET")
-      ) {
-        engineError = createConnectionRefusedError(config.ip, config.port);
-      } else if (
-        errorMessage.includes("ENOTFOUND") ||
-        errorMessage.includes("EHOSTUNREACH") ||
-        errorMessage.includes("getaddrinfo")
-      ) {
-        engineError = createDeviceUnreachableError(config.ip, config.port);
-      } else if (
-        errorMessage.includes("ETIMEDOUT") ||
-        errorMessage.includes("timeout") ||
-        errorMessage.includes("aborted")
-      ) {
-        engineError = createConnectionTimeoutError(
-          config.ip,
-          config.port,
-          this.connectTimeoutMs
-        );
-      } else if (error instanceof EngineError) {
-        engineError = error;
-      } else {
-        engineError = createNetworkError(
-          config.ip,
-          config.port,
-          error instanceof Error ? error : undefined
-        );
-      }
-
+      const engineError = this.toEngineError(error, config.ip, config.port);
       this.setState({
         status: "error",
         error: engineError.message,
@@ -133,6 +102,36 @@ export class TricasterAdapter extends EventEmitter implements EngineAdapter {
       });
       throw engineError;
     }
+  }
+
+  /** Map a request failure to the engine error the operator is shown. */
+  private toEngineError(error: unknown, ip: string, port: number): EngineError {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (
+      errorMessage.includes("ECONNREFUSED") ||
+      errorMessage.includes("refused") ||
+      errorMessage.includes("ECONNRESET")
+    ) {
+      return createConnectionRefusedError(ip, port);
+    }
+    if (
+      errorMessage.includes("ENOTFOUND") ||
+      errorMessage.includes("EHOSTUNREACH") ||
+      errorMessage.includes("getaddrinfo")
+    ) {
+      return createDeviceUnreachableError(ip, port);
+    }
+    if (
+      errorMessage.includes("ETIMEDOUT") ||
+      errorMessage.includes("timeout") ||
+      errorMessage.includes("aborted")
+    ) {
+      return createConnectionTimeoutError(ip, port, this.connectTimeoutMs);
+    }
+    if (error instanceof EngineError) {
+      return error;
+    }
+    return createNetworkError(ip, port, error instanceof Error ? error : undefined);
   }
 
   /**
@@ -363,51 +362,64 @@ export class TricasterAdapter extends EventEmitter implements EngineAdapter {
   }
 
   /**
-   * Update macros from Tricaster API
+   * Update macros from the Tricaster API. The poll is also the liveness
+   * check: any HTTP answer, even "no such endpoint", proves the system is
+   * there. Only when no request of `maxPollingFailures` polls in a row was
+   * answered at all does the adapter report an error, so the supervisor can
+   * reconnect.
    */
   private async updateMacrosFromApi(): Promise<void> {
     if (this.state.status !== "connected") {
       return;
     }
 
-    try {
-      // Try different API endpoint formats
-      let response: Response | null = null;
-
-      // Try GET /api/macros
+    let answered = false;
+    let lastError: unknown = null;
+    // The macro listing differs between API versions.
+    for (const endpoint of ["/api/macros", "/api/macro"]) {
       try {
-        response = await this.makeRequest("GET", "/api/macros");
-        if (response.ok) {
-          const macros = await this.parseMacrosFromResponse(response);
-          this.setState({ macros });
+        const response = await this.makeRequest("GET", endpoint);
+        answered = true;
+        if (!response.ok) {
+          continue;
+        }
+        const macros = await this.parseMacrosFromResponse(response);
+        if (this.state.status !== "connected") {
+          // Disconnected while the request was under way.
           return;
         }
-      } catch {
-        // Continue to next attempt
+        this.consecutivePollingFailures = 0;
+        this.setState({ macros });
+        return;
+      } catch (error: unknown) {
+        lastError = error;
       }
-
-      // Try GET /api/macro
-      try {
-        response = await this.makeRequest("GET", "/api/macro");
-        if (response.ok) {
-          const macros = await this.parseMacrosFromResponse(response);
-          this.setState({ macros });
-          return;
-        }
-      } catch {
-        // Continue to next attempt
-      }
-
-      // If both fail, don't update macros but don't throw
-      // (API might not support macro listing)
-    } catch (error: unknown) {
-      // Log error but don't throw - polling will retry
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-      console.error(
-        `[TricasterAdapter] Failed to update macros: ${errorMessage}`
-      );
     }
+
+    if (this.state.status !== "connected") {
+      return;
+    }
+    if (answered) {
+      // The system is there; its API just lists no macros.
+      this.consecutivePollingFailures = 0;
+      return;
+    }
+
+    this.consecutivePollingFailures += 1;
+    if (this.consecutivePollingFailures < this.maxPollingFailures) {
+      return;
+    }
+    this.stopPolling();
+    const engineError = this.toEngineError(
+      lastError,
+      this.state.ip ?? "",
+      this.state.port ?? 0
+    );
+    this.setState({
+      status: "error",
+      error: engineError.message,
+      errorCode: engineError.code,
+    });
   }
 
   /**
@@ -473,18 +485,28 @@ export class TricasterAdapter extends EventEmitter implements EngineAdapter {
     this.stopPolling(); // Clear any existing polling
 
     this.pollingInterval = setInterval(() => {
-      if (this.state.status === "connected") {
-        this.updateMacrosFromApi().catch((error) => {
+      if (this.state.status !== "connected") {
+        // Stop polling if not connected
+        this.stopPolling();
+        return;
+      }
+      if (this.pollInFlight) {
+        // A poll on a slow or dead system outlasts the interval: wait for it
+        // instead of stacking requests.
+        return;
+      }
+      this.pollInFlight = true;
+      this.updateMacrosFromApi()
+        .catch((error) => {
           console.error(
             `[TricasterAdapter] Polling error: ${
               error instanceof Error ? error.message : String(error)
             }`
           );
+        })
+        .finally(() => {
+          this.pollInFlight = false;
         });
-      } else {
-        // Stop polling if not connected
-        this.stopPolling();
-      }
     }, this.pollingIntervalMs);
   }
 

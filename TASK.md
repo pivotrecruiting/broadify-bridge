@@ -1,92 +1,70 @@
-# Task: The engine supervisor never gives up, and remembers a disconnect (`fix/engine-never-give-up`)
+# Task: A dead TriCaster is noticed; a vMix connect is all or nothing (`fix/engine-adapters-liveness`)
 
 ## Raw request
-Audit of the device connections, 2026-12-11, findings B1, B2 and A9:
+Audit of the device connections, 2026-12-11, findings B3 and C9 (plus the overlapping polls):
 
-- B1: the startup restore makes five attempts (about 70 s) and then gives up for the rest of the bridge run.
-  A switcher that is switched on later is never found.
-- B2: a manual connect that fails is never retried, not even to the engine that worked yesterday.
-- A9: a disconnect by the operator is not remembered. The persisted choice stays, and the next
-  `mode_activate` connects the engine again.
+- B3: the TriCaster adapter swallows every polling error and never changes its status at runtime. A TriCaster
+  that is switched off stays `connected`, so the supervisor never reconnects it.
+- C9: the vMix adapter reports `connected` before it loads the macro list. When that load fails, the manual
+  connect returns an error, but for the supervisor it is a session that dropped, and it starts a reconnect
+  loop without an end.
+- Both adapters start a poll every 2 s with a 5 s request timeout and no guard: on a dead host the requests
+  overlap.
 
 Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `fix/engine-never-give-up`, stacked on
-  `fix/engine-reconnect-honest-status`
+- Worktree / branch: worktree `connection-stats`, `fix/engine-adapters-liveness`, cut from dev (not stacked on
+  the engine supervisor branches)
 - Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: `apps/bridge/src/services/engine` (supervisor, connection store),
-  `apps/bridge/src/services/engine-adapter.ts`, `apps/bridge/src/services/engine-types.ts`,
-  `apps/bridge/src/server.ts` (one argument), docs.
-- Not touched: adapters, native helpers, SDKs, the relay, the protocol package, the web app.
-
-## A constraint found on the way
-The web app disables its engine controls while the engine is `connecting`: the form, the footer "Connect" and
-the "Disconnect" button (`connection-button.tsx`: `disconnectOnly ? !isConnected || isLoading`). "Retry for
-ever and report connecting" would therefore lock the operator out whenever the engine is gone for good
-(another venue). The design below does not depend on a web app change.
+- Zones touched: `apps/bridge/src/services/engine/adapters/tricaster-adapter.ts`, `vmix-adapter.ts`, their
+  tests, `docs/bridge/features/engine-connection-lifecycle.md`.
+- Not touched: the HTTP clients, the ATEM and RØDECaster adapters, native helpers, SDKs, the commands sent to
+  the devices.
 
 ## Plan
-1. Tests first for: a restore that connects when the engine appears after the old give-up point; a reconnect
-   after a drop that does not stay on `connecting` for ever; a manual failure to the known engine that is
-   retried; a disconnect that is remembered. They have to fail on the old code.
-2. Supervisor: one recovery for the startup restore, a drop and a retried manual failure, in two phases.
-   Active: `ACTIVE_RETRY_ATTEMPTS` (5) retries with the existing backoff, reported as `connecting`. Probing:
-   one quiet attempt every `PROBE_INTERVAL_MS` (30 s) without an end, reported as `disconnected` with
-   `reconnect.probing: true`. No give-up. The driver's `open` takes the mode (`manual`, `retry`, `probe`).
-   The two schedulers `startup` / `session` become `retry` / `probe`.
-3. Service: a probe is quiet (no state change, no adapter state applied until it comes up). Entering the
-   probing phase reports `disconnected` and clears the macro list. `startPersistedAutoConnect()` does nothing
-   while the supervisor is supervising.
-4. Manual failure: retried only for the persisted choice (`keepTryingAfterManualFailure`); a config that
-   never worked ends the desired config. A failing lookup never replaces the connect error.
-5. Connection store: `markDisconnected()` adds `desired: false`; `load()` returns only a desired choice;
-   `loadChoice()` returns it either way. `disconnect()` takes the reason; the shutdown passes `shutdown` and
-   is not remembered.
-6. Docs: `engine-connection-lifecycle.md`, `mode-activation.md`.
+1. Tests first, failing on the old code: a TriCaster without answers goes to `error` after two polls and stops
+   polling; no second poll while one waits; nothing written after a disconnect; a vMix whose macro list fails
+   during the connect never reports `connected`; `connected` arrives with the macros; no overlapping vMix poll.
+   Two guard tests that hold before and after: a TriCaster that answers 404 stays connected; one failed poll
+   between good ones does not count.
+2. TriCaster: the macro poll counts as answered when any request got an HTTP answer. Two polls in a row
+   without any answer report `error` with the same error mapping as the connect (extracted into
+   `toEngineError`), and stop the polling.
+3. vMix: load the macro list before `connected` and report both in one state. The `failOnError` option of
+   `updateMacrosFromApi` goes.
+4. Both: a poll in flight blocks the next tick; a poll answered after a disconnect writes nothing.
 
 ## Acceptance criteria
-1. A startup restore whose engine is unreachable makes its attempts, then reports `disconnected` with
-   `reconnect.probing: true`, keeps probing every 30 s and connects when the engine is reachable.
-2. A failed probe publishes no `engine_status` with `connecting` or `error` and no `engine_error`.
-3. A reconnect after a drop follows the same two phases; the macro list is empty once it probes.
-4. A second `startPersistedAutoConnect()` while the supervisor probes starts nothing and leaves the status.
-5. A manual connect to another engine replaces the one being probed.
-6. A failed manual connect to the persisted choice rejects with its error and is retried; one to another
-   config is not retried and leaves no desired config; a failing lookup leaves the connect error.
-7. `engine_disconnect` writes `desired: false` and keeps the choice; the next restore does nothing; a manual
-   connect makes the choice desired again; the shutdown disconnect writes nothing. Files without the key
-   behave as before.
-8. A disconnect stops the probing.
-9. All bridge tests pass.
+1. TriCaster: two polls in a row in which no request was answered move the adapter to `error` with the mapped
+   error code, and the polling stops.
+2. TriCaster: HTTP answers without a macro list (404) keep it `connected`; a failed poll followed by an
+   answered one resets the count.
+3. vMix: a connect whose macro list fails rejects, ends in `error` and never reports `connected`.
+4. vMix: the first `connected` state carries the macros.
+5. Both: while a poll waits for its answer no further request starts; a late answer after `disconnect()`
+   changes neither status nor macros.
+6. All bridge tests pass.
 
 ## Review
 - Round: 1/3
 - Verdict: PASS
 - Must-fix (open): none
 - Notes (non-blocking):
-  - Finding C10 (`get_status.engine.configured` reads the runtime config) is left out: the web app does not
-    read the field.
-  - While an engine is missing, a probe runs every 30 s without an end. For ATEM over USB that starts the
-    native helper each time, for ATEM over IP it is a 10 s connect attempt. Not measured on a device.
-  - After a failed manual connect to the known engine the web app sets `error` from the command result while
-    the bridge already reports `connecting`; the next status event (about 1 s later) corrects it.
-  - The web app shows nothing of `reconnect` yet, so in the probing phase the operator sees `disconnected`
-    without "the bridge keeps trying".
-  - The active phase still disables the web app's engine controls for up to about a minute and a half.
-  - Changed tests: the two "gives up after five attempts" supervisor tests and the service test for the
-    silent give-up are replaced by tests of the two phases.
-  - Startup retries now carry the same 20 % jitter as session retries (one scheduler pair). The test of a
-    failing startup restore from the previous branch depended on exact delays and failed now and then; it
-    fixes its random source now (15 runs of the two engine suites in a row: no failure).
+  - vMix: with the poll guard a vMix that stops answering (timeouts, not refused connections) is reported after
+    about 13 s instead of about 9 s, because the second poll starts only after the first timed out.
+  - TriCaster: about 20 to 25 s until a switched-off system is reported. Not measured on a device; the two
+    macro endpoints and their behaviour on a real TriCaster are taken from the existing code.
+  - The other callers of `updateMacrosFromApi` in the TriCaster adapter (after a macro run or stop) are not
+    behind the poll guard and can count a failure of their own.
 - Handoff to human (if any): none
 
 ## Verification
-- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 207 suites, 3018 tests passed
-- [x] Lint / type-check pass: `npx eslint` on the changed `.ts` files: clean; `npx tsc -p tsconfig.build.json
-  --noEmit` in `apps/bridge`: no errors
-- [ ] Browser-verified (if UI-affecting): not run; the web app is not part of this branch
-- [x] Bug reproduced before the fix, gone after: four new tests failed on the old production code and pass
-  now (the fifth, "never worked", is a guard that holds before and after)
-- Not run: no bridge started, no device opened.
+- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 206 suites, 2986 tests passed
+- [x] Lint / type-check pass: `npx eslint` on the four changed `.ts` files: clean; `npx tsc -p
+  tsconfig.build.json --noEmit` in `apps/bridge`: no errors
+- [ ] Browser-verified (if UI-affecting): not UI-affecting
+- [x] Bug reproduced before the fix, gone after: seven new tests failed on the old production code and pass
+  now; the two guard tests passed before and after
+- Not run: no bridge started, no TriCaster or vMix contacted.

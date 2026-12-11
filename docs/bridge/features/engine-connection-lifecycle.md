@@ -175,6 +175,25 @@ The same supervisor also observes vMix adapter drops. vMix polling failures that
 move the adapter to `error` are therefore auto-reconnected through the same
 fresh-adapter path.
 
+## Liveness of the HTTP engines (vMix, TriCaster)
+
+Both adapters poll every 2 s with a 5 s request timeout, and the poll is their
+only liveness check. Two polls in a row without an answer move the adapter to
+`error`; the supervisor then reconnects.
+
+- **TriCaster:** a poll asks `/api/macros`, then `/api/macro`. Any HTTP answer,
+  even 404, proves the system is there and resets the count; only a poll in
+  which no request was answered at all counts as a failure. A TriCaster that
+  is switched off is therefore reported about 20 to 25 s later (two polls of
+  two requests that time out). Before, a dead TriCaster stayed `connected` for
+  ever.
+- **vMix:** the macro list is loaded before the adapter reports `connected`. A
+  vMix whose macro list fails during the connect was never connected: the
+  connect fails with `error`, and nothing looks like a session that dropped.
+- **Both:** a poll that is still waiting for its answer blocks the next one,
+  so a slow or dead system no longer collects overlapping requests. A poll
+  that is answered after a disconnect writes nothing into the state.
+
 ## Connection counters
 
 `EngineAdapterService` counts what the engine connection does since the bridge

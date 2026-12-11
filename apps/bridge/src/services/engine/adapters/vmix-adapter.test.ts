@@ -122,6 +122,63 @@ describe("VmixAdapter", () => {
       ).rejects.toThrow("Network error");
     });
 
+    it("never reports connected when the macro list fails during the connect", async () => {
+      const statuses: string[] = [];
+      adapter.onStateChange((state) => statuses.push(state.status));
+      mockFetch
+        .mockResolvedValueOnce(
+          okResponse("<vmix><version>29.0.0.0</version></vmix>")
+        )
+        .mockRejectedValue(new Error("ECONNRESET"));
+
+      await expect(
+        adapter.connect({ type: "vmix", ip: "10.0.0.1", port: 8088 })
+      ).rejects.toThrow();
+
+      expect(statuses).not.toContain("connected");
+      expect(statuses.at(-1)).toBe("error");
+    });
+
+    it("reports connected together with its macros", async () => {
+      const states: Array<{ status: string; macros: number }> = [];
+      adapter.onStateChange((state) =>
+        states.push({ status: state.status, macros: state.macros.length })
+      );
+      mockFetch
+        .mockResolvedValueOnce(
+          okResponse("<vmix><version>29.0.0.0</version></vmix>")
+        )
+        .mockResolvedValue(
+          okResponse(
+            '<vmix><macros><macro number="1" name="Macro 1" running="False"/></macros></vmix>'
+          )
+        );
+
+      await adapter.connect({ type: "vmix", ip: "10.0.0.1", port: 8088 });
+
+      expect(states.find((state) => state.status === "connected")).toEqual({
+        status: "connected",
+        macros: 1,
+      });
+    });
+
+    it("starts no poll while the last one is still waiting for its answer", async () => {
+      jest.useFakeTimers();
+      mockFetch
+        .mockResolvedValueOnce(
+          okResponse("<vmix><version>29.0.0.0</version></vmix>")
+        )
+        .mockResolvedValueOnce(okResponse("<vmix><macros></macros></vmix>"))
+        .mockImplementation(() => new Promise(() => {}));
+      await adapter.connect({ type: "vmix", ip: "10.0.0.1", port: 8088 });
+      const calls = mockFetch.mock.calls.length;
+
+      // Shorter than the request timeout: the first poll is still waiting.
+      await jest.advanceTimersByTimeAsync(4500);
+
+      expect(mockFetch).toHaveBeenCalledTimes(calls + 1);
+    });
+
     it("transitions to error after consecutive polling failures", async () => {
       jest.useFakeTimers();
       mockFetch
