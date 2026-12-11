@@ -377,8 +377,8 @@ Was der Konverter dem Worker vorgibt:
 | Übergabe (`runsUnderStoreLock`) | Umwandlung und `encode()` unter der Store-Sperre, direkt aus dem Bild des Stores (wie bisher) | erst die Kopie aus dem Store, alles Weitere ohne Sperre |
 | Pause nach gescheiterter Encoder-Einrichtung (`pacesEncoderRetries`) | keine: jedes Bild versucht es neu (wie bisher) | die Regel des PGM-Helpers, aus derselben Datei (`pgm-helper/src/common/encoder_retry_backoff.h`): 3 s für dasselbe Ziel; ein Ziel anderer Größe wird sofort versucht, und eine gelungene Einrichtung hebt die Pause auf |
 
-Unabhängig vom Konverter: Ist der Store geleert, während ein Zuschauer bleibt (`camera.stop`,
-`output.vcam.raw.stop`), gibt es eine neue Sequenz, aber kein Bild. Der Worker wartet dann auf das nächste Bild, bei
+Unabhängig vom Konverter: Ist der Store geleert, während ein Zuschauer bleibt (`camera.stop`; `output.vcam.raw.stop`
+leert ihn nicht mehr), gibt es eine neue Sequenz, aber kein Bild. Der Worker wartet dann auf das nächste Bild, bei
 beiden Übergaben; auf macOS ist das der Fix aus #291.
 
 Ohne Hardware-Encoder meldet `program.stream.status` `encoder: null` und `last_error.code = encoder_unavailable` mit der

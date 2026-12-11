@@ -42,6 +42,7 @@ using broadify::meeting::CameraSource;
 using broadify::meeting::MeetingRecorder;
 using broadify::meeting::MeetingState;
 using broadify::meeting::Options;
+using broadify::meeting::PreviewFrame;
 using broadify::meeting::PreviewFrameStore;
 using broadify::meeting::RecordingCodec;
 using broadify::meeting::RecordingDiskSpace;
@@ -1456,6 +1457,68 @@ int main() {
     if (!contains(setRpc("{\"id\":\"s5\",\"method\":\"state.get\"}"),
                   "\"upscaled\":true,\"upscale_reason\":\"device\"")) {
       fail("the first camera of a 4K set running 1080p was not reported as device");
+    }
+  }
+
+  // PreviewFrameStore is shared by the virtual camera's raw stream, the WebRTC
+  // program stream and the MJPEG preview. Stopping the virtual camera leaves
+  // it alone (another reader may be on it); stopping the camera retires the
+  // picture of that camera at once. Both ask the pipeline for a new frame,
+  // which decides what the store holds from then on (PreviewPublishGate).
+  {
+    StubCameraSource storeCamera;
+    StubScreenCaptureSource storeScreen;
+    MeetingState storeState;
+    PreviewFrameStore storeFrames;
+    MeetingRecorder storeRecorder;
+    Options storeOptions;
+    std::atomic<bool> storeRunning{true};
+    auto storeRpc = [&](const std::string &request) {
+      return handleRpc(request, storeState, storeCamera, storeScreen,
+                       storeFrames, storeRecorder, nullptr, storeOptions,
+                       storeRunning);
+    };
+    // What the pipeline does on its next tick: it renders, and clears the flag.
+    auto takeProgramDirty = [&] {
+      std::lock_guard<std::mutex> lock(storeState.mutex);
+      const bool dirty = storeState.programDirty;
+      storeState.programDirty = false;
+      return dirty;
+    };
+    const std::vector<uint8_t> picture(2u * 2u * 4u, 200u);
+    PreviewFrame stored;
+
+    (void)storeRpc("{\"id\":\"f1\",\"method\":\"camera.start\",\"camera_index\":0}");
+    (void)storeRpc("{\"id\":\"f2\",\"method\":\"output.vcam.raw.start\"}");
+    storeFrames.publish(2u, 2u, picture.data(), picture.size());
+    const uint64_t publishedSequence = storeFrames.sequence();
+    (void)takeProgramDirty();
+
+    const std::string rawStop =
+        storeRpc("{\"id\":\"f3\",\"method\":\"output.vcam.raw.stop\"}");
+    bool rawRunning = true;
+    {
+      std::lock_guard<std::mutex> lock(storeState.mutex);
+      rawRunning = storeState.vcamRawRunning;
+    }
+    if (!contains(rawStop, "\"running\":false") || rawRunning) {
+      fail("output.vcam.raw.stop did not stop the raw stream");
+    }
+    if (!storeFrames.copyLatest(stored) ||
+        storeFrames.sequence() != publishedSequence) {
+      fail("output.vcam.raw.stop blanked the frame store other outputs read");
+    }
+    if (!takeProgramDirty()) {
+      fail("output.vcam.raw.stop did not ask the pipeline for a new frame");
+    }
+
+    (void)storeRpc("{\"id\":\"f4\",\"method\":\"camera.stop\"}");
+    if (storeFrames.copyLatest(stored) ||
+        storeFrames.copyLatestIfNew(0u, stored)) {
+      fail("camera.stop left the picture of the stopped camera in the frame store");
+    }
+    if (!takeProgramDirty()) {
+      fail("camera.stop did not ask the pipeline for a frame without the camera");
     }
   }
 

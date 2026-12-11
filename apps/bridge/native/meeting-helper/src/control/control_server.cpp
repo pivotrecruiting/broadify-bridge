@@ -1084,6 +1084,10 @@ std::string handleRpc(const std::string &line,
 
   if (method == "camera.stop") {
     camera.stop();
+    // The stored frame shows the camera that was just stopped: retire it at
+    // once, whoever reads the store. The pipeline renders the program without
+    // the camera on its next tick and publishes it, also when no consumer is
+    // connected (PreviewPublishGate), so a later reader starts on that frame.
     previewFrames.clear();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = false;
@@ -1646,8 +1650,11 @@ std::string handleRpc(const std::string &line,
                               jsonEscape(transport) + "\"}");
   }
 
+  // PreviewFrameStore is not touched here: the WebRTC program stream and the
+  // MJPEG preview read the same store. The raw-frame clients stop reading
+  // (vcamRawRunning), and once nobody reads any more the pipeline keeps the
+  // store from holding an outdated picture (PreviewPublishGate).
   if (method == "output.vcam.raw.stop") {
-    previewFrames.clear();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.vcamRawRunning = false;
     (void)vcamShm;

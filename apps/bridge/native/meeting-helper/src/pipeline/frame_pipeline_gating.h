@@ -2,8 +2,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace broadify::meeting {
+
+class PreviewFrameStore;
 
 struct PipelineWorkTriggers {
   bool hasNewCameraFrame = false;
@@ -48,25 +51,44 @@ std::chrono::steady_clock::time_point earlyCameraWakeRenderDeadline(
     std::chrono::steady_clock::duration frameInterval,
     double minIntervalFactor = 0.75);
 
-// Decides on every program tick whether the program frame goes to
-// PreviewFrameStore, which feeds the virtual camera's raw stream, the WebRTC
-// program stream and the MJPEG preview. Up to 30 fps (divisor 1) every
-// rendered frame is published while a consumer is active. Above it the
-// consumers get every second program frame (outputDivisor, ADR-0010).
+// What a program tick does to PreviewFrameStore.
+enum class PreviewStoreAction {
+  Keep,     // leave the store as it is
+  Publish,  // store the current program frame
+  Retire,   // empty the store: its frame is outdated and nobody reads it
+};
+
+// Decides on every program tick what happens to PreviewFrameStore, which feeds
+// the virtual camera's raw stream, the WebRTC program stream and the MJPEG
+// preview. The store holds the program frame as last rendered, or nothing: a
+// reader that connects later never gets a picture the program has left behind
+// (a stopped camera, the person as of the moment the last reader left).
 //
-// The decimation is time based, not tick parity: with a 30 fps camera in a
-// 60 fps program every render can fall on an odd tick. A rendered frame that
-// was held back stays pending, so the last picture is still published when
-// the program goes static.
+// With a consumer, up to 30 fps (divisor 1) every rendered frame is published.
+// Above it the consumers get every second program frame (outputDivisor,
+// ADR-0010). The decimation is time based, not tick parity: with a 30 fps
+// camera in a 60 fps program every render can fall on an odd tick. A rendered
+// frame that was held back stays pending, so the last picture is still
+// published when the program goes static.
+//
+// Without a consumer nothing is copied per tick. A still program (no camera,
+// screen or graphics running) renders only when something changed: that frame
+// is published, so the next reader gets the current picture at once. A live
+// program renders all the time: the store is emptied instead, and the next
+// reader gets its first frame within one tick.
 class PreviewPublishGate {
  public:
   PreviewPublishGate(std::chrono::steady_clock::duration frameInterval,
                      uint32_t outputDivisor);
 
-  // Call once per program tick with the tick's start time. Returns whether
-  // the current program frame is to be published now.
-  bool shouldPublish(bool programRendered, bool consumerActive,
-                     std::chrono::steady_clock::time_point tickStart);
+  // Call once per program tick with the tick's start time. `programLive`:
+  // the loop runs at frame rate (pipeline mode live / keyer_live).
+  PreviewStoreAction decide(bool programRendered, bool consumerActive,
+                            bool programLive,
+                            std::chrono::steady_clock::time_point tickStart);
+
+  // A rendered frame is held back for the next tick.
+  bool hasPendingFrame() const { return pending_; }
 
  private:
   // Half a frame interval short of the output interval (25 ms at 60 fps,
@@ -76,6 +98,24 @@ class PreviewPublishGate {
   bool pending_ = false;
   std::chrono::steady_clock::time_point lastPublishAt_{};
 };
+
+// The program loop's PreviewFrameStore step, once per tick: decides with
+// `gate` for the program in `pipelineMode` (determinePipelineMode; live and
+// keyer_live render at frame rate) and empties `store` when the gate retires
+// its frame. Returns whether the program frame is to be published; the loop
+// publishes it itself, downscaled where needed. Without a program frame the
+// store is left as it is.
+bool settlePreviewStore(PreviewPublishGate &gate, PreviewFrameStore &store,
+                        const std::string &pipelineMode, bool hasProgramFrame,
+                        bool programRendered, bool consumerActive,
+                        std::chrono::steady_clock::time_point tickStart);
+
+// Whether a static_output tick may idle for the static poll interval instead
+// of running: nothing to render, no heartbeat due, and no frame the gate holds
+// back for the next tick (after a camera stop that is the first picture
+// without the camera; idling on it would delay it until the next heartbeat).
+bool staticTickMayIdle(const std::string &pipelineMode, bool renderDue,
+                       bool heartbeatDue, const PreviewPublishGate &gate);
 
 // Heartbeat of the WebRTC program stream: while a viewer is connected the last
 // program frame is published again on the pipeline's static heartbeat (once per
