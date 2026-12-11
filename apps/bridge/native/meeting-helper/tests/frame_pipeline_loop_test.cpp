@@ -2,7 +2,7 @@
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
 // port: the frame store the outputs read is checked directly. Runs about
-// twenty-five seconds of wall time, most of it in the stall checks.
+// fifty seconds of wall time, most of it in the stall and slow-start checks.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "control/control_server.h"
@@ -666,8 +666,10 @@ int main() {
   // The stall watch over every open camera (audit MAC-4, WIN-V1, CTRL-3,
   // PIPE-1, OUT-V1, S-MULTI-8; inverts the pin of the test-camera package).
   // The program camera B, the PiP camera A and the standby camera C stop
-  // delivering without an error. After 1.5 s the loop reports them; at 3 s it
-  // reopens B and A, each exactly once, and again 5 s later. C has an open
+  // delivering without an error. The test camera reports no sessions here
+  // (no startup grace, as on Windows; checkStalledCameraWithSessions covers
+  // the grace). After 1.5 s the loop reports them; at 3 s it reopens B and
+  // A, each exactly once, and again 5 s later. C has an open
   // pending (a reopen job of the backend) at first: it is not counted until
   // that ends. The program keeps showing B's last picture all the while.
   const auto continuity = [&] {

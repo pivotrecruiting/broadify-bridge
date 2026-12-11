@@ -505,8 +505,15 @@ Kontrakt:
   antwortet die Bridge `camera_select_failed` mit dem Grund, und die bisherige
   Kamera bleibt auf Sendung.
 - `meeting_camera_start` auf eine andere Kamera wechselt unter macOS warm: die
-  laufende Kamera bleibt bis zum ersten Bild der neuen auf Sendung (hoechstens
-  4 s). Scheitert das, antwortet `camera_start_failed` mit dem Grund,
+  laufende Kamera bleibt bis zum ersten Bild der neuen auf Sendung. Der Befehl
+  wartet darauf hoechstens 4 s. Kommt das Bild spaeter, bleibt die neue Kamera
+  offen, und das Ergebnis traegt zusaetzlich `switch_pending: true` (ebenso bei
+  `meeting_camera_select`): das Programm wechselt mit ihrem ersten Bild
+  innerhalb ihrer Anlauf-Schonfrist von selbst (Status-Push
+  `camera_program_switched`), sonst bleibt es und ein `meeting_error`
+  `camera_first_frame_timeout` folgt. Bis dahin zeigen `camera_index` im
+  Ergebnis und `engine.active_camera_index` die alte Kamera. Laesst sich die
+  neue Kamera nicht oeffnen, antwortet `camera_start_failed` mit dem Grund,
   `engine.camera_running` bleibt `true` und `engine.active_camera_index` auf
   der alten Kamera. `engine.active_camera_stable_key` und `engine.cameras_open`
   (je offene Kamera `frames`, `last_frame_age_ms`, `pending`) zeigen, welche
@@ -529,7 +536,10 @@ Kontrakt:
   wird ein Stillstand standardmaessig nur gemeldet, nicht neu geoeffnet
   (`BROADIFY_MEETING_STALL_RECOVERY`, siehe `meeting-camera-lifecycle.md`).
   Eine frisch geoeffnete Kamera (macOS) setzt die Flaggen in den ersten 15 s
-  nicht (Anlauf-Schonfrist): sie darf so lange fuer ihr erstes Bild brauchen.
+  nach ihrem Start und bis 8 s nach ihrem ersten Bild nicht
+  (Anlauf-Schonfrist): sie darf so lange fuer ihr erstes Bild brauchen. Eine
+  schon gesetzte Flagge bleibt durch diese Frist, und ein `meeting_camera_start`
+  startet die Kamera darin nicht neu.
 - `engine.helper_events` ist der Transportweg der Helper-Events unter macOS
   (stdout nicht verbunden); die Bridge verarbeitet sie beim Poll und reicht
   sie nicht an Clients weiter. Clients lesen die daraus folgenden
@@ -1081,7 +1091,8 @@ Belegte Forced-/Edge-Reasons:
   `camera_reopen_failure`, `camera_capture_error`, `camera_open_failure`,
   `camera_runtime_error`, `camera_disconnected`, `camera_connected`,
   `camera_interrupted`, `camera_resumed`, `camera_program_switched`,
-  `camera_first_frame_timeout` (ADR-0012; unter macOS ueber
+  `camera_program_switch_pending`, `camera_first_frame_timeout` (ADR-0012;
+  unter macOS ueber
   `engine.helper_events` statt stdout). `camera_runtime_error`,
   `camera_disconnected` und `camera_first_frame_timeout` loesen zusaetzlich je
   einen `meeting_error` mit demselben Code aus, `camera_stalled` (ohne

@@ -69,11 +69,18 @@ brauchen und in den ersten Sekunden Pausen machen. Die Ueberwachung meldete sie 
 und oeffnete sie nach 3 s neu; der Reopen wartete 4 s auf das erste Bild und startete den Strom danach von vorn. So
 kam die Kamera nie. Ohne Wiederherstellung lief sie.
 
-- **Anlauf-Schonfrist** (`kCameraStallStartupGrace`, 15 s): jede neue Session wird fuer sich beurteilt; bis 15 s nach
-  ihrem Oeffnen zaehlt die Ueberwachung nicht. Danach gelten die Schwellen oben. Nur fuer Backends, die ihre Sessions
-  melden (macOS); Windows bleibt unveraendert.
-- **Reopen wartet 15 s** auf das erste Bild (`kCameraReopenFirstFrameTimeout`). Der warme Wechsel eines Steuerbefehls
-  bleibt bei 4 s, weil er den Steuerkanal haelt.
+- **Anlauf-Schonfrist** (`capture/camera_startup_grace.h`): jede neue Session wird fuer sich beurteilt; bis 15 s nach
+  ihrem Start (der Strom laeuft im geplanten Format, nicht das Oeffnen davor) und mindestens bis 8 s nach ihrem ersten
+  Bild zaehlt die Ueberwachung nicht, und `camera.start` startet sie nicht neu. Danach gelten die Schwellen oben. Nur
+  fuer Backends, die ihre Sessions melden (macOS); Windows bleibt unveraendert.
+- **Reopen wartet 15 s** auf das erste Bild (`kCameraReopenFirstFrameTimeout`), je Geraet: die Versuche anderer Kameras
+  laufen derweil weiter.
+- **Warmer Wechsel mit ausstehendem Umschalten:** der Steuerbefehl wartet weiter hoechstens 4 s, weil er den
+  Steuerkanal haelt. Kommt das erste Bild spaeter, bleibt die neue Session als offene Standby-Kamera bestehen, die
+  Antwort traegt `switch_pending: true`, und das Programm wechselt mit dem ersten Bild innerhalb der Schonfrist von
+  selbst; sonst wird der Wechsel aufgegeben (`camera_first_frame_timeout`). Eine offene Standby-Kamera, die noch
+  anlaeuft, wird beim Waehlen nicht mehr geschlossen (`SwitchOnFrame`). Vorher schloss der Wechsel die Session nach
+  4 s, und jedes erneute Waehlen startete die Kamera neu.
 - **Die Wiederherstellung bleibt an.** Sie ist der Weg, eine Kamera zurueckzuholen, die eine andere App umgestellt hat:
   der Reopen setzt unser Format erneut.
 - **Ehrlicher Fehlertext:** ist die Wiederherstellung aus, verspricht der Fehler zu `camera_stalled` keine mehr.

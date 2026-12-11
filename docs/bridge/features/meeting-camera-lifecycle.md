@@ -41,31 +41,49 @@ Kamera, wenn sie offen ist, sonst die bisherige, sonst die erste offene. PiP ein
 |---|---|
 | keine Kamera laeuft | `OpenFresh` – normales Oeffnen |
 | Ziel offen, gleiche Groesse, liefert Bilder (juengstes Bild < 2 s) | `SwitchPointer` – nur der Programmzeiger wandert, kein Geraetezugriff |
-| Ziel nicht offen | `OpenAndSwap` – neben der laufenden Programmkamera oeffnen; der Zeiger wandert mit dem ersten Bild (Wartezeit hoechstens 4 s) |
-| Ziel ist die Programmkamera selbst und steht (keine Bilder) oder hat eine andere Groesse | `CloseAndOpen` – schliessen und neu oeffnen |
+| Ziel nicht offen | `OpenAndSwap` – neben der laufenden Programmkamera oeffnen; der Zeiger wandert mit dem ersten Bild |
+| Ziel ist eine offene Standby-Kamera in gleicher Groesse, die noch anlaeuft (Anlauf-Schonfrist, noch kein Bild oder eine Pause ihrer ersten Sekunden) | `SwitchOnFrame` – die Session bleibt; der Zeiger wandert mit ihrem naechsten Bild |
+| Ziel ist offen und steht nach seiner Schonfrist, oder hat eine andere Groesse | `CloseAndOpen` – schliessen und neu oeffnen (eine Standby-Kamera uebernimmt dann wie bei `OpenAndSwap` mit dem ersten Bild, die Programmkamera selbst sofort) |
 
-Schlaegt der warme Wechsel fehl (kein Bild innerhalb von 4 s, Geraet nicht zu oeffnen),
-bleibt die bisherige Programmkamera auf Sendung; die Antwort ist `camera_start_failed`
-(bzw. `camera_select_failed`) mit dem Grund, der Helper meldet
-`camera_first_frame_timeout`, die Bridge gibt einen Fehler-Event aus, und `state.get`
-behaelt `camera_running: true` mit dem alten `active_camera_index`. Andere offene Kameras
-bleiben als warme Standbys offen; `camera.stop` schliesst alle.
+Der Befehl wartet hoechstens 4 s auf das Bild, das den Zeiger bewegt
+(`kWarmStartFirstFrameTimeout`); so lange haelt er den Steuerkanal. Kommt es in dieser
+Zeit, antwortet er wie bisher. Kommt es nicht, bleibt die neue Session als offene
+Standby-Kamera bestehen und der Wechsel steht aus: der Bild-Handler bewegt den Zeiger mit
+dem naechsten Bild dieser Session, solange ihre Anlauf-Schonfrist laeuft
+(`camera_startup_grace.h`, 15 s ab ihrem Start, mindestens 8 s nach ihrem ersten Bild).
+Die Antwort ist dann `ok` mit `switch_pending: true`; `camera_index` und
+`state.get.active_camera_index` zeigen weiter die bisherige Kamera, die auf Sendung
+bleibt. Events: `camera_program_switch_pending`, dann `camera_program_switched`
+(`reason: "first_frame"`) oder, wenn der Wechsel aufgegeben wird,
+`camera_first_frame_timeout` (die Bridge gibt dazu einen Fehler-Event aus). Aufgegeben
+wird er, wenn das Bild erst nach der Schonfrist kommt oder die Session vorher endet (ein
+Reopen nach der Schonfrist); das Programm bleibt dann, die Kamera bleibt offen. Ein
+erneutes `camera.select` oder `camera.start` dieser Kamera oeffnet nichts und antwortet
+wieder mit `switch_pending: true`. Jeder andere Steuerbefehl, der Kameras oeffnet oder das
+Programm bewegt (`camera.start` einer anderen Kamera, `camera.select`,
+`camera.program_select`, `camera.open_set`, Neuplanen, `camera.stop`), ersetzt einen
+ausstehenden Wechsel ohne Event.
 
-Die Session der neuen Kamera wird nach den 4 s geschlossen (`kWarmStartFirstFrameTimeout`);
-das Programm wechselt danach nicht mehr von selbst. Ein spaeterer Wechsel kommt nur von einem
-neuen `camera.start` oder `camera.select`, das die Kamera erneut oeffnet. Die 4 s bleiben
-kurz, weil der Befehl den Steuerkanal so lange haelt. Eine offene Standby-Kamera, die noch
-kein Bild hat, ist fuer `decideWarmStart` "steht": waehlt man sie, wird sie geschlossen und
-neu geoeffnet (`CloseAndOpen`).
+Fehlt das Geraet oder laesst es sich nicht oeffnen, bleibt die bisherige Programmkamera
+auf Sendung; die Antwort ist `camera_start_failed` (bzw. `camera_select_failed`) mit dem
+Grund, und `state.get` behaelt `camera_running: true` mit dem alten
+`active_camera_index`. Andere offene Kameras bleiben als warme Standbys offen;
+`camera.stop` schliesst alle.
+
+Ob eine stehende Programmkamera neu geoeffnet wird, entscheidet der Steuerserver
+(`camera.start`, siehe Bildstand-Ueberwachung); `decideWarmStart` schont nur
+Standby-Kameras.
 
 ### `camera.select` (ADR-0012)
 
 - Keine Kamera laeuft: merkt die Programmkamera fuer den naechsten `camera.start`;
   Antwort `{ ok, camera_index, selection_source: "native_helper", opened: false }`.
 - Eine Kamera laeuft: zeigt die gewaehlte Kamera sofort. Ist sie nicht offen, wird sie
-  wie bei `camera.start` warm geoeffnet (`opened: true`). Der Programmzeiger zeigt nie auf
-  eine Kamera ohne Session; ein folgendes `camera.start` derselben Kamera ist idempotent
-  (`reopened: false`).
+  wie bei `camera.start` warm geoeffnet (`opened: true`, bei ausstehendem Wechsel dazu
+  `switch_pending: true`). Der Programmzeiger zeigt nie auf eine Kamera ohne Session; ein
+  folgendes `camera.start` derselben Kamera ist idempotent (`reopened: false`).
+- Die Bridge wartet bis zu 11 s auf die Antwort (`MEETING_HELPER_RPC_TIMEOUTS_MS`), knapp
+  unter dem Relay-Limit von 12 s des schnellen Befehls `meeting_camera_select`.
 
 ## Mikrofon nur fuer den Auto-Director
 
@@ -91,15 +109,16 @@ laufen soll, durch `camera.stop` sofort beendet.
    Abschnitt).
 
 Jeder Versuch schliesst zuerst die tote Session desselben Geraets, oeffnet eine neue,
-wartet bis zu 15 s auf das erste Bild (`kCameraReopenFirstFrameTimeout`) und uebernimmt sie
-dann; eine Programmkamera folgt dem Programmplatz (`camera_reopen_policy.h`), eine
+wartet bis zu 15 s ab ihrem Start auf das erste Bild (`kCameraReopenFirstFrameTimeout`) und
+uebernimmt sie dann; eine Programmkamera folgt dem Programmplatz (`camera_reopen_policy.h`), eine
 PiP-Kamera uebernimmt das Programm nie. Die neue Session setzt das geplante Format erneut
 (`openStream`: Geraeteformat und Bildrate fuer die Groesse des Auftrags, nach
 `startRunning` geprueft). Eine Kamera, die eine andere App in einen anderen Modus
 geschaltet hat, laeuft danach wieder in unserem. Eine Kamera kann nach jedem Start ihres
 Bildstroms mehrere Sekunden bis zum ersten Bild brauchen. Mit 4 s Wartezeit schloss jeder
 Versuch die Session kurz vor dem ersten Bild, und der naechste startete den Strom von
-vorn; so kam eine solche Kamera nie zurueck.
+vorn; so kam eine solche Kamera nie zurueck. Waehrend ein Versuch auf sein erstes Bild
+wartet, laufen die Auftraege anderer Kameras weiter (ein Versuch je Geraet, siehe unten).
 Events wie unter Windows: `camera_reopen_scheduled`, `camera_reopen_attempt`,
 `camera_reopen_success`, `camera_reopen_failure`. Der Fehler steht bis zum Erfolg oder zum
 Stopp sticky in `state.get.camera_last_error` / `camera_last_error_at`. Der Reopen-Worker
@@ -115,7 +134,7 @@ mit der automatischen Regie weg (Stufe 9c des Aufraeum-Plans).
 
 Die Programmschleife fuehrt jede offene Kamera einmal je Takt durch eine eigene
 Ueberwachung: Programm-, PiP- und Standby-Kamera, je Geraet. Ob ein neues Bild kam, steht in
-`openCameraStatus` (Zeit des neuesten Bilds, dazu die Session mit Kennung und Oeffnungszeit;
+`openCameraStatus` (Zeit des neuesten Bilds, dazu die Session mit Kennung und Startzeit;
 nicht im JSON). Backends ohne diese Angabe (Windows, Stub) liefern nur die Programmkamera,
 ueber das Bild, das die Schleife liest, und ohne Session.
 
@@ -136,13 +155,18 @@ ueber das Bild, das die Schleife liest, und ohne Session.
 - Kein Zaehlen, solange fuer die Kamera ein Oeffnen ansteht (`pendingCameraOpens`: ein
   Reopen-Auftrag wartet oder laeuft, ein Steuerbefehl oeffnet sie) und waehrend der
   Aufwach-Schonfrist.
-- Anlauf-Schonfrist (`kCameraStallStartupGrace`, 15 s), nur fuer Backends, die ihre
+- Anlauf-Schonfrist (`capture/camera_startup_grace.h`), nur fuer Backends, die ihre
   Sessions melden (macOS, Test-Kamera): Jede neue Session (ein Steuerbefehl oder ein
-  Reopen hat die Kamera geoeffnet) wird fuer sich beurteilt. Bis 15 s nach ihrem Oeffnen
-  zaehlt kein Takt, vor und nach ihrem ersten Bild. Eine Kamera kann nach dem Start mehrere
-  Sekunden bis zum ersten Bild brauchen und in den ersten Sekunden Pausen von einigen
-  Sekunden machen. Ein Bildstand oder ein Reopen in dieser Zeit wuerde den Strom neu
-  starten, auf den sie gerade wartet. Danach gelten die Regeln oben: Eine Kamera, die nie
+  Reopen hat die Kamera geoeffnet) wird fuer sich beurteilt. Kein Takt zaehlt bis 15 s nach
+  ihrem Start (`kCameraStartupGrace`) und mindestens bis 8 s nach ihrem ersten Bild
+  (`kCameraFirstFrameGrace`). Der Start ist der Moment, ab dem der Strom im geplanten
+  Format laeuft: unter macOS, wenn `startRunning` und das erneute Setzen des Formats
+  zurueckgekehrt sind (beides kann den Strom neu starten), nicht das Oeffnen davor. Eine
+  Session, deren Start noch laeuft, meldet die Lesezeit als Start. Eine Kamera kann nach
+  dem Start mehrere Sekunden bis zum ersten Bild brauchen und in den ersten Sekunden Pausen
+  von einigen Sekunden machen. Ein Bildstand oder ein Reopen in dieser Zeit wuerde den
+  Strom neu starten, auf den sie gerade wartet; ein spaetes erstes Bild behaelt so auch die
+  Pausen danach. Danach gelten die Regeln oben: Eine Kamera, die nie
   ein Bild lieferte, ist 1,5 s spaeter gemeldet und wird nach zwei Fenstern neu geoeffnet,
   mit dem Backoff, den sie schon hat. Eine Kamera, die laenger lief und dann stehen
   bleibt (eine andere App hat sie umgestellt), ist wie bisher nach 1,5 s gemeldet und
@@ -152,9 +176,12 @@ ueber das Bild, das die Schleife liest, und ohne Session.
   Kein Steuerbefehl loescht sie mehr. Das naechste Bild der Kamera (`camera_recovered`)
   oder "keine Kamera laeuft" loescht sie. Ein `camera.start` auf die stehende
   Programmkamera bleibt der Neustart durch den Nutzer; die Flagge bleibt, bis ein Bild
-  kommt. Eine Kamera, die ein Steuerbefehl vor weniger als 1,5 s geoeffnet hat, beurteilt
-  `camera.start` noch nicht: ein zweites `camera.start` direkt nach dem Neustart antwortet
-  idempotent und oeffnet nicht noch einmal. Ein `camera.open_set`, das die laufende
+  kommt. Eine Session, die noch anlaeuft, startet `camera.start` nicht neu: weder in den
+  ersten 1,5 s nach dem Oeffnen durch einen Steuerbefehl (bevor die Schleife die neue
+  Session sieht) noch, solange die Schleife ihre Anlauf-Schonfrist meldet
+  (`MeetingState::programCameraStarting`, auch fuer eine Session aus einem Reopen). Ein
+  zweites `camera.start` direkt nach dem Neustart antwortet idempotent und oeffnet nicht
+  noch einmal. Unter Windows gibt es keine Schonfrist; dort gilt nur die 1,5-s-Regel. Ein `camera.open_set`, das die laufende
   Programmkamera unveraendert laesst (additiv), zaehlt nicht als Oeffnen: ein `camera.start`
   der stehenden Programmkamera direkt danach startet sie neu.
 - Waehrend der Wiederherstellung haelt die Schleife das letzte Bild. Die Kamera bleibt
@@ -175,18 +202,24 @@ delivering frames; restart the camera if it does not come back."; der Code bleib
 ### Reopen-Auftraege und Steuerbefehle (macOS, `capture/camera_reopen_policy.h`)
 
 - Hoechstens ein Auftrag je Geraet.
+- Hoechstens ein Versuch je Geraet; Versuche verschiedener Geraete laufen nebeneinander.
+  Der Worker oeffnet eine Session nach der anderen. Eine Session, die auf ihr erstes Bild
+  wartet, tut das neben den anderen Auftraegen: der Worker wacht beim ersten Bild, bei
+  ihrer Frist oder beim naechsten faelligen Auftrag auf. Eine Kamera, die nicht liefert,
+  haelt so den Reopen einer anderen (auch der Programmkamera) nicht auf.
 - `camera.start` und `camera.select` (`start`) halten nur ihr Geraet: dessen Auftrag
   beginnt keinen Versuch mehr, ein laufender Versuch dieses Geraets wird abgewartet. Ein
   Versuch einer anderen Kamera laeuft weiter und haelt den Befehl nicht auf.
 - Ein Kamerasatz (`camera.open_set`) und ein Neuplanen in anderer Groesse (`reopen`:
   `keyer.configure`, `camera.rotation.set`, `camera.start` mit `recapture`) halten alle
-  Geraete und warten jeden laufenden Versuch ab. Das Neuplanen liest die offenen Kameras
-  erst danach; eine eben zurueckgeholte Kamera bleibt so im Satz.
+  Geraete und warten jeden laufenden Versuch ab, auch einen, der auf sein erstes Bild
+  wartet. Das Neuplanen liest die offenen Kameras erst danach; eine eben zurueckgeholte
+  Kamera bleibt so im Satz.
 - So bekommt ein Geraet nie eine zweite Session neben einem Reopen. Das Warten dauert
   hoechstens einen Versuch (Start der Session plus bis zu 15 s auf das erste Bild).
-- Ein Versuch wartet bis zu 15 s auf das erste Bild; erst dann gilt er als gescheitert und
-  schliesst seine Session. Der naechste Versuch startet also nie einen Strom neu, der noch
-  anlaeuft.
+- Ein Versuch wartet bis zu 15 s ab dem Start seiner Session auf das erste Bild; erst dann
+  gilt er als gescheitert und schliesst seine Session. Der naechste Versuch startet also
+  nie einen Strom neu, der noch anlaeuft.
 - Uebernimmt ein Steuerbefehl eine Session fuer das Geraet, endet dessen Auftrag. Ein
   Kamerasatz beendet die Auftraege der angeschlossenen Geraete, die er nicht anfordert.
   Ein abgezogenes Geraet behaelt seinen Auftrag, denn kein Satz kann es benennen. Ein
@@ -272,9 +305,13 @@ schliesst die Kameras, die er loslassen soll. Skriptbar je Kamera: Bilder ja/nei
 Breite), gemeldetes Format, Listenreihenfolge (Umsortieren, Abziehen, Anstecken),
 langsamer Anlauf (erstes Bild jeder Session erst nach `firstFrameDelay`, danach eine
 Pause von `startupGap`). Sie zaehlt Aufrufe und geoeffnete/geschlossene Sessions je
-Kamera und meldet je Session Kennung, Oeffnungszeit, Bildzahl und Bildalter. Ein warmer
-Wechsel lehnt eine Kamera ab, deren erstes Bild spaeter kommt, als er wartet (4 s), und
-schliesst ihre Session, ohne die Wartezeit abzusitzen.
+Kamera und meldet je Session Kennung, Startzeit (ihr Strom laeuft ab dem Oeffnen),
+Bildzahl und Bildalter. Den warmen Wechsel bildet sie ohne die Wartezeit nach: eine Kamera,
+deren erstes Bild innerhalb von 4 s kommt, uebernimmt sofort; eine spaetere bleibt offen,
+und der Wechsel steht aus, bis ihr erstes Bild innerhalb der Schonfrist kommt (geprueft,
+sobald die Kamera gelesen wird). Ebenso eine offene Standby-Kamera, die noch anlaeuft. Sie
+gibt dieselben Events aus wie macOS (`camera_program_switch_pending`,
+`camera_program_switched`, `camera_first_frame_timeout`).
 
 Nicht nachgebildet: Wiederoeffnen im Hintergrund mit Backoff und Warten auf das erste
 Bild (`recoverCamera` oeffnet sofort neu und uebernimmt die Session vor ihrem ersten
@@ -286,19 +323,24 @@ Start alle Kameras). Der Code in `camera_avfoundation.mm` und
 
 `frame_pipeline_loop_test` faehrt die echte Programmschleife (`runFramePipeline`) auf
 einem Thread mit der Test-Kamera, der Stub-Bildschirmquelle und dem Stub-Recorder,
-gesteuert ueber `handleRpc`, ohne Port und ohne Geraet, CPU-Compositor, etwa 25 s.
-Die Sessions der Test-Kamera gelten dort als vor einer Minute geoeffnet, damit die
-Anlauf-Schonfrist die Pruefungen nach einem Haenger nicht aufhaelt; nur die Pruefung des
-langsamen Anlaufs schaltet das ab.
+gesteuert ueber `handleRpc`, ohne Port und ohne Geraet, CPU-Compositor, etwa 50 s.
+Die Test-Kamera meldet dort keine Sessions (wie Windows, ohne Schonfrist), damit die
+Pruefungen nach einem Haenger sie nicht absitzen muessen; die Pruefungen des langsamen
+Anlaufs, des warmen Wechsels und der Sessions schalten das ein.
 Geprueft: Programmbild nach `open_set` und nach einem Schnitt, die Speicher-Regel ohne
 Leser, ein Formatwechsel der Programmkamera mitten im Strom (andere Bildgroesse, das
-Programm zeigt die neuen Bilder), die Bildstand-Wiederherstellung (Programm- und
-PiP-Kamera genau einmal nach 3 s und wieder nach 5 s, in der Groesse und Bildrate des
-Satzes, eine Standby-Kamera erst nach dem Ende ihres anstehenden Oeffnens, das letzte Bild
-bleibt), ein langsamer Anlauf (erstes Bild nach 5 s, dann 3,5 s Pause: kein Bildstand,
-kein Reopen, die Kamera kommt von selbst auf Sendung), die ausgeschaltete
-Wiederherstellung samt `recovery: false` im Event, die Aufwach-Schonfrist, ein
-`camera.start`, das die Flagge einer
+Programm zeigt die neuen Bilder), die Bildstand-Wiederherstellung ohne Sessions
+(Programm- und PiP-Kamera genau einmal nach 3 s und wieder nach 5 s, eine Standby-Kamera
+erst nach dem Ende ihres anstehenden Oeffnens, das letzte Bild bleibt), dieselbe mit
+Sessions (Schonfrist auf 4 s verkuerzt: Meldung und Reopen erst nach der Schonfrist, in
+Groesse und Bildrate eines Plans, der von der Leinwand abweicht; die neue Session hat
+ihre eigene Schonfrist, `camera.start` startet sie darin nicht neu, der naechste Reopen
+kommt erst danach), ein langsamer Anlauf (erstes Bild nach 5 s, dann 3,5 s Pause: kein
+Bildstand, kein Reopen, die Kamera kommt von selbst auf Sendung), der warme Wechsel auf
+eine langsame Kamera (als anlaufende Standby-Kamera und als geschlossene: ausstehender
+Wechsel, die alte Kamera bleibt bis zum ersten Bild der neuen, eine Session je Kamera,
+kein Bildstand), die ausgeschaltete Wiederherstellung samt `recovery: false` im Event,
+die Aufwach-Schonfrist, ein `camera.start`, das die Flagge einer
 stehenden Kamera nicht loescht, und die Kontinuitaets-Zaehler von `state.get`
 (Bildalter ueber Haenger, Neuoeffnen und Schnitt, Takte ohne Kamerabild, keine Takte
 waehrend eines blockierenden `camera.stop`; siehe `meeting-status-contract.md`).
@@ -328,7 +370,11 @@ oeffnet nichts mehr neu (CTRL-V1, MGR-2, MAC-V4, CTRL-4; `control_server_test`).
 Behoben in `fix/camera-stall-slow-start`: eine Kamera, die nach dem Start Sekunden bis zum
 ersten Bild braucht, wird nicht mehr als haengend gemeldet und neu geoeffnet
 (`frame_pipeline_stall_test`, `frame_pipeline_loop_test`); der Reopen wartet 15 s auf das
-erste Bild (nur gebaut, nicht am Geraet geprueft).
+erste Bild, ohne die Auftraege anderer Kameras aufzuhalten, und der warme Wechsel behaelt
+eine langsam anlaufende Kamera und wechselt mit ihrem ersten Bild
+(`camera_warm_switch_test`, `camera_synthetic_test`, `control_server_test`,
+`frame_pipeline_loop_test`, `camera_reopen_policy_test`; das macOS-Backend nur gebaut,
+nicht am Geraet geprueft).
 
 Welche Zaehler sich je Ausloeser aendern duerfen und wie weit das heute stimmt, fuehrt
 `meeting-continuity-contract.md`; dort stehen auch die Messung am Geraet (Messskript,
@@ -349,22 +395,26 @@ Kamera-Labor `--camera-lab`).
 - Ein Kamerasatz oder ein Neuplanen wartet einen laufenden Reopen-Versuch jeder Kamera
   ab, `camera.start` und `camera.select` nur einen Versuch derselben Kamera. Ein Versuch
   dauert bis zu 20 s (`startRunning`) plus bis zu 15 s auf das erste Bild. So lange steht
-  der Steuerkanal (auch `state.get`), und der Befehl kann sein Zeitlimit von 20 s
-  ueberschreiten. Mit der laengeren Wartezeit des Reopens wird das wahrscheinlicher: ein
-  `camera.start` derselben Kamera, das einen Versuch abwartet, der nie ein Bild bekommt,
-  und danach selbst 4 s auf ein erstes Bild wartet, kommt auf gut 20 s.
+  der Steuerkanal (auch `state.get`). Mit der laengeren Wartezeit des Reopens (vorher 4 s)
+  warten diese Befehle bis zu etwa 11 s laenger als vorher. Ein `camera.start` derselben
+  Kamera, das einen Versuch abwartet, der nie ein Bild bekommt, und danach selbst 4 s auf
+  ein Bild wartet, kann sein Zeitlimit von 20 s ueberschreiten; ein `camera.select` in
+  derselben Lage sein Zeitlimit von 11 s (die Bridge meldet dann einen Fehler, der Helper
+  fuehrt den Wechsel trotzdem zu Ende). `camera.open_set` (25 s) und
+  `camera.rotation.set` (20 s) koennen es ebenso, wenn eine Kamera gerade zurueckgeholt
+  wird. Die Versuche anderer Kameras halten `camera.start` und `camera.select` nicht auf.
 - Die Anlauf-Schonfrist verzoegert auch einen echten Haenger in den ersten 15 s nach dem
-  Oeffnen: eine Kamera, die kurz nach dem Oeffnen stehen bleibt, wird erst nach der Frist
-  gemeldet (16,5 s) und neu geoeffnet (18 s). Windows meldet keine Sessions; dort gilt
-  keine Schonfrist, das Verhalten ist unveraendert.
-- Der warme Wechsel (`camera.start`, `camera.select` neben einer laufenden Programmkamera)
-  wartet weiter 4 s und schliesst danach die neue Session. Eine Kamera, die laenger fuer
-  ihr erstes Bild braucht, kommt auf diesem Weg nicht auf Sendung; jedes erneute Waehlen
-  startet ihren Strom von vorn. `camera.open_set` wartet nicht auf das erste Bild: die
-  Kamera bleibt offen, laeuft unter der Schonfrist an und ist danach per `camera.start`
-  sofort waehlbar (`SwitchPointer`). Den warmen Wechsel so zu aendern, dass er nach der
-  Wartezeit offen bleibt und beim ersten Bild wechselt, ist ein eigener Schritt mit
-  Geraetetest.
+  Start: eine Kamera, die kurz nach dem Oeffnen stehen bleibt, wird erst nach der Frist
+  gemeldet (16,5 s) und neu geoeffnet (18 s), nach einem ersten Bild spaet in der Frist
+  bis zu 8 s spaeter. Windows meldet keine Sessions; dort gilt keine Schonfrist, das
+  Verhalten ist unveraendert.
+- Ein ausstehender warmer Wechsel zeigt sich in `state.get` nicht; nur die Antwort
+  (`switch_pending`) und die Events nennen ihn. Bis zum Wechsel bleibt die neue Kamera
+  eine offene Standby-Kamera, auch wenn der Wechsel spaeter aufgegeben wird; die
+  Ueberwachung behandelt sie dann wie jede Standby-Kamera.
+- Laesst sich bei `CloseAndOpen` einer Standby-Kamera (andere Groesse, oder sie steht nach
+  ihrer Schonfrist) das Geraet nicht wieder oeffnen, fehlt sie danach im Satz, wie vor
+  diesem Stand.
 - Jedes Oeffnen unter macOS startet den Bildstrom mehr als einmal: `startRunning` setzt das
   Geraet auf seinen Standard, danach setzt `verifyAppliedCaptureFormat` das gewaehlte Format
   erneut (`reapplied: true` in `camera_format_selected`). Bei einer langsam anlaufenden
