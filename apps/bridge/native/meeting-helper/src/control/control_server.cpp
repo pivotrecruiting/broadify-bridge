@@ -1,6 +1,7 @@
 #include "control/control_server.h"
 
 #include "capture/camera_capture_plan.h"
+#include "capture/camera_synthetic.h"
 #include "compose/program_geometry.h"
 #include "live/program_stream.h"
 #include "live_stream/viewer_offer_parse.h"
@@ -1691,6 +1692,17 @@ std::string handleRpc(const std::string &line,
                                       : "\"" + jsonEscape(vcam.lastError) + "\"")
            << "}";
     return okResponse(id, result.str());
+  }
+
+  // Fault injection of the test cameras: only in a helper started with
+  // --synthetic-cameras, an unknown method everywhere else.
+  if (method == "camera.synthetic.fault" && options.syntheticCameras) {
+    if (auto *synthetic = dynamic_cast<SyntheticCameraSource *>(&camera)) {
+      std::string error;
+      const std::string result = synthetic->applyFaultRequest(line, error);
+      return error.empty() ? okResponse(id, result)
+                           : errorResponse(id, "invalid_params", error);
+    }
   }
 
   return errorResponse(id, "unknown_method", "Unknown meeting-helper method: " + method);

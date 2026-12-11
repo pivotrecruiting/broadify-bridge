@@ -151,6 +151,33 @@ weiter. Die Werte werden in Lifecycle-Logs nicht ausgegeben. `--parent-pid`
 aktiviert den Orphan-Watchdog, damit der Helper nach einem Bridge-Absturz Kamera
 und VCam nicht weiter belegt.
 
+### Test-Kameras (`--synthetic-cameras`)
+
+Nur fuer Tests und Dauerlaeufe; die Bridge setzt den Schalter nie. Mit
+`--synthetic-cameras` nimmt der Helper statt AVFoundation bzw. Media Foundation
+die skriptbare Test-Kamera (`capture/camera_synthetic.h`). Kein Geraet wird
+geoeffnet. Die Liste hat zwei Kameras (`synthetic-camera-1`, `synthetic-camera-2`),
+jede liefert ein einfarbiges Bild in der angeforderten Groesse und Bildrate.
+Bildschirmfreigabe, Aufnahme und virtuelle Kamera bleiben die echten.
+
+Nur in diesem Modus gibt es den Fehler-Befehl `camera.synthetic.fault`
+(sonst `unknown_method`):
+
+```json
+{"id":"f1","method":"camera.synthetic.fault","stable_key":"synthetic-camera-2","delivering":false}
+{"id":"f2","method":"camera.synthetic.fault","stable_key":"synthetic-camera-1","open_delay_ms":1500,"open_fails":false}
+{"id":"f3","method":"camera.synthetic.fault","devices":["synthetic-camera-2","synthetic-camera-1","usb-neu"]}
+```
+
+- `delivering: false` laesst die Kamera haengen (keine Bilder, kein Fehler).
+- `open_delay_ms` macht jedes Oeffnen langsam, `open_fails: true` laesst es scheitern.
+- `devices` setzt die Liste neu: Reihenfolge, abgezogene Kamera (fehlt), neue
+  Kamera (neuer Schluessel).
+
+Die Antwort listet jede bekannte Kamera mit Skript, Listenplatz und der Zahl der
+geoeffneten und geschlossenen Sessions. Regeln und Grenzen der Test-Kamera:
+`docs/bridge/features/meeting-camera-lifecycle.md`, Abschnitt "Test-Kamera".
+
 ## Refine-Width-Messung (vor Default-Flip)
 
 Vor einer Anhebung der Defaults muss das Feldprotokoll auf mindestens diesen

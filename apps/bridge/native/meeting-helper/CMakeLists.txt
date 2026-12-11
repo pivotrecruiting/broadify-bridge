@@ -83,6 +83,7 @@ set(MEETING_HELPER_SOURCES
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
   src/capture/camera_capture_plan.cpp
+  src/capture/camera_synthetic.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
   src/capture/screen_capture_source.cpp
@@ -484,6 +485,11 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(camera_warm_switch_test
     tests/camera_warm_switch_test.cpp
   )
+  # The scriptable test camera (also the helper's --synthetic-cameras mode).
+  add_executable(camera_synthetic_test
+    tests/camera_synthetic_test.cpp
+    src/capture/camera_synthetic.cpp
+  )
   add_executable(frame_pipeline_gating_test
     tests/frame_pipeline_gating_test.cpp
     src/pipeline/frame_pipeline_gating.cpp
@@ -618,6 +624,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
     src/capture/camera_source.cpp
+    src/capture/camera_synthetic.cpp
     src/capture/screen_capture_source.cpp
     src/capture/screen_capture_stub.cpp
     src/output/vcam_controller.cpp
@@ -681,6 +688,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_reopen_policy_test
     camera_set_plan_test
     camera_warm_switch_test
+    camera_synthetic_test
     latest_frame_slot_test
     guarded_frame_slot_test
     screen_capture_source_test
@@ -766,6 +774,57 @@ if(MEETING_HELPER_BUILD_TESTS)
     target_link_libraries(vcam_shm_publisher_test PRIVATE advapi32)
     add_test(NAME vcam_shm_publisher_test COMMAND vcam_shm_publisher_test)
   endif()
+
+  # The real program loop (runFramePipeline) on a thread with the synthetic
+  # camera, driven through handleRpc: the helper's sources without main.cpp
+  # and without anything that reaches a device (the camera and screen capture
+  # backends, src/recorder, src/live with the program stream, src/macos), the
+  # recorder and stream stubs in their place. Built without the ONNX
+  # Runtime/OpenVINO defines like matting_backend_test; the CPU compositor is
+  # forced so the run is the same with and without a GPU.
+  set(FRAME_PIPELINE_LOOP_TEST_SOURCES ${MEETING_HELPER_SOURCES})
+  list(FILTER FRAME_PIPELINE_LOOP_TEST_SOURCES EXCLUDE REGEX
+    "^src/(main\\.cpp|live/|macos/|recorder/|capture/(camera_(avfoundation|mediafoundation|stub)|screen_capture_(sck|wgc))\\.)"
+  )
+  list(APPEND FRAME_PIPELINE_LOOP_TEST_SOURCES
+    tests/frame_pipeline_loop_test.cpp
+    src/live/program_stream_stub.cpp
+    src/recorder/meeting_recorder_stub.cpp
+  )
+  add_executable(frame_pipeline_loop_test ${FRAME_PIPELINE_LOOP_TEST_SOURCES})
+  target_include_directories(frame_pipeline_loop_test PRIVATE
+    src
+    Shared/include
+    ../vcam-helper/Shared/include
+    ../framebus/include
+    third_party/stb
+  )
+  target_link_libraries(frame_pipeline_loop_test PRIVATE helper_common live_stream_core)
+  if(WIN32)
+    target_compile_definitions(frame_pipeline_loop_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    # The helper's list (compositor, keyer runtime, control server, QoS).
+    target_link_libraries(frame_pipeline_loop_test PRIVATE ws2_32 mf mfplat mfreadwrite mfuuid ole32 shlwapi shell32 d3d11 dxgi d3d12 d3dcompiler avrt winmm dbghelp advapi32 windowsapp dwmapi)
+  elseif(APPLE)
+    target_link_libraries(frame_pipeline_loop_test PRIVATE pthread
+      "-framework Accelerate"
+      "-framework CoreGraphics"
+      "-framework CoreImage"
+      "-framework CoreML"
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework ImageIO"
+      "-framework Metal"
+      "-framework MetalPerformanceShaders"
+      "-framework Vision"
+    )
+  else()
+    target_link_libraries(frame_pipeline_loop_test PRIVATE pthread dl)
+  endif()
+  add_test(NAME frame_pipeline_loop_test COMMAND frame_pipeline_loop_test)
+  set_tests_properties(frame_pipeline_loop_test PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0;BROADIFY_MEETING_GPU_COMPOSITOR_D3D11=0"
+  )
 
   if(APPLE)
     # Exercises the production AVAssetWriter configuration across fragment

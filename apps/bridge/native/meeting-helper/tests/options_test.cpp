@@ -71,6 +71,12 @@ int main() {
   const Options uhdPortraitBad = parseOptions(std::vector<std::string>{
       "meeting-helper", "--camera-uhd-portrait-max-fps", "x"});
   CHECK(uhdPortraitBad.cameraUhdPortraitMaxFps == 0u);
+  // Test cameras only on request; the flag takes no value.
+  CHECK(!defaults.syntheticCameras);
+  const Options synthetic = parseOptions(std::vector<std::string>{
+      "meeting-helper", "--synthetic-cameras", "--run"});
+  CHECK(synthetic.syntheticCameras);
+  CHECK(synthetic.run);
 
   // Capture backends are always asked for a landscape size: a landscape
   // canvas passes through unchanged, a portrait canvas is transposed.
