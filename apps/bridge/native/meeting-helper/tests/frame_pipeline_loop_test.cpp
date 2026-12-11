@@ -2,7 +2,8 @@
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
 // port: the frame store the outputs read is checked directly. Runs about
-// fifty seconds of wall time, most of it in the stall and slow-start checks.
+// fifty-six seconds of wall time, most of it in the stall and slow-start
+// checks.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "control/control_server.h"
