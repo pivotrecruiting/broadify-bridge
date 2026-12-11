@@ -89,6 +89,25 @@ describe("GraphicsOutputSupervisor", () => {
     expect(supervisor.getState()).toMatchObject({ active: true, attempt: 3 });
   });
 
+  it("says that it waits for the device once no attempt is scheduled", async () => {
+    const { supervisor, deps } = createSupervisor();
+    deps.reapply.mockRejectedValue(new Error("no device"));
+
+    supervisor.start({ reason: "init_failed", config: createConfig() });
+    await jest.advanceTimersByTimeAsync(100 + 200 + 200);
+
+    const reasons = deps.publishStatus.mock.calls.map(([reason]) => reason);
+    expect(reasons.at(-1)).toBe("output_recovery_waiting_for_device");
+    // One per attempt that really was scheduled.
+    expect(
+      reasons.filter((reason) => reason === "output_recovery_scheduled"),
+    ).toHaveLength(3);
+    expect(supervisor.getState()).toMatchObject({
+      active: true,
+      nextRetryAt: null,
+    });
+  });
+
   it("reapplies immediately when the target device reappears", async () => {
     const { supervisor, deps, emitDeviceChange } = createSupervisor({
       isTargetPresent: jest.fn(() => true),

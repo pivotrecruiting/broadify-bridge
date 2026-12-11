@@ -107,8 +107,19 @@ sequenceDiagram
   Stub-Adapter aktiv, `graphics_error` (typisierter Code, z. B.
   `output_device_not_found`, sonst `renderer_error`/`output_helper_error`),
   Supervisor `init_failed` mit Backoff 2 s → 60 s (max. 6 Versuche, danach
-  Warten auf Device-Change). Bei Erfolg `graphics_status` mit
+  Warten auf Device-Change). Jeder geplante Versuch meldet `graphics_status`
+  mit `reason: output_recovery_scheduled`; sind die Versuche aufgebraucht,
+  meldet der Supervisor einmal `reason: output_recovery_waiting_for_device`
+  (`outputRecovery.nextRetryAt` ist dann `null`), statt einen Versuch
+  anzukündigen, den es nicht gibt. Bei Erfolg `graphics_status` mit
   `reason: outputs_configured`.
+- Das Warten auf den Device-Change hängt an der Geräteüberwachung. Die
+  DeckLink-Überwachung (`watchDecklinkDevices`) startet ihren Helper nach einem
+  Exit mit Backoff neu (1 s → 30 s). Acht Exits in Folge ohne stabilen Lauf
+  beenden sie für diesen Bridge-Lauf (ein Helper, der gar nicht laufen kann,
+  wird nicht endlos neu gestartet). Lief der Helper mindestens 60 s, beginnt
+  das Budget neu: Abstürze über einen langen Bridge-Lauf summieren sich nicht
+  mehr, und das Hot-Plug bleibt erhalten.
 - Alte Web-App ohne `mode_activate`: nach einem Bridge-Neustart bleibt der
   Studio-Output unkonfiguriert, bis `graphics_configure_outputs` gesendet wird.
 

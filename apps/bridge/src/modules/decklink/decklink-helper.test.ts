@@ -643,6 +643,33 @@ describe("decklink-helper", () => {
       jest.useRealTimers();
     });
 
+    it("starts with a fresh restart budget after the watch helper ran stably", async () => {
+      jest.useFakeTimers();
+      const children: ReturnType<typeof createMockChild>[] = [];
+      mockSpawn.mockImplementation(() => {
+        const child = createMockChild();
+        children.push(child);
+        return child;
+      });
+
+      const { watchDecklinkDevices } = require("./decklink-helper.js");
+      watchDecklinkDevices(() => {});
+      // Twelve crashes over a long bridge run, each after ten minutes of
+      // normal watching: more than the budget of quick exits in a row.
+      for (let index = 0; index < 12; index += 1) {
+        await jest.advanceTimersByTimeAsync(10 * 60_000);
+        children.at(-1)?.emit("exit", 1, null);
+        // Back after the first backoff step, as after the first crash.
+        await jest.advanceTimersByTimeAsync(1_000);
+        expect(mockSpawn).toHaveBeenCalledTimes(index + 2);
+      }
+
+      expect(mockLogger.error).not.toHaveBeenCalledWith(
+        expect.stringContaining("Watch process restart attempts exhausted"),
+      );
+      jest.useRealTimers();
+    });
+
     it("stops restarting after maxAttempts", async () => {
       jest.useFakeTimers();
       const children = Array.from({ length: 9 }, () => createMockChild());

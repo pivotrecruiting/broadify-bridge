@@ -97,6 +97,10 @@ export class GraphicsOutputSupervisor {
       this.deps.logger.error(
         "[GraphicsOutputSupervisor] Recovery attempts exhausted; waiting for device change",
       );
+      // Nothing is scheduled any more: the next attempt comes only when the
+      // target device reappears. Say so instead of announcing a retry.
+      this.deps.publishStatus("output_recovery_waiting_for_device");
+      return;
     }
     this.deps.publishStatus("output_recovery_scheduled");
   }
