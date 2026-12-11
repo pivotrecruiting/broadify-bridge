@@ -96,10 +96,49 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
 12. `camera_reopen_policy_test`: another device's job goes on beside a running attempt; fails with the old
     single-attempt rule. `meeting-helper-timeouts.test.ts`: `camera.select` 11 s, below the relay timeout.
 
+## Plan, round 2 (verification findings on the round-1 fixes)
+13. Every explicit program choice ends a pending warm switch: `CameraSource::cancelPendingProgramSwitch` (default
+    none pending); the control server calls it where `camera.select`/`camera.start` of the camera on air answer
+    without the backend. macOS and the test camera emit `camera_program_switch_cancelled` for every pending switch an
+    explicit choice ends (that call, a start, a set, a re-plan, a select, a program select, an auto-director cut, a
+    stop). The bridge forwards it as a status publish without an error event.
+14. The grace start is bounded: `cameraStartupGraceStart` counts from the session's start, the read time before it
+    returned, and from `kCameraSessionStartBudget` (20 s, the macOS start timeout) after the open at the latest.
+    macOS keeps each stream's open time and uses the rule for the reported start, "starting" and the pending
+    switch's end.
+15. A pending switch keeps the program plan and open time of the camera on air: the awaited camera's plan waits in
+    `MeetingState::pendingProgramCameraPlan`; the loop makes it the program plan once that camera is the program and
+    drops it once the switch ends otherwise; the choice of the camera on air and any recorded program plan drop it.
+16. `openAndTakeProgram` (macOS, test camera) takes the program at once when the pointer already holds the index (the
+    program camera's session was gone): no pending switch, no `switch_pending`, no late timeout.
+
+## Acceptance criteria, round 2
+13. `control_server_test`: `camera.select` and `camera.start` of the camera on air during a pending switch open
+    nothing, end it with one `camera_program_switch_cancelled`, and the slow camera's first frame leaves the program;
+    fails before ("choosing the camera on air did not end the pending switch"). `camera_synthetic_test`: the cancel
+    call, a start of another camera, a program select, a select, a set and a stop each end a pending switch once
+    with the event, and the awaited frame no longer moves the program. `meeting-helper-manager.test.ts`: the event is
+    forwarded without an error event.
+14. `frame_pipeline_stall_test`: the pure rule (read time, returned start, 20 s cap, a start after the cap) and a
+    session whose start never returns: stalled at about 36.5 s, reopened at about 38 s, at 25/30/50/60 fps; fails
+    with the unbounded rule.
+15. `control_server_test` (portrait, 4K camera on air, 1080p camera awaited): plan and open time stay through the
+    pending switch, its end by the grace and a cancel; the awaited plan becomes the program plan when the switch is
+    made; fails before. `frame_pipeline_loop_test`: the loop settles the waiting plan after the switch; fails without
+    the loop's settle.
+16. `camera_synthetic_test` and `control_server_test`: a start of the program camera without a session takes the
+    program at once with a late first frame, no `switch_pending`, no timeout event; both fail before.
+17. `npm run lint`, `npm run build:bridge`, `npm run test:jest`, `npm run test:release-contracts`, helper ctest pass.
+
 ## Review
-- Round: 1/3
-- Verdict: round 1 findings fixed (1 must_fix, 3 should_fix, 3 nits).
+- Round: 2/3
+- Verdict: round 2 findings fixed (1 must_fix, 1 should_fix, 2 nits).
 - Must-fix (open): none known.
+- Fixed in round 2:
+  - must_fix a pending switch survived the choice of the camera on air (plan 13).
+  - should_fix the grace of a session whose start never returns had no end (plan 14).
+  - nit the awaited camera's plan replaced the program plan during a pending switch (plan 15).
+  - nit a start of the session-less program camera left a pending switch for its own index (plan 16).
 - Fixed in round 1:
   - must_fix warm switch: pending switch, `SwitchOnFrame`, no restart on repeated choice (plan 9).
   - should_fix grace start: grace from the stream start and past the first frame (plan 7).
@@ -111,14 +150,17 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
   - nit aged sessions in the loop test: main sequence without sessions, new check with sessions (plan 12).
 - Notes (non-blocking):
   - A pending warm switch is not in `state.get`; only the answer and the events show it.
+  - The loop settles the waiting plan once per tick; a control call in the tick after a switch still sees the old
+    program plan (as it sees the old `state.activeCameraIndex`).
+  - A stall reopen of a standby (also the awaited camera) asks for the program plan's size, as before.
   - A camera set or a re-plan waits for every running reopen attempt, now up to 15 s for a first frame;
     `camera.start`/`camera.select` of the same camera likewise; their RPC timeouts (20 s / 11 s) can pass.
   - A real stall within the grace is reported after it (16.5 s, up to 8 s later after a late first frame).
   - Every macOS open still starts the stream more than once (`verifyAppliedCaptureFormat`); not changed here.
   - `CloseAndOpen` of a standby whose device then fails to open loses that standby, as before.
 - Handoff to human (if any): device test of the slowly starting camera on macOS (open, standby, warm switch to
-  it, reopen after another app reconfigured it, a second camera's reopen while the slow one waits), only after
-  the owner's go.
+  it, backing out of that switch by choosing the camera on air, reopen after another app reconfigured it, a second
+  camera's reopen while the slow one waits), only after the owner's go.
 
 ## Verification
 - [x] Tests pass: helper ctest 84 of 84 via `npm run test:meeting-helper-native` (126.4 s;
@@ -133,4 +175,13 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
       without the grace; the per-device policy test fails with the single-attempt rule.
 - [x] Each round-1 commit was built in the working tree and its touched tests run before it was committed (no
       separate checkout per commit).
+- [x] Round 2: helper ctest 84 of 84 (`ctest --test-dir apps/bridge/native/meeting-helper/build`, 126.5 s;
+      `frame_pipeline_loop_test` 50.6 s); `npm run lint` (exit 0); `npm run build:bridge` (exit 0);
+      `npm run test:jest` 250 suites, 3471 tests; `npm run test:release-contracts` 143 of 143.
+- [x] Round 2, before the fixes: `control_server_test` failed ("choosing the camera on air did not end the pending
+      switch"; "a pending warm switch took the plan or open time of the camera it waits for"; "a camera.start of the
+      program camera without a session left a pending switch"); `camera_synthetic_test` failed (no cancel; a pending
+      switch for the program's own index); `frame_pipeline_stall_test` failed with the unbounded rule (pure rule and
+      "stalled 36.5 s after its open"); `frame_pipeline_loop_test` failed without the loop's settle;
+      `meeting-helper-manager.test.ts` failed without the forwarded event.
 - [ ] Device test: none. `camera_avfoundation.mm` is only built; nothing ran against a camera.
