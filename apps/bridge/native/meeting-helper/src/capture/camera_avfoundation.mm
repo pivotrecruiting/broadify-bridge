@@ -145,7 +145,9 @@ bool requestCameraAccessBlockingOnMainThread() {
 
 // Upper bound for the parallel startRunning of a set; a session that takes
 // longer keeps starting in the background and is reported by the event.
-constexpr auto kSessionStartTimeout = std::chrono::seconds(20);
+// The startup grace of such a session counts from this bound at the latest
+// (camera_startup_grace.h).
+constexpr auto kSessionStartTimeout = kCameraSessionStartBudget;
 std::string microphoneAuthorizationStatus() {
   return authorizationStatusToString(
       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);
@@ -713,8 +715,9 @@ class AvFoundationCameraSource final : public CameraSource {
           stream.hasFrame ? static_cast<int64_t>(steadyAgeMs(stream.lastFrameAt, now)) : -1;
       status.latestFrameNs = stream.hasFrame ? stream.latestFrame.timestampNs : 0u;
       status.sessionId = stream.token;
-      // Still in startRunning or the format re-apply: its grace has not begun.
-      status.sessionStartedAt = stream.sessionStarted ? stream.startedAt : now;
+      // Still in startRunning or the format re-apply: its grace has not
+      // begun, up to kCameraSessionStartBudget after the open.
+      status.sessionStartedAt = graceStartLocked(stream, now);
       const auto committed = streams_.find(stream.cameraIndex);
       status.pending = committed == streams_.end() || committed->second.get() != &stream;
       result.push_back(status);
@@ -1116,10 +1119,13 @@ class AvFoundationCameraSource final : public CameraSource {
     // Its first frame (the startup grace runs at least kCameraFirstFrameGrace
     // past it).
     std::optional<std::chrono::steady_clock::time_point> firstFrameAt;
-    // startRunning and the format re-apply returned (set by startStreams;
-    // guarded by mutex_), and when: the stream runs in the planned format
-    // from then on, and its startup grace counts from there
-    // (CameraStreamStatus::sessionStartedAt; the session id is `token`).
+    // When it was opened (its token assigned), and when startRunning and the
+    // format re-apply returned (set by startStreams; guarded by mutex_): the
+    // stream runs in the planned format from then on, and its startup grace
+    // counts from there, from kCameraSessionStartBudget after the open at the
+    // latest (graceStartLocked; CameraStreamStatus::sessionStartedAt; the
+    // session id is `token`).
+    std::chrono::steady_clock::time_point openedAt{};
     bool sessionStarted = false;
     std::chrono::steady_clock::time_point startedAt{};
     // V3 auto-director: paired microphone level (smoothed RMS, 0..1).
@@ -1190,13 +1196,26 @@ class AvFoundationCameraSource final : public CameraSource {
     }
   }
 
-  // The session of `stream` is in its startup grace at `now`
-  // (camera_startup_grace.h); one whose start has not returned is too.
+  // Where the startup grace of `stream` counts from at `now`
+  // (camera_startup_grace.h): its start, the read time while that has not
+  // returned, kCameraSessionStartBudget after its open at the latest.
   // Caller holds mutex_.
+  static std::chrono::steady_clock::time_point graceStartLocked(
+      const CameraStream &stream, std::chrono::steady_clock::time_point now) {
+    return cameraStartupGraceStart(
+        stream.openedAt,
+        stream.sessionStarted
+            ? std::optional<std::chrono::steady_clock::time_point>(stream.startedAt)
+            : std::nullopt,
+        now);
+  }
+
+  // The session of `stream` is in its startup grace at `now`; one whose
+  // start has not returned is too, until its budget runs out. Caller holds
+  // mutex_.
   static bool startingLocked(const CameraStream &stream,
                              std::chrono::steady_clock::time_point now) {
-    return !stream.sessionStarted ||
-           now < cameraStartupGraceEnd(stream.startedAt, stream.firstFrameAt);
+    return now < cameraStartupGraceEnd(graceStartLocked(stream, now), stream.firstFrameAt);
   }
 
   static const CameraInfo *findCamera(const std::vector<CameraInfo> &cameras, int cameraIndex) {
@@ -1405,6 +1424,7 @@ class AvFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stream->token = ++nextStreamToken_;
+      stream->openedAt = std::chrono::steady_clock::now();
       streamsByToken_[stream->token] = stream;
       noteCameraSessionOpened(cameraId);
     }
@@ -1597,10 +1617,9 @@ class AvFoundationCameraSource final : public CameraSource {
       }
       const uint64_t token = stream->token;
       pendingProgramToken_ = token;
+      const auto now = std::chrono::steady_clock::now();
       pendingProgramUntil_ =
-          stream->sessionStarted
-              ? cameraStartupGraceEnd(stream->startedAt, stream->firstFrameAt)
-              : std::chrono::steady_clock::now() + kCameraStartupGrace;
+          cameraStartupGraceEnd(graceStartLocked(*stream, now), stream->firstFrameAt);
       frameCv_.wait_for(lock, kWarmStartFirstFrameTimeout, [&] {
         return pendingProgramToken_ != token || sessionGeneration_ != generation;
       });

@@ -13,6 +13,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -628,6 +629,41 @@ void testGraceCountsFromTheStart() {
   }
 }
 
+// A session whose start never returns (startRunning or the format re-apply
+// hangs) reports the read time only up to kCameraSessionStartBudget (20 s)
+// after its open; its grace counts from there. Before, it counted as
+// starting for good: never stalled, never reopened, and camera.start spared
+// it.
+void testStartThatNeverReturns() {
+  using broadify::meeting::cameraStartupGraceStart;
+  using broadify::meeting::kCameraSessionStartBudget;
+  expect(cameraStartupGraceStart(kBase, std::nullopt, kBase + seconds(5)) == kBase + seconds(5),
+         "a start that has not returned counts from the read time");
+  expect(cameraStartupGraceStart(kBase, kBase + seconds(6), kBase + seconds(30)) ==
+             kBase + seconds(6),
+         "a start that returned counts from its return");
+  expect(cameraStartupGraceStart(kBase, std::nullopt, kBase + seconds(60)) ==
+             kBase + kCameraSessionStartBudget,
+         "a start that never returns counts from 20 s after the open");
+  expect(cameraStartupGraceStart(kBase, kBase + seconds(25), kBase + seconds(30)) ==
+             kBase + kCameraSessionStartBudget,
+         "a start that returns after 20 s counts from 20 s after the open");
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    CameraStallWatch watch;
+    const Timeline timeline = runSession(
+        watch, tick, seconds(45), [](CameraStallClock::duration since, CameraStallTick &next) {
+          next.sessionStartedAt = cameraStartupGraceStart(kBase, std::nullopt, kBase + since);
+        });
+    expect(timeline.stalled.size() == 1u &&
+               around(timeline.stalled[0], kCameraSessionStartBudget + milliseconds(16500), tick),
+           at(fps, "a session whose start never returns is stalled 36.5 s after its open"));
+    expect(!timeline.reopens.empty() &&
+               around(timeline.reopens[0], kCameraSessionStartBudget + seconds(18), tick),
+           at(fps, "and reopened 38 s after it"));
+  }
+}
+
 CameraStallStream sessionStream(const std::string &key, int index, CameraStallRole role,
                                 uint64_t latestFrameNs) {
   CameraStallStream result = stream(key, index, role, latestFrameNs);
@@ -736,6 +772,7 @@ int main() {
   testStopAfterNormalRunning();
   testLateFirstFrame();
   testGraceCountsFromTheStart();
+  testStartThatNeverReturns();
   testStartupGraceForEveryRole();
   testProgramStarting();
   std::cout << "frame_pipeline_stall_test passed" << std::endl;

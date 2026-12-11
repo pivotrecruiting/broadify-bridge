@@ -83,9 +83,10 @@ struct CameraStreamStatus {
   // The capture session behind this stream: an id unique per open (0: the
   // backend does not report its sessions) and when its stream started in the
   // planned format (macOS: startRunning and the format re-apply returned). A
-  // session whose start has not returned yet reports the time of the read.
-  // The stall watch gives every new session its startup grace from there
-  // (camera_startup_grace.h). Not in the JSON.
+  // session whose start has not returned yet reports the time of the read,
+  // up to kCameraSessionStartBudget after its open
+  // (cameraStartupGraceStart). The stall watch gives every new session its
+  // startup grace from there (camera_startup_grace.h). Not in the JSON.
   uint64_t sessionId = 0;
   std::chrono::steady_clock::time_point sessionStartedAt{};
 };

@@ -101,7 +101,8 @@ class CameraStallWatch {
       windowsTowardReopen_ = 0u;
     }
     if (tick.sessionId != 0u) {
-      // A session whose start has not returned yet reports the read time.
+      // A session whose start has not returned yet reports the read time,
+      // up to kCameraSessionStartBudget after its open.
       sessionStartedAt_ = tick.sessionStartedAt;
     }
     const bool frameArrived = tick.latestFrameNs != 0u && tick.latestFrameNs != lastFrameNs_;
