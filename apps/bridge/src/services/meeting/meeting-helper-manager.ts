@@ -344,6 +344,18 @@ export function resolveMeetingHelperForwardedEnvArgs(
 }
 
 /**
+ * `--stall-recovery 0|1` when `BROADIFY_MEETING_STALL_RECOVERY` overrides the
+ * helper's default (a camera that delivers no frames is reopened on macOS,
+ * only reported on Windows); nothing otherwise.
+ */
+export function resolveMeetingHelperStallRecoveryArgs(
+  environment: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const value = environment.BROADIFY_MEETING_STALL_RECOVERY;
+  return value === "0" || value === "1" ? ["--stall-recovery", value] : [];
+}
+
+/**
  * `--camera-uhd-portrait-max-fps <n>` where `camera_uhd_portrait` is released
  * (`getMeetingCameraUhdPortrait`): the highest of its frame rates. Nothing
  * otherwise, which the helper reads as "this host does not capture 4K for a
@@ -1599,6 +1611,7 @@ export class MeetingHelperManager {
         "--event-log",
         resolveHelperEventLogPath(),
         ...resolveMeetingHelperCameraUhdPortraitArgs(),
+        ...resolveMeetingHelperStallRecoveryArgs(),
         ...resolveMeetingHelperForwardedEnvArgs(),
       ];
 

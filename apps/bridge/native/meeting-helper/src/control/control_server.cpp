@@ -7,6 +7,7 @@
 #include "live_stream/viewer_offer_parse.h"
 
 #include "output/vcam_controller.h"
+#include "pipeline/camera_stall_watch.h"
 #include "preview/preview_frame_store.h"
 #include "preview/vcam_shm_ring_win.h"
 #include "preview/vcam_writer_generation.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -337,10 +339,36 @@ CameraCapturePlan planProgramCamera(MeetingState &state, const Options &options,
   return planCameraCapture(input);
 }
 
-void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &plan) {
+// A control call left the program camera running with `plan` (camera.start,
+// camera.select, camera.open_set, a re-plan): the plan, and when it opened
+// the camera unless `opened` is false (an additive camera.open_set kept the
+// running program session as it was).
+void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &plan,
+                               bool opened = true) {
   std::lock_guard<std::mutex> lock(state.mutex);
   state.programCameraPlanned = true;
   state.programCameraPlan = plan;
+  if (opened) {
+    state.programCameraOpenedAt = std::chrono::steady_clock::now();
+  }
+}
+
+// Whether the program camera's device has another capture session than in
+// `sessionsBefore` (the backend's session ledger, camera_session_ledger.h):
+// the call in between opened it. True when the backend names no program
+// camera, since nothing then tells a kept session apart.
+bool programCameraSessionChanged(
+    const CameraSource &camera,
+    const std::map<std::string, CameraSessionCounts> &sessionsBefore) {
+  const std::string key = camera.activeCameraStableKey();
+  if (key.empty()) {
+    return true;
+  }
+  const std::map<std::string, CameraSessionCounts> sessionsAfter = camera.cameraSessions();
+  const auto before = sessionsBefore.find(key);
+  const auto after = sessionsAfter.find(key);
+  return before == sessionsBefore.end() || after == sessionsAfter.end() ||
+         before->second.sessionToken != after->second.sessionToken;
 }
 
 // The reason each camera of an open set gives on its own (its own plan), for
@@ -397,7 +425,6 @@ bool reopenCameraSetWithPlan(CameraSource &camera, MeetingState &state,
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = camera.isRunning();
     state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-    state.cameraStalled = false;
     markProgramDirty(state);
   }
   if (reopened) {
@@ -444,9 +471,6 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraRunning = camera.isRunning();
     state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-    if (started) {
-      state.cameraStalled = false;
-    }
     markProgramDirty(state);
   }
   ProgramCameraStart result;
@@ -997,10 +1021,16 @@ std::string handleRpc(const std::string &line,
       return errorResponse(id, "camera_start_failed",
                            "Requested camera stable_key is not available.");
     }
+    // A stalled program camera (the program loop's flag, set until it
+    // delivers a frame again) is opened again: camera.start is the restart.
+    // A camera opened less than one stall window ago is not judged yet: a
+    // restart answers before the new session's first frame, and a repeated
+    // camera.start (other clients' connection flows) must not restart it.
     bool cameraStalled = false;
     {
       std::lock_guard<std::mutex> lock(state.mutex);
-      cameraStalled = state.cameraStalled;
+      const auto openedFor = std::chrono::steady_clock::now() - state.programCameraOpenedAt;
+      cameraStalled = state.cameraStalled && openedFor >= kCameraStallWindow;
     }
     if (!cameraStalled && activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
       // Same camera again: no reopen (connection flows of other clients
@@ -1023,7 +1053,6 @@ std::string handleRpc(const std::string &line,
       std::lock_guard<std::mutex> lock(state.mutex);
       state.cameraRunning = true;
       state.activeCameraIndex = cameraIndex;
-      state.cameraStalled = false;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
     const ProgramCameraStart opened = openProgramCamera(
@@ -1034,27 +1063,17 @@ std::string handleRpc(const std::string &line,
     return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
   }
 
-  if (method == "camera.reopen") {
-    if (!camera.isRunning()) {
-      return okResponse(id, "{\"ok\":true,\"reopened\":false}");
-    }
-    const CameraCapturePlan plan = planProgramCamera(
-        state, options, camera.listCameras(), camera.activeCameraIndex());
-    const bool reopened = camera.reopen(plan.width, plan.height, options.fps);
-    if (reopened) {
-      rememberProgramCameraPlan(state, plan);
-    }
+  // The machine woke or was unlocked (the desktop app's power hook). No
+  // camera is touched: the stall watch only pauses for kCameraWakeGrace, so a
+  // session the system resumes by itself is not reopened, and one that stays
+  // without frames is reopened by the watch afterwards.
+  if (method == "camera.wake") {
     {
       std::lock_guard<std::mutex> lock(state.mutex);
-      state.cameraRunning = camera.isRunning();
-      state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-      state.cameraStalled = !reopened;
-      markProgramDirty(state);
+      state.cameraStallGraceUntil = std::chrono::steady_clock::now() + kCameraWakeGrace;
     }
-    if (!reopened) {
-      return errorResponse(id, "camera_reopen_failed", camera.lastError());
-    }
-    return okResponse(id, "{\"ok\":true,\"reopened\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + "}");
+    return okResponse(id, "{\"ok\":true,\"grace_ms\":" +
+                              std::to_string(kCameraWakeGrace.count()) + "}");
   }
 
   // Clockwise rotation of one camera's picture (a camera mounted upright),
@@ -1128,8 +1147,6 @@ std::string handleRpc(const std::string &line,
     std::lock_guard<std::mutex> lock(state.mutex);
     state.cameraStopping = false;
     state.cameraRunning = false;
-    state.cameraStalled = false;
-    state.pipCameraStalled = false;
     state.activeCameraIndex = -1;
     markProgramDirty(state);
     return okResponse(id, "{\"ok\":true}");
@@ -1343,9 +1360,13 @@ std::string handleRpc(const std::string &line,
     const std::vector<CameraInfo> &cameras = listed.get();
     const CameraCapturePlan plan = planProgramCamera(
         state, options, cameras, indices.empty() ? -1 : indices.front());
+    // The set is additive: a program camera it keeps running was not opened
+    // by this call, so its stall stays judged by camera.start (a user
+    // restart right after the set is not swallowed).
+    const std::map<std::string, CameraSessionCounts> sessionsBefore = camera.cameraSessions();
     const bool started = camera.startSet(indices, plan.width, plan.height, options.fps);
     if (started) {
-      rememberProgramCameraPlan(state, plan);
+      rememberProgramCameraPlan(state, plan, programCameraSessionChanged(camera, sessionsBefore));
       rememberCameraPlanReasons(state, options, cameras, indices);
       refreshCameraRotationIndex(state, cameras);
     }

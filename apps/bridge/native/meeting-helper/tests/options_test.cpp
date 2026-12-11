@@ -77,6 +77,19 @@ int main() {
       "meeting-helper", "--synthetic-cameras", "--run"});
   CHECK(synthetic.syntheticCameras);
   CHECK(synthetic.run);
+  // Stall recovery: on by default on macOS, off on Windows; 0|1 overrides,
+  // anything else keeps the default.
+#if defined(_WIN32)
+  CHECK(!defaults.stallRecovery);
+#else
+  CHECK(defaults.stallRecovery);
+#endif
+  CHECK(!parseOptions(std::vector<std::string>{"meeting-helper", "--stall-recovery", "0"})
+             .stallRecovery);
+  CHECK(parseOptions(std::vector<std::string>{"meeting-helper", "--stall-recovery", "1"})
+            .stallRecovery);
+  CHECK(parseOptions(std::vector<std::string>{"meeting-helper", "--stall-recovery", "yes"})
+            .stallRecovery == defaults.stallRecovery);
 
   // Capture backends are always asked for a landscape size: a landscape
   // canvas passes through unchanged, a portrait canvas is transposed.

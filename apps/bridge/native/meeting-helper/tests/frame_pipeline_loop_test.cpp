@@ -1,8 +1,8 @@
 // The real program loop (runFramePipeline) on its own thread with the
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
-// port: the frame store the outputs read is checked directly. Runs about five
-// seconds of wall time, most of it in the stall check.
+// port: the frame store the outputs read is checked directly. Runs about
+// fifteen seconds of wall time, most of it in the stall checks.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "control/control_server.h"
@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -49,6 +50,7 @@ constexpr Rgb kCameraBColor{30, 200, 60};
 // Camera B after it switched to another mode: the colour only marks the
 // frames of the new size.
 constexpr Rgb kCameraBNewModeColor{40, 90, 220};
+constexpr Rgb kCameraCColor{230, 200, 30};
 
 SyntheticCameraDevice device(const std::string &stableKey, const Rgb &color) {
   SyntheticCameraDevice result;
@@ -99,11 +101,12 @@ bool shows(const PreviewFrameStore &store, const Rgb &expected) {
   return true;
 }
 
-// The test camera with the stop of both device backends: they stop running
-// at once but return only after closing every session (stopRunning,
-// capture-thread joins), and they can take their lock late.
-// `whileStopping` runs before and after the stop.
-class BlockingStopCameraSource : public SyntheticCameraSource {
+// The test camera with two traits of the device backends. Their stop: they
+// stop running at once but return only after closing every session
+// (stopRunning, capture-thread joins), and they can take their lock late;
+// `whileStopping` runs before and after the stop. Their pending opens (macOS:
+// a reopen job waits or runs): set by setPendingOpens.
+class DeviceLikeCameraSource : public SyntheticCameraSource {
  public:
   using SyntheticCameraSource::SyntheticCameraSource;
   std::function<void()> whileStopping;
@@ -117,6 +120,20 @@ class BlockingStopCameraSource : public SyntheticCameraSource {
       whileStopping();
     }
   }
+
+  void setPendingOpens(std::vector<std::string> stableKeys) {
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    pendingOpens_ = std::move(stableKeys);
+  }
+
+  std::vector<std::string> pendingCameraOpens() const override {
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    return pendingOpens_;
+  }
+
+ private:
+  mutable std::mutex pendingMutex_;
+  std::vector<std::string> pendingOpens_;
 };
 
 // FrameBus segment of this run: never the helper's name, so a running app
@@ -128,9 +145,8 @@ std::string uniqueFramebusName() {
   return name.str();
 }
 
-}  // namespace
-
-int main() {
+// A 64x36 program at 30 fps; nothing binds a port.
+Options loopOptions(bool stallRecovery) {
   Options options;
   options.width = 64u;
   options.height = 36u;
@@ -139,56 +155,133 @@ int main() {
   // No preview or raw-frame server is started; nothing binds a port.
   options.previewPort = 0u;
   options.vcamFramePort = 0u;
+  // Set either way: the default differs between macOS and Windows.
+  options.stallRecovery = stallRecovery;
+  return options;
+}
 
-  MeetingState state;
-  {
-    // A reader of the frame store (an MJPEG client): live frames are published.
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.previewClientCount = 1;
+// The program loop on its own thread over the test camera, with one reader of
+// the frame store (an MJPEG client), so live frames are published.
+struct ProgramLoop {
+  ProgramLoop(const Options &loopOptions, std::vector<SyntheticCameraDevice> devices)
+      : options(loopOptions), camera(std::move(devices)) {
+    {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.previewClientCount = 1;
+    }
+    thread = std::thread([this] {
+      broadify::meeting::runFramePipeline(options, state, camera, screen, store, nullptr,
+#if defined(_WIN32)
+                                          nullptr,
+#endif
+                                          recorder, running);
+    });
   }
-  BlockingStopCameraSource camera(
-      {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor)});
+  ~ProgramLoop() { stop(); }
+
+  void stop() {
+    running.store(false);
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  std::string rpc(const std::string &request) {
+    return broadify::meeting::handleRpc(request, state, camera, screen, store, recorder,
+                                        nullptr, options, running);
+  }
+
+  Options options;
+  MeetingState state;
+  DeviceLikeCameraSource camera;
   StubScreenCaptureSource screen;
   PreviewFrameStore store;
   MeetingRecorder recorder;
   std::atomic<bool> running{true};
-  std::thread loop([&] {
-    broadify::meeting::runFramePipeline(options, state, camera, screen, store, nullptr,
-#if defined(_WIN32)
-                                        nullptr,
-#endif
-                                        recorder, running);
-  });
-  const auto stopLoop = [&] {
-    running.store(false);
-    if (loop.joinable()) {
-      loop.join();
+  std::thread thread;
+};
+
+[[noreturn]] void failLoop(ProgramLoop &program, const char *message) {
+  program.stop();
+  std::cerr << "frame_pipeline_loop_test failed: " << message << std::endl;
+  std::exit(1);
+}
+
+// Stall recovery off (the Windows default): the stall is reported, no camera
+// is reopened and the last frame stays. A wake (camera.wake) right before the
+// stall delays its report by the 3 s grace. The loop is the only writer of
+// the stall flag: a camera.start that leaves the camera frozen does not clear
+// it (audit MAC-V1, PIPE-8).
+void checkStallRecoveryOff() {
+  ProgramLoop program(loopOptions(/*stallRecovery=*/false), {device("camera-a", kCameraAColor)});
+  if (program.rpc("{\"id\":\"off1\",\"method\":\"camera.start\",\"camera_index\":0}")
+              .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return shows(program.store, kCameraAColor); }, milliseconds(3000))) {
+    failLoop(program, "recovery off: camera A did not come on air");
+  }
+  const auto stalled = [&] {
+    std::lock_guard<std::mutex> lock(program.state.mutex);
+    return program.state.cameraStalled;
+  };
+  if (program.rpc("{\"id\":\"off2\",\"method\":\"camera.wake\"}").find("\"ok\":true") ==
+      std::string::npos) {
+    failLoop(program, "camera.wake was refused");
+  }
+  const auto stallStart = steady_clock::now();
+  (void)program.camera.updateDevice(
+      "camera-a", [](SyntheticCameraDevice &script) { script.delivering = false; });
+  while (steady_clock::now() < stallStart + milliseconds(2500)) {
+    if (stalled()) {
+      failLoop(program, "the stall was counted during the wake grace");
     }
-  };
-  const auto fail = [&](const char *message) {
-    stopLoop();
-    std::cerr << "frame_pipeline_loop_test failed: " << message << std::endl;
-    std::exit(1);
-  };
-  const auto rpc = [&](const std::string &request) {
-    return broadify::meeting::handleRpc(request, state, camera, screen, store, recorder,
-                                        nullptr, options, running);
-  };
-  // Program and PiP camera reported as stalled (the PiP watch is macOS only).
+    std::this_thread::sleep_for(milliseconds(20));
+  }
+  if (!waitUntil(stalled, milliseconds(3000)) ||
+      steady_clock::now() < stallStart + milliseconds(4400)) {
+    failLoop(program, "recovery off: the stall was not reported 1.5 s after the grace");
+  }
+  if (program.rpc("{\"id\":\"off3\",\"method\":\"camera.start\",\"camera_index\":0}")
+          .find("\"ok\":true") == std::string::npos) {
+    failLoop(program, "recovery off: camera.start of the stalled camera was refused");
+  }
+  std::this_thread::sleep_for(milliseconds(300));
+  if (!stalled()) {
+    failLoop(program, "camera.start cleared the stall flag of a camera that stays frozen");
+  }
+  // With recovery on, the reopen would be due 3 s after the grace.
+  while (steady_clock::now() < stallStart + milliseconds(6600)) {
+    std::this_thread::sleep_for(milliseconds(50));
+  }
+  if (program.camera.counters().recoverCalls != 0 || !shows(program.store, kCameraAColor)) {
+    failLoop(program, "recovery off: the stalled camera was reopened");
+  }
+}
+
+}  // namespace
+
+int main() {
+  checkStallRecoveryOff();
+
+  ProgramLoop program(loopOptions(/*stallRecovery=*/true),
+                      {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor),
+                       device("camera-c", kCameraCColor)});
+  const Options &options = program.options;
+  MeetingState &state = program.state;
+  DeviceLikeCameraSource &camera = program.camera;
+  PreviewFrameStore &store = program.store;
+  const auto fail = [&](const char *message) { failLoop(program, message); };
+  const auto rpc = [&](const std::string &request) { return program.rpc(request); };
+  // Program and PiP camera reported as stalled.
   const auto stalledFlags = [&] {
     std::lock_guard<std::mutex> lock(state.mutex);
-#if defined(__APPLE__)
     return state.cameraStalled && state.pipCameraStalled;
-#else
-    return state.cameraStalled;
-#endif
   };
 
-  // Two cameras open, the first one in the program: its picture reaches the
+  // Three cameras open, the first one in the program: its picture reaches the
   // store the virtual camera, the live tile and the preview read.
   const std::string opened = rpc(
-      "{\"id\":\"1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
-      "\"camera_stable_keys\":[\"camera-a\",\"camera-b\"]}");
+      "{\"id\":\"1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1,2],"
+      "\"camera_stable_keys\":[\"camera-a\",\"camera-b\",\"camera-c\"]}");
   if (opened.find("\"ok\":true") == std::string::npos) {
     fail("camera.open_set was refused");
   }
@@ -237,64 +330,13 @@ int main() {
     fail("camera.pip_set was refused");
   }
 
-  // Pinned today's behaviour (audit MAC-4, WIN-V1, CTRL-3, PIPE-1, OUT-V1,
-  // S-MULTI-8, cluster "Stall reopen gate never fires"); inverted by the fix
-  // package. The program camera and the PiP camera stop delivering without
-  // an error: after 1.5 s the loop reports camera_stalled (macOS: also
-  // pip_camera_stalled), but neither reopen gate ever fires, so no camera is
-  // reopened at about 3 s (nor later) and the last frame stays.
-  const auto before = camera.counters();
-  uint64_t ticksBefore = 0u;
-  {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    ticksBefore = state.renderedFrames + state.reusedFrames;
-  }
-  const auto stallStart = steady_clock::now();
-  for (const char *stableKey : {"camera-a", "camera-b"}) {
-    if (!camera.updateDevice(stableKey,
-                             [](SyntheticCameraDevice &script) { script.delivering = false; })) {
-      fail("a camera is not scriptable");
-    }
-  }
-  if (!waitUntil(stalledFlags, milliseconds(3000))) {
-    fail("a camera without frames was not reported as stalled");
-  }
-  while (steady_clock::now() < stallStart + milliseconds(3600)) {
-    std::this_thread::sleep_for(milliseconds(50));
-  }
-  const auto after = camera.counters();
-  uint64_t ticksAfter = 0u;
-  {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    ticksAfter = state.renderedFrames + state.reusedFrames;
-  }
-  // The loop ran at its frame rate meanwhile (about 108 ticks at 30 fps),
-  // so the gate was asked on every stalled tick.
-  if (ticksAfter - ticksBefore < 30u) {
-    fail("the loop did not tick while the camera stalled");
-  }
-  const auto reopened = [&](const std::string &stableKey) {
-    return sessions(after.opens, stableKey) != sessions(before.opens, stableKey) ||
-           sessions(after.closes, stableKey) != sessions(before.closes, stableKey);
-  };
-  if (reopened("camera-b")) {
-    fail("pin MAC-4: the stalled program camera was reopened "
-         "(the fix package inverts this check)");
-  }
-  if (reopened("camera-a")) {
-    fail("pin MAC-4: the stalled PiP camera was reopened (the fix package inverts this check)");
-  }
-  if (after.recoverCalls != before.recoverCalls) {
-    fail("pin MAC-4: recoverCamera was called for a stalled camera "
-         "(the fix package inverts this check)");
-  }
-  if (!stalledFlags() || !shows(store, kCameraBNewModeColor)) {
-    fail("the stalled camera's last frame did not stay in the program");
-  }
-
-  // state.get continuity over the real loop. Since the stall began the
-  // program has shown camera B's last picture: its age and the time it was
-  // held (older than 250 ms) grew with the stall.
+  // The stall watch over every open camera (audit MAC-4, WIN-V1, CTRL-3,
+  // PIPE-1, OUT-V1, S-MULTI-8; inverts the pin of the test-camera package).
+  // The program camera B, the PiP camera A and the standby camera C stop
+  // delivering without an error. After 1.5 s the loop reports them; at 3 s it
+  // reopens B and A, each exactly once, and again 5 s later. C has an open
+  // pending (a reopen job of the backend) at first: it is not counted until
+  // that ends. The program keeps showing B's last picture all the while.
   const auto continuity = [&] {
     return extractObjectField(rpc("{\"id\":\"4\",\"method\":\"state.get\"}"),
                               "continuity");
@@ -307,27 +349,72 @@ int main() {
         extractObjectField(extractObjectField(counters, "camera_sessions"), stableKey),
         "session_token");
   };
+  const std::string beforeStall = continuity();
+  const auto before = camera.counters();
+  const auto reopens = [&](const char *stableKey) {
+    return sessions(camera.counters().opens, stableKey) - sessions(before.opens, stableKey);
+  };
+  const auto stallStart = steady_clock::now();
+  const auto sinceStall = [&] { return steady_clock::now() - stallStart; };
+  camera.setPendingOpens({"camera-c"});
+  for (const char *stableKey : {"camera-a", "camera-b", "camera-c"}) {
+    if (!camera.updateDevice(stableKey,
+                             [](SyntheticCameraDevice &script) { script.delivering = false; })) {
+      fail("a camera is not scriptable");
+    }
+  }
+  if (!waitUntil(stalledFlags, milliseconds(3000))) {
+    fail("a camera without frames was not reported as stalled");
+  }
+  while (sinceStall() < milliseconds(2700)) {
+    std::this_thread::sleep_for(milliseconds(20));
+  }
+  if (camera.counters().recoverCalls != before.recoverCalls) {
+    fail("a stalled camera was reopened before two stall windows");
+  }
+  if (!waitUntil([&] { return reopens("camera-a") >= 1 && reopens("camera-b") >= 1; },
+                 milliseconds(3000))) {
+    fail("the stalled program and PiP cameras were not reopened at about 3 s");
+  }
+  if (reopens("camera-a") != 1 || reopens("camera-b") != 1 || reopens("camera-c") != 0 ||
+      camera.counters().recoverCalls != before.recoverCalls + 2) {
+    fail("not exactly one reopen of program and PiP camera, or a reopen while an open was pending");
+  }
+  // The open of C ends; from here on C is counted.
+  camera.setPendingOpens({});
+  const auto pendingEnded = sinceStall();
+  // The program kept B's last picture: its age grew through the reopen of B,
+  // the camera picture never left the program, and B has a new session.
   const std::string held = continuity();
-  if (programCamera(held, "current_ms") < 3000 || programCamera(held, "max_ms") < 3000 ||
-      programCamera(held, "max_10s_ms") < 3000 ||
-      programCamera(held, "stale_total_ms") < 3000 ||
-      extractIntField(held, "ticks_without_camera_layer", -1) != 0) {
-    fail("continuity did not show the held picture of the stalled camera");
+  if (programCamera(held, "current_ms") < 2900 || programCamera(held, "max_ms") < 2900 ||
+      programCamera(held, "stale_total_ms") < 2500 ||
+      extractIntField(held, "ticks_without_camera_layer", -1) != 0 ||
+      sessionToken(held, "camera-b").empty() ||
+      sessionToken(held, "camera-b") == sessionToken(beforeStall, "camera-b")) {
+    fail("continuity did not show the held picture across the reopen");
   }
-  // The backend reopens the stalled program camera (its recovery): a new
-  // session, but the same picture stays on air and the held time goes on.
-  if (!camera.recoverCamera(camera.activeCameraIndex(), options.width, options.height,
-                            options.fps)) {
-    fail("the test camera did not reopen camera B");
+  // Between the first and the second reopen (5 s of backoff) only C is
+  // reopened, once, 3 s after its open ended.
+  if (!waitUntil([&] { return reopens("camera-c") >= 1; }, milliseconds(4000)) ||
+      sinceStall() - pendingEnded < milliseconds(2900)) {
+    fail("the standby camera was not reopened 3 s after its pending open ended");
   }
-  std::this_thread::sleep_for(milliseconds(300));
+  while (sinceStall() < milliseconds(7500)) {
+    std::this_thread::sleep_for(milliseconds(50));
+  }
+  if (reopens("camera-a") != 1 || reopens("camera-b") != 1 || reopens("camera-c") != 1) {
+    fail("a reopen came before its backoff");
+  }
+  if (!waitUntil([&] { return reopens("camera-a") >= 2 && reopens("camera-b") >= 2; },
+                 milliseconds(3500))) {
+    fail("the stalled cameras were not reopened again after the backoff");
+  }
   const std::string reopenedB = continuity();
-  if (sessionToken(reopenedB, "camera-b").empty() ||
-      sessionToken(reopenedB, "camera-b") == sessionToken(held, "camera-b") ||
-      programCamera(reopenedB, "current_ms") < programCamera(held, "current_ms") + 250 ||
-      programCamera(reopenedB, "stale_total_ms") <
-          programCamera(held, "stale_total_ms") + 250) {
-    fail("continuity started over with the reopen of the stalled camera");
+  if (reopens("camera-a") != 2 || reopens("camera-b") != 2 || !stalledFlags() ||
+      !shows(store, kCameraBNewModeColor) ||
+      programCamera(reopenedB, "current_ms") < programCamera(held, "current_ms") + 4000 ||
+      extractIntField(reopenedB, "ticks_without_camera_layer", -1) != 0) {
+    fail("the program did not keep the stalled camera's last picture through the reopens");
   }
   // Camera A delivers again and the program cuts to it: a fresh picture,
   // while the held time and the lifetime maximum go on from where they were.
@@ -394,7 +481,7 @@ int main() {
     fail("continuity counted the ticks while camera.stop closed the camera");
   }
 
-  stopLoop();
+  program.stop();
   std::cout << "frame_pipeline_loop_test passed" << std::endl;
   return 0;
 }

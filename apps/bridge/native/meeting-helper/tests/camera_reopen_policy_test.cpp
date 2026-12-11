@@ -1,10 +1,18 @@
 #include "capture/camera_reopen_policy.h"
 
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <map>
 #include <string>
+#include <vector>
 
+using broadify::meeting::CameraControlHold;
 using broadify::meeting::CameraReopenCommit;
+using broadify::meeting::CameraReopenJob;
+using broadify::meeting::CameraReopenJobs;
+using broadify::meeting::CameraSetCall;
+using broadify::meeting::cameraReopenJobObsolete;
 using broadify::meeting::resolveCameraReopenCommit;
 
 namespace {
@@ -16,10 +24,194 @@ bool expect(bool condition, const char *what) {
   return condition;
 }
 
+CameraReopenJob jobFor(const std::string &cameraId) {
+  CameraReopenJob job;
+  job.cameraId = cameraId;
+  job.reason = "stalled";
+  return job;
+}
+
+bool lists(const std::vector<std::string> &devices, const std::string &cameraId) {
+  return std::find(devices.begin(), devices.end(), cameraId) != devices.end();
+}
+
+// The job table: one job per device, a failure always leaves the job with
+// its next backoff, a control call never opens beside an attempt (it holds
+// its devices and joins a running attempt of one of them) and ends the job
+// of a device it commits.
+bool testReopenJobs() {
+  using std::chrono::milliseconds;
+  using std::chrono::seconds;
+  bool ok = true;
+  const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::seconds(100);
+
+  CameraReopenJobs jobs;
+  ok &= expect(jobs.schedule(jobFor("cam-a"), t0), "a job is scheduled");
+  ok &= expect(!jobs.schedule(jobFor("cam-a"), t0 + milliseconds(10)),
+               "at most one job per device");
+  ok &= expect(!jobs.takeDue(t0 + milliseconds(499)), "the first attempt waits 0.5 s");
+  ok &= expect(jobs.nextDueAt() == t0 + milliseconds(500), "the first attempt is due at 0.5 s");
+  ok &= expect(lists(jobs.pendingOpens(), "cam-a"), "a waiting job is a pending open");
+
+  // Failure rule: every failed attempt leaves the job, 1 s, 2 s, then 5 s.
+  auto now = t0 + milliseconds(500);
+  for (const milliseconds wait : {milliseconds(1000), milliseconds(2000), milliseconds(5000),
+                                  milliseconds(5000)}) {
+    const auto job = jobs.takeDue(now);
+    ok &= expect(job.has_value() && job->cameraId == "cam-a" && jobs.attempting(),
+                 "the due job is attempted");
+    jobs.finishAttempt(/*reopened=*/false, now);
+    ok &= expect(jobs.has("cam-a") && !jobs.attempting() &&
+                     lists(jobs.pendingOpens(), "cam-a") && jobs.nextDueAt() == now + wait,
+                 "a failed attempt leaves the job pending with its next backoff");
+    now += wait;
+  }
+
+  // One attempt at a time; a reopened camera's job ends.
+  {
+    CameraReopenJobs single;
+    single.schedule(jobFor("cam-a"), t0);
+    single.schedule(jobFor("cam-b"), t0);
+    const auto first = single.takeDue(t0 + milliseconds(500));
+    ok &= expect(first.has_value() && !single.takeDue(t0 + milliseconds(500)) &&
+                     !single.nextDueAt(),
+                 "one attempt at a time");
+    single.finishAttempt(/*reopened=*/true, t0 + milliseconds(600));
+    ok &= expect(!single.has(first->cameraId) && single.takeDue(t0 + milliseconds(600)),
+                 "a reopened camera's job ends, the next one follows");
+  }
+
+  // A camera set: no attempt starts while it opens cameras; its devices
+  // are pending opens; committing a device ends that device's job.
+  const CameraControlHold setHold{{"cam-a", "cam-c"}, /*wholeSet=*/true};
+  jobs.beginControl(setHold);
+  ok &= expect(!jobs.takeDue(now + std::chrono::hours(1)) && !jobs.nextDueAt(),
+               "no attempt while a camera set opens cameras");
+  ok &= expect(lists(jobs.pendingOpens(), "cam-c"), "a control call's devices are pending opens");
+  jobs.end("cam-a");
+  jobs.endControl(setHold);
+  ok &= expect(!jobs.has("cam-a") && !lists(jobs.pendingOpens(), "cam-a") &&
+                   !lists(jobs.pendingOpens(), "cam-c"),
+               "a control call's commit ends the device's job");
+
+  // Join per device: a call on one device (start) neither waits for nor
+  // stops another device's attempt; a call on the attempting device and a
+  // camera set or re-plan wait for it. A held device's job does not start.
+  {
+    CameraReopenJobs joined;
+    joined.schedule(jobFor("cam-a"), t0);
+    joined.schedule(jobFor("cam-b"), t0);
+    const CameraControlHold onA{{"cam-a"}, /*wholeSet=*/false};
+    const CameraControlHold onB{{"cam-b"}, /*wholeSet=*/false};
+    const CameraControlHold wholeSet{{}, /*wholeSet=*/true};
+    joined.beginControl(onA);
+    const auto other = joined.takeDue(t0 + milliseconds(500));
+    ok &= expect(other.has_value() && other->cameraId == "cam-b" && !joined.mustJoin(onA),
+                 "a call on one device neither stops nor waits for another device's attempt");
+    joined.endControl(onA);
+    ok &= expect(joined.mustJoin(onB) && joined.mustJoin(wholeSet),
+                 "a call on the attempting device and a camera set wait for the attempt");
+    joined.beginControl(onB);
+    joined.finishAttempt(/*reopened=*/false, t0 + milliseconds(600));
+    ok &= expect(!joined.mustJoin(onB) && joined.has("cam-b"),
+                 "the join ends with the attempt; a failed attempt keeps its job");
+    // Holds nest (start opening through startSet): the set stops every
+    // attempt, the device hold stays when the set ends.
+    joined.beginControl(wholeSet);
+    ok &= expect(!joined.takeDue(t0 + seconds(10)) && !joined.nextDueAt(),
+                 "no attempt while a camera set opens cameras");
+    joined.endControl(wholeSet);
+    const auto freeJob = joined.takeDue(t0 + seconds(10));
+    ok &= expect(freeJob.has_value() && freeJob->cameraId == "cam-a",
+                 "the held device's job waits, another device's job goes on");
+    joined.finishAttempt(/*reopened=*/true, t0 + seconds(10));
+    ok &= expect(!joined.takeDue(t0 + seconds(10)) && !joined.nextDueAt(),
+                 "no attempt of a held device");
+    joined.endControl(onB);
+    const auto released = joined.takeDue(t0 + seconds(10));
+    ok &= expect(released.has_value() && released->cameraId == "cam-b",
+                 "attempts go on after the control call");
+  }
+
+  // A camera set ends the jobs of the present devices it does not ask for;
+  // an absent (unplugged) device keeps its job, since no set can name it. A
+  // connect makes a job due at once; stop ends every job.
+  {
+    CameraReopenJobs set;
+    set.schedule(jobFor("cam-a"), t0);
+    set.schedule(jobFor("cam-b"), t0);
+    set.schedule(jobFor("cam-unplugged"), t0);
+    set.endUnrequested({"cam-a"}, {"cam-a", "cam-b"});
+    ok &= expect(set.has("cam-a") && !set.has("cam-b"),
+                 "a set ends the jobs of the present devices it drops");
+    ok &= expect(set.has("cam-unplugged"), "an unplugged device keeps its job");
+    ok &= expect(set.wake("cam-a", t0 + milliseconds(1)) &&
+                     set.takeDue(t0 + milliseconds(1)).has_value(),
+                 "a connect makes the job due at once");
+    set.clear();
+    set.finishAttempt(/*reopened=*/false, t0 + milliseconds(2));
+    ok &= expect(set.empty() && !set.attempting(), "stop ends every job");
+  }
+
+  // Which jobs a camera call ends (CameraReopenJobs::beginCameraSet, called
+  // by the macOS backend's openCameraSet under its lock). A re-plan
+  // (keyer.configure, camera.rotation.set, recapture) asks only for the
+  // cameras that have a session: it ends no job, so a present camera whose
+  // attempt failed (no session) keeps its next attempt, and so does an
+  // unplugged one. A set ends the job of a present device it drops. Every
+  // job that stays opens at the call's size.
+  {
+    CameraReopenJobs calls;
+    for (const char *cameraId : {"cam-b", "cam-unplugged"}) {
+      CameraReopenJob job = jobFor(cameraId);
+      job.width = 3840u;
+      job.height = 2160u;
+      job.fps = 30u;
+      calls.schedule(job, t0);
+    }
+    calls.beginCameraSet(CameraSetCall::Replan, {"cam-a"}, {"cam-a", "cam-b"}, 1920u, 1080u,
+                         30u);
+    ok &= expect(calls.has("cam-b") && calls.has("cam-unplugged"),
+                 "a re-plan ends no job, also not one of a failed present camera");
+    std::vector<std::string> attempted;
+    for (const auto at : {t0 + milliseconds(500), t0 + milliseconds(500)}) {
+      const auto job = calls.takeDue(at);
+      ok &= expect(job.has_value() && job->width == 1920u && job->height == 1080u &&
+                       job->fps == 30u,
+                   "a job that stays after a re-plan opens at the re-plan's size");
+      if (job.has_value()) {
+        attempted.push_back(job->cameraId);
+      }
+      calls.finishAttempt(/*reopened=*/false, at);
+    }
+    ok &= expect(lists(attempted, "cam-b") && lists(attempted, "cam-unplugged"),
+                 "both jobs are attempted after the re-plan");
+    calls.beginCameraSet(CameraSetCall::Set, {"cam-a"}, {"cam-a", "cam-b"}, 1280u, 720u, 25u);
+    ok &= expect(!calls.has("cam-b") && calls.has("cam-unplugged"),
+                 "a set ends the job of a present device it drops, not of an unplugged one");
+    const auto kept = calls.takeDue(t0 + seconds(10));
+    ok &= expect(kept.has_value() && kept->cameraId == "cam-unplugged" && kept->width == 1280u &&
+                     kept->height == 720u && kept->fps == 25u,
+                 "a job that stays after a set opens at the set's size");
+  }
+
+  // A camera that delivered after its job was scheduled is not reopened.
+  {
+    CameraReopenJob job = jobFor("cam-a");
+    job.scheduledAt = t0;
+    ok &= expect(cameraReopenJobObsolete(job, t0 + milliseconds(1)),
+                 "a frame after the schedule makes the job obsolete");
+    ok &= expect(!cameraReopenJobObsolete(job, t0 - milliseconds(1)) &&
+                     !cameraReopenJobObsolete(job, std::chrono::steady_clock::time_point{}),
+                 "an older frame leaves the job");
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main() {
-  bool ok = true;
+  bool ok = testReopenJobs();
 
   // A reopened standby/PiP camera must never take over the program slot.
   {

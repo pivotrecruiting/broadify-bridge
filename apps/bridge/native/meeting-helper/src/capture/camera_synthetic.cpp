@@ -423,6 +423,7 @@ std::vector<CameraStreamStatus> SyntheticCameraSource::openCameraStatus() const 
             : static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                        at - stream.lastFrameAt)
                                        .count());
+    status.latestFrameNs = stream.frames == 0u ? 0u : timePointNs(stream.lastFrameAt);
     result.push_back(std::move(status));
   }
   return result;

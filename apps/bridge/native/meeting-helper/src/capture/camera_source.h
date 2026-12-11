@@ -77,6 +77,9 @@ struct CameraStreamStatus {
   uint64_t frames = 0;
   int64_t lastFrameAgeMs = -1;
   bool pending = false;
+  // Capture time (VideoFrame::timestampNs) of the newest frame, 0 before the
+  // first: the program loop's stall watch. Not in the JSON.
+  uint64_t latestFrameNs = 0;
 };
 
 struct VideoFrame {
@@ -171,6 +174,10 @@ class CameraSource {
   // Every open (and pending) camera stream with its frame counters; empty on
   // backends that do not report per-camera streams.
   virtual std::vector<CameraStreamStatus> openCameraStatus() const { return {}; }
+  // Stable keys of the cameras an open is pending for (a reopen job waits or
+  // runs, a control call opens them): the program loop's stall watch does not
+  // count them meanwhile. Empty on backends without reopen jobs.
+  virtual std::vector<std::string> pendingCameraOpens() const { return {}; }
 
   // --- Recovery -------------------------------------------------------------
   // Reopen ONE camera by its stable identity after a stall, a runtime error

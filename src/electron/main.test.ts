@@ -374,7 +374,7 @@ describe("main", () => {
       expect(channels).toContain("openExternal");
     });
 
-    it("requests meeting camera reopen on resume and unlock", async () => {
+    it("sends the meeting wake notice on resume and unlock", async () => {
       await readyHandlers[0]();
 
       expect(powerMonitorHandlers.resume).toHaveLength(1);
@@ -385,8 +385,12 @@ describe("main", () => {
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(mockBridgeApiRequest).toHaveBeenCalledWith(
-        "/meeting/camera/reopen",
+        "/meeting/camera/wake",
         { method: "POST" },
+      );
+      expect(mockBridgeApiRequest).not.toHaveBeenCalledWith(
+        "/meeting/camera/reopen",
+        expect.anything(),
       );
       expect(mockBridgeApiRequest).toHaveBeenCalledTimes(2);
     });
