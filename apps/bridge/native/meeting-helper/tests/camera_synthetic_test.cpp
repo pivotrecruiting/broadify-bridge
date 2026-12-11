@@ -1,7 +1,8 @@
 // The scriptable test camera on a manual clock: frames per session at the
 // requested rate, stall, a mode change, slow and failed open, list reorder
 // and hot-plug, per-session frame age, counted sessions, a slow start with
-// session ids and the fault RPC body.
+// session ids, the fault RPC body, the end of a pending switch by an
+// explicit program choice and the start of a program camera without session.
 #include "capture/camera_synthetic.h"
 #include "helper_common/helper_event_log.h"
 
@@ -408,6 +409,46 @@ int main() {
           return true;
         },
         -1);
+  }
+
+  // The program camera's session is gone (its reopen could not open it) and
+  // the program pointer still holds its index: a start of it is no switch.
+  // Its new session takes the program at once, also when its first frame
+  // comes late, and no switch is left pending (no switch_pending answer, no
+  // camera_first_frame_timeout after the grace).
+  {
+    std::atomic<int64_t> goneMs{200'000};
+    SyntheticCameraDevice late = device("late", 70);
+    late.firstFrameDelay = milliseconds(20'000);
+    SyntheticCameraSource goneCamera({device("standby", 40), late}, [&goneMs] {
+      return steady_clock::time_point{} + milliseconds(goneMs.load());
+    });
+    const auto eventsOf = [](uint64_t since, const std::string &type) {
+      int count = 0;
+      for (const auto &event : broadify::helper::recentHelperEvents(since)) {
+        count += contains(event.line, "\"type\":\"" + type + "\"") ? 1 : 0;
+      }
+      return count;
+    };
+    CHECK(goneCamera.startSet({1, 0}, 64, 36, 30));
+    CHECK(goneCamera.activeCameraIndex() == 1);
+    CHECK(goneCamera.updateDevice("late", [](SyntheticCameraDevice &script) {
+      script.openFails = true;
+    }));
+    CHECK(!goneCamera.recoverCamera(1, 64, 36, 30));
+    CHECK(goneCamera.activeCameraIndex() == 1);
+    CHECK((goneCamera.activeCameraSet() == std::vector<int>{0}));
+    CHECK(goneCamera.updateDevice("late", [](SyntheticCameraDevice &script) {
+      script.openFails = false;
+    }));
+    const uint64_t since = broadify::helper::latestHelperEventSeq();
+    CHECK(goneCamera.start(1, 64, 36, 30));
+    CHECK(goneCamera.activeCameraIndex() == 1 && goneCamera.pendingProgramCameraIndex() == -1);
+    goneMs += 25'000;
+    CHECK(goneCamera.activeCameraIndex() == 1);
+    CHECK(findStream(goneCamera.openCameraStatus(), 1)->frames > 0u);
+    CHECK(eventsOf(since, "camera_program_switch_pending") == 0);
+    CHECK(eventsOf(since, "camera_first_frame_timeout") == 0);
   }
 
   std::cout << "camera_synthetic_test passed\n";

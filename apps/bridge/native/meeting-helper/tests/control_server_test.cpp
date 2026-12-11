@@ -1978,6 +1978,43 @@ int main() {
     }
   }
 
+  // The program camera's session is gone (its reopen could not open it):
+  // camera.start of it opens it again as the program at once, also when its
+  // first frame comes late. The answer names no pending switch, and no
+  // camera_first_frame_timeout follows.
+  {
+    std::atomic<int64_t> goneMs{5'000'000};
+    SyntheticCameraSource goneCamera(twoCameras(), [&goneMs] {
+      return std::chrono::steady_clock::time_point{} +
+             std::chrono::milliseconds(goneMs.load());
+    });
+    DirectRpc rpc(goneCamera, landscapeOptions);
+    (void)rpc("{\"id\":\"s32\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    if (!goneCamera.updateDevice("camera-a-key", [](SyntheticCameraDevice &device) {
+          device.openFails = true;
+        }) ||
+        goneCamera.recoverCamera(0, 1280, 720, 30) || !goneCamera.activeCameraSet().empty()) {
+      fail("the test camera kept the session of a camera whose reopen failed");
+    }
+    (void)goneCamera.updateDevice("camera-a-key", [](SyntheticCameraDevice &device) {
+      device.openFails = false;
+      device.firstFrameDelay = std::chrono::milliseconds(20'000);
+    });
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    const std::string restarted =
+        rpc("{\"id\":\"s33\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    goneMs += 25'000;
+    int timeouts = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      timeouts += contains(event.line, "\"type\":\"camera_first_frame_timeout\"") ? 1 : 0;
+    }
+    if (!contains(restarted, "\"reopened\":true") || contains(restarted, "switch_pending") ||
+        goneCamera.activeCameraIndex() != 0 || timeouts != 0) {
+      std::cerr << restarted << std::endl;
+      fail("a camera.start of the program camera without a session left a pending switch");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }

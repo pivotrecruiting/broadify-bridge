@@ -1564,6 +1564,9 @@ class AvFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stopped = sessionGeneration_ != generation;
+      // The program pointer already holds this index (the program camera's
+      // session was gone): no other camera to protect, no switch to wait for.
+      awaitFirstFrame = awaitFirstFrame && programIndex_ != camera.cameraIndex;
       if (!stopped) {
         // Committed now, also while it waits for its first frame: a session
         // that is still starting is never closed for being late.

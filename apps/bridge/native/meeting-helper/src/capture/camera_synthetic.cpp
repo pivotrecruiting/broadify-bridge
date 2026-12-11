@@ -620,10 +620,13 @@ bool SyntheticCameraSource::openAndTakeProgram(int cameraIndex, uint32_t width,
     setStickyErrorLocked();
     return false;
   }
-  // The frame the macOS switch waits for comes within its wait.
+  // The frame the macOS switch waits for comes within its wait. A program
+  // pointer that already holds this index (the program camera's session was
+  // gone) leaves no other camera to protect: no switch to wait for.
   const bool takesProgramNow =
-      !awaitFirstFrame || (deliversLocked(device->stableKey) &&
-                           device->firstFrameDelay <= kWarmStartFirstFrameTimeout);
+      !awaitFirstFrame || programIndex_ == cameraIndex ||
+      (deliversLocked(device->stableKey) &&
+       device->firstFrameDelay <= kWarmStartFirstFrameTimeout);
   const auto replaced = streams_.find(cameraIndex);
   if (replaced != streams_.end()) {
     closeStreamLocked(replaced->second);
