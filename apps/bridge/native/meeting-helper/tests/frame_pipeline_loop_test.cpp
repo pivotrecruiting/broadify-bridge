@@ -2,7 +2,7 @@
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
 // port: the frame store the outputs read is checked directly. Runs about
-// fifteen seconds of wall time, most of it in the stall checks.
+// twenty-five seconds of wall time, most of it in the stall checks.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "control/control_server.h"
@@ -103,15 +103,33 @@ bool shows(const PreviewFrameStore &store, const Rgb &expected) {
   return true;
 }
 
+// Sessions of the test camera count as opened this long ago unless a check
+// turns that off: longer than the stall watch's startup grace (15 s), so the
+// checks of a camera that ran and then stopped need not wait it out.
+constexpr auto kAgedSessions = std::chrono::minutes(1);
+
 // The test camera with two traits of the device backends. Their stop: they
 // stop running at once but return only after closing every session
 // (stopRunning, capture-thread joins), and they can take their lock late;
 // `whileStopping` runs before and after the stop. Their pending opens (macOS:
-// a reopen job waits or runs): set by setPendingOpens.
+// a reopen job waits or runs): set by setPendingOpens. Its sessions are aged
+// by kAgedSessions while `agedSessions` holds.
 class DeviceLikeCameraSource : public SyntheticCameraSource {
  public:
   using SyntheticCameraSource::SyntheticCameraSource;
   std::function<void()> whileStopping;
+  std::atomic<bool> agedSessions{true};
+
+  std::vector<broadify::meeting::CameraStreamStatus> openCameraStatus() const override {
+    std::vector<broadify::meeting::CameraStreamStatus> streams =
+        SyntheticCameraSource::openCameraStatus();
+    if (agedSessions.load()) {
+      for (auto &stream : streams) {
+        stream.sessionOpenedAt -= kAgedSessions;
+      }
+    }
+    return streams;
+  }
 
   void stop() override {
     if (whileStopping) {
@@ -337,12 +355,60 @@ void checkFramebusOpenFailureKeepsPicture() {
   }
 }
 
+// A camera that needs seconds after each open for its first frame and then
+// pauses once (a UVC webcam's start), opened by camera.open_set with recovery
+// on: it comes on air by itself, the loop reports no stall and reopens
+// nothing. Without the startup grace the loop reported it after 1.5 s and
+// reopened it after 3 s, every reopen started its wait anew, and the camera
+// did not come on air.
+void checkSlowStartingCamera() {
+  SyntheticCameraDevice slow = device("camera-slow", kCameraCColor);
+  slow.firstFrameDelay = milliseconds(5000);
+  slow.startupGap = milliseconds(3500);
+  ProgramLoop program(loopOptions(/*stallRecovery=*/true), {slow});
+  program.camera.agedSessions.store(false);
+  const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+  const auto openedAt = steady_clock::now();
+  if (program.rpc("{\"id\":\"slow1\",\"method\":\"camera.open_set\",\"camera_indices\":[0],"
+                  "\"camera_stable_keys\":[\"camera-slow\"]}")
+          .find("\"ok\":true") == std::string::npos) {
+    failLoop(program, "slow start: camera.open_set was refused");
+  }
+  bool stalledSeen = false;
+  bool onAir = false;
+  while (steady_clock::now() < openedAt + milliseconds(10000)) {
+    {
+      std::lock_guard<std::mutex> lock(program.state.mutex);
+      stalledSeen = stalledSeen || program.state.cameraStalled;
+    }
+    onAir = onAir || shows(program.store, kCameraCColor);
+    std::this_thread::sleep_for(milliseconds(20));
+  }
+  int stallEvents = 0;
+  for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+    if (event.line.find("\"type\":\"camera_stalled\"") != std::string::npos) {
+      ++stallEvents;
+    }
+  }
+  const auto counters = program.camera.counters();
+  if (counters.recoverCalls != 0 || sessions(counters.opens, "camera-slow") != 1) {
+    failLoop(program, "slow start: the starting camera was reopened");
+  }
+  if (stalledSeen || stallEvents != 0) {
+    failLoop(program, "slow start: the starting camera was reported as stalled");
+  }
+  if (!onAir || !shows(program.store, kCameraCColor)) {
+    failLoop(program, "slow start: the camera did not come on air by itself");
+  }
+}
+
 }  // namespace
 
 int main() {
   checkProgramFramebusFollowsOutput();
   checkFramebusOpenFailureKeepsPicture();
   checkStallRecoveryOff();
+  checkSlowStartingCamera();
 
   ProgramLoop program(loopOptions(/*stallRecovery=*/true),
                       {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor),

@@ -6,11 +6,13 @@
 // never reached the reopen.
 #include "pipeline/camera_stall_watch.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -375,6 +377,260 @@ void testPendingCameraWithoutSession() {
   expect(!watches.pipStalled(), "a camera that left starts with a fresh watch");
 }
 
+// --- Startup grace (sessions) -------------------------------------------------
+
+// Capture time of the newest frame at `since`, 0 before the first: frames at
+// each of `startup` (time since the session's open), and from `regularFrom`
+// on one per tick until `regularUntil`.
+uint64_t newestFrameNs(CameraStallClock::duration since,
+                       const std::vector<CameraStallClock::duration> &startup,
+                       CameraStallClock::duration regularFrom,
+                       CameraStallClock::duration regularUntil) {
+  CameraStallClock::duration newest = CameraStallClock::duration::min();
+  for (const auto frameAt : startup) {
+    if (frameAt <= since) {
+      newest = std::max(newest, frameAt);
+    }
+  }
+  if (since >= regularFrom) {
+    newest = std::max(newest, std::min(since, regularUntil));
+  }
+  return newest == CameraStallClock::duration::min()
+             ? 0u
+             : static_cast<uint64_t>(duration_cast<nanoseconds>(newest).count()) + 1u;
+}
+
+constexpr auto kNever = std::chrono::hours(1);
+
+// Within two ticks of `expected`: a count that starts at the end of the
+// grace includes the tick that ends it.
+bool around(CameraStallClock::duration value, CameraStallClock::duration expected,
+            CameraStallClock::duration tick) {
+  return value + tick + tick >= expected && value <= expected + tick + tick;
+}
+
+// One watch over a session opened at kBase (id 1), ticked every `tick` from
+// its open to `until`; `shape` may change each tick (frame, session).
+Timeline runSession(CameraStallWatch &watch, CameraStallClock::duration tick,
+                    CameraStallClock::duration until,
+                    const std::function<void(CameraStallClock::duration, CameraStallTick &)> &shape) {
+  Timeline timeline;
+  for (CameraStallClock::duration since{}; since <= until; since += tick) {
+    CameraStallTick next;
+    next.at = kBase + since;
+    next.sessionId = 1u;
+    next.sessionOpenedAt = kBase;
+    shape(since, next);
+    const CameraStallStep step = watch.tick(next);
+    if (step.stalled) {
+      timeline.stalled.push_back(since);
+    }
+    if (step.recovered) {
+      timeline.recovered.push_back(since);
+    }
+    if (step.reopenDue) {
+      timeline.reopens.push_back(since);
+    }
+  }
+  return timeline;
+}
+
+bool quiet(const Timeline &timeline) {
+  return timeline.stalled.empty() && timeline.recovered.empty() && timeline.reopens.empty();
+}
+
+// A camera that needs 9 s after its open for the first frame: no stall and
+// no reopen. Without the grace it was stalled at 1.5 s and reopened at 3 s,
+// and every reopen started its wait anew, so such a camera never came up.
+void testSlowFirstFrame() {
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    CameraStallWatch watch;
+    const Timeline timeline =
+        runSession(watch, tick, seconds(30), [](CameraStallClock::duration since, CameraStallTick &next) {
+          next.latestFrameNs = newestFrameNs(since, {}, seconds(9), kNever);
+        });
+    expect(quiet(timeline) && !watch.stalled() && watch.reopens() == 0u,
+           at(fps, "a first frame 9 s after the open is no stall"));
+  }
+}
+
+// Pauses of 2 to 6 s between the first frames: no stall, no reopen. A pause
+// that runs over the end of the grace counts only from there.
+void testIrregularStart() {
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    {
+      CameraStallWatch watch;
+      const Timeline timeline = runSession(
+          watch, tick, seconds(30), [](CameraStallClock::duration since, CameraStallTick &next) {
+            next.latestFrameNs = newestFrameNs(
+                since, {seconds(4), milliseconds(6500), milliseconds(12500)},
+                milliseconds(14500), kNever);
+          });
+      expect(quiet(timeline), at(fps, "pauses of 2.5, 6 and 2 s in the first 15 s are no stall"));
+    }
+    {
+      // Last startup frame at 13.5 s, regular frames from 16.4 s: 1.4 s
+      // counted after the grace.
+      CameraStallWatch watch;
+      const Timeline timeline = runSession(
+          watch, tick, seconds(30), [](CameraStallClock::duration since, CameraStallTick &next) {
+            next.latestFrameNs = newestFrameNs(since, {seconds(4), seconds(9), milliseconds(13500)},
+                                               milliseconds(16400), kNever);
+          });
+      expect(quiet(timeline), at(fps, "a pause over the end of the grace counts from its end"));
+    }
+  }
+}
+
+// A camera that never delivers: stalled 1.5 s after the grace, reopened
+// after two windows, then with the backoff (5 s, 10 s).
+void testNeverDeliveringCamera() {
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    CameraStallWatch watch;
+    const Timeline timeline =
+        runSession(watch, tick, seconds(35), [](CameraStallClock::duration, CameraStallTick &) {});
+    expect(timeline.stalled.size() == 1u && around(timeline.stalled[0], milliseconds(16500), tick),
+           at(fps, "a camera without a first frame is stalled 1.5 s after the grace"));
+    expect(timeline.reopens.size() == 3u, at(fps, "three reopens by 35 s"));
+    expect(around(timeline.reopens[0], seconds(18), tick),
+           at(fps, "the first reopen two windows after the grace"));
+    expect(within(timeline.reopens[1], timeline.reopens[0] + seconds(5), tick),
+           at(fps, "the second reopen after the 5 s backoff"));
+    expect(within(timeline.reopens[2], timeline.reopens[1] + seconds(10), tick),
+           at(fps, "the third reopen after the 10 s backoff"));
+  }
+}
+
+// The reopen opened a new session (id 2): it has a startup grace of its own,
+// the stall flag stays through it, and its first frame ends the stall. A
+// new session that never delivers is reopened after its grace, not after the
+// 5 s backoff.
+void testReopenedSessionHasItsOwnGrace() {
+  const auto tick = tickOf(30u);
+  const auto reopenedAt = seconds(19);
+  {
+    CameraStallWatch watch;
+    const Timeline timeline = runSession(
+        watch, tick, seconds(40), [&](CameraStallClock::duration since, CameraStallTick &next) {
+          if (since >= reopenedAt) {
+            next.sessionId = 2u;
+            next.sessionOpenedAt = kBase + reopenedAt;
+            next.latestFrameNs = newestFrameNs(since, {}, reopenedAt + seconds(8), kNever);
+          }
+        });
+    expect(timeline.stalled.size() == 1u && timeline.reopens.size() == 1u,
+           "one stall and one reopen of the first session");
+    expect(timeline.recovered.size() == 1u &&
+               within(timeline.recovered[0], reopenedAt + seconds(8), tick),
+           "the new session's first frame, 8 s after its open, ends the stall");
+  }
+  {
+    CameraStallWatch watch;
+    bool stalledThroughGrace = true;
+    const Timeline timeline = runSession(
+        watch, tick, seconds(45), [&](CameraStallClock::duration since, CameraStallTick &next) {
+          if (since >= reopenedAt) {
+            next.sessionId = 2u;
+            next.sessionOpenedAt = kBase + reopenedAt;
+            stalledThroughGrace = stalledThroughGrace && watch.stalled();
+          }
+        });
+    expect(stalledThroughGrace, "the stall flag stays through the new session's grace");
+    expect(timeline.stalled.size() == 1u, "the stall is reported once");
+    expect(timeline.reopens.size() == 2u && around(timeline.reopens[1], reopenedAt + seconds(18), tick),
+           "a new session without a frame is reopened two windows after its grace");
+  }
+}
+
+// A camera that ran past the grace and then stops (another app reconfigured
+// it) keeps the fast path: stalled after 1.5 s, reopened after 3 s, then
+// with the backoff. One that stops inside the grace is judged once it ends.
+void testStopAfterNormalRunning() {
+  for (const uint32_t fps : {25u, 30u, 50u, 60u}) {
+    const auto tick = tickOf(fps);
+    {
+      CameraStallWatch watch;
+      const Timeline timeline = runSession(
+          watch, tick, seconds(30), [](CameraStallClock::duration since, CameraStallTick &next) {
+            next.latestFrameNs = newestFrameNs(since, {}, milliseconds(500), seconds(20));
+          });
+      expect(timeline.stalled.size() == 1u &&
+                 within(timeline.stalled[0], milliseconds(21500), tick + tick),
+             at(fps, "stalled 1.5 s after the last frame"));
+      expect(timeline.reopens.size() == 2u && within(timeline.reopens[0], seconds(23), tick + tick) &&
+                 within(timeline.reopens[1], timeline.reopens[0] + seconds(5), tick),
+             at(fps, "reopened after two windows, then after the 5 s backoff"));
+    }
+    {
+      CameraStallWatch watch;
+      const Timeline timeline = runSession(
+          watch, tick, seconds(20), [](CameraStallClock::duration since, CameraStallTick &next) {
+            next.latestFrameNs = newestFrameNs(since, {}, milliseconds(500), seconds(5));
+          });
+      expect(timeline.stalled.size() == 1u && around(timeline.stalled[0], milliseconds(16500), tick) &&
+                 timeline.reopens.size() == 1u && around(timeline.reopens[0], seconds(18), tick),
+             at(fps, "a stop inside the grace is judged after it"));
+    }
+  }
+}
+
+CameraStallStream sessionStream(const std::string &key, int index, CameraStallRole role,
+                                uint64_t latestFrameNs) {
+  CameraStallStream result = stream(key, index, role, latestFrameNs);
+  result.sessionId = static_cast<uint64_t>(index) + 1u;
+  result.sessionOpenedAt = kBase;
+  return result;
+}
+
+// The same rules for every role: a standby or PiP camera that starts slowly
+// is left alone, one that never delivers is reopened after the grace; with
+// recovery off it is only reported.
+void testStartupGraceForEveryRole() {
+  const auto tick = tickOf(30u);
+  for (const bool recovery : {true, false}) {
+    CameraStallWatches watches(recovery);
+    std::map<std::string, Timeline> timelines;
+    for (CameraStallClock::duration since{}; since <= seconds(19); since += tick) {
+      const uint64_t regular = newestFrameNs(since, {}, CameraStallClock::duration::zero(), kNever);
+      const uint64_t slow = newestFrameNs(since, {}, seconds(9), kNever);
+      const auto reports = watches.tick(
+          kBase + since,
+          {sessionStream("program", 0, CameraStallRole::Program, regular),
+           sessionStream("pip", 1, CameraStallRole::Pip, slow),
+           sessionStream("standby-slow", 2, CameraStallRole::Standby, slow),
+           sessionStream("standby-dead", 3, CameraStallRole::Standby, 0u)},
+          {}, false, false);
+      for (const CameraStallReport &report : reports) {
+        Timeline &timeline = timelines[report.stableKey];
+        if (report.step.stalled) {
+          timeline.stalled.push_back(since);
+        }
+        if (report.step.reopenDue) {
+          timeline.reopens.push_back(since);
+        }
+      }
+      if (since < seconds(16)) {
+        expect(!watches.programStalled() && !watches.pipStalled(), "no stall flag in the grace");
+      }
+    }
+    expect(timelines.count("program") == 0u && timelines.count("pip") == 0u &&
+               timelines.count("standby-slow") == 0u,
+           "a delivering or slowly starting camera is left alone in every role");
+    const Timeline &dead = timelines["standby-dead"];
+    expect(dead.stalled.size() == 1u && around(dead.stalled[0], milliseconds(16500), tick),
+           "a standby camera without frames is stalled 1.5 s after the grace");
+    if (recovery) {
+      expect(dead.reopens.size() == 1u && around(dead.reopens[0], seconds(18), tick),
+             "a standby camera without frames is reopened two windows after the grace");
+    } else {
+      expect(dead.reopens.empty(), "recovery off: reported, never reopened");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -386,6 +642,12 @@ int main() {
   testEveryOpenCamera();
   testPendingGraceAndSwitch();
   testPendingCameraWithoutSession();
+  testSlowFirstFrame();
+  testIrregularStart();
+  testNeverDeliveringCamera();
+  testReopenedSessionHasItsOwnGrace();
+  testStopAfterNormalRunning();
+  testStartupGraceForEveryRole();
   std::cout << "frame_pipeline_stall_test passed" << std::endl;
   return 0;
 }

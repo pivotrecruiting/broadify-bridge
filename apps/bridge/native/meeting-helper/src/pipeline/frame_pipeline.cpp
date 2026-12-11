@@ -864,10 +864,11 @@ std::string determinePipelineMode(const PipelineRuntimeState &runtime,
   return "idle";
 }
 
-// Every open camera as the stall watch sees it on this tick. A backend
+// Every open camera as the stall watch sees it on this tick, with its capture
+// session where the backend reports one (the startup grace). A backend
 // without per-camera status (Windows, stub) gives only the program camera, by
-// the newest frame the loop read from it; so does a program camera whose
-// session a reopen job has closed (macOS).
+// the newest frame the loop read from it and without a session; so does a
+// program camera whose session a reopen job has closed (macOS).
 std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera,
                                                       int pipCameraIndex,
                                                       uint64_t programFrameNs) {
@@ -885,6 +886,8 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
                   : status.cameraIndex == pipCameraIndex ? CameraStallRole::Pip
                                                          : CameraStallRole::Standby;
     stream.latestFrameNs = status.latestFrameNs;
+    stream.sessionId = status.sessionId;
+    stream.sessionOpenedAt = status.sessionOpenedAt;
     programListed = programListed || stream.role == CameraStallRole::Program;
     streams.push_back(std::move(stream));
   }
