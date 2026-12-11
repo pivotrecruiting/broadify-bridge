@@ -904,7 +904,9 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
 
 // The events of one camera's stall step and, where it is due, its reopen.
 // The program camera keeps the event lines it always had; a PiP or standby
-// camera names its index and role.
+// camera names its index and role. `recovery` says whether the loop will
+// reopen it (the switch --stall-recovery), so the bridge promises a recovery
+// only when one comes.
 void reportCameraStall(const CameraStallReport &report, CameraSource &camera,
                        MeetingState &state, const Options &options) {
   const std::string which =
@@ -917,7 +919,8 @@ void reportCameraStall(const CameraStallReport &report, CameraSource &camera,
   }
   if (report.step.stalled) {
     emitHelperEvent("{\"type\":\"camera_stalled\"" + which + ",\"age_ms\":" +
-                    std::to_string(report.withoutFrameMs) + "}");
+                    std::to_string(report.withoutFrameMs) + ",\"recovery\":" +
+                    (options.stallRecovery ? "true" : "false") + "}");
   }
   if (!report.step.reopenDue) {
     return;

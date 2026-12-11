@@ -247,6 +247,7 @@ void checkStallRecoveryOff() {
       std::string::npos) {
     failLoop(program, "camera.wake was refused");
   }
+  const uint64_t eventsBeforeStall = broadify::helper::latestHelperEventSeq();
   const auto stallStart = steady_clock::now();
   (void)program.camera.updateDevice(
       "camera-a", [](SyntheticCameraDevice &script) { script.delivering = false; });
@@ -259,6 +260,16 @@ void checkStallRecoveryOff() {
   if (!waitUntil(stalled, milliseconds(3000)) ||
       steady_clock::now() < stallStart + milliseconds(4400)) {
     failLoop(program, "recovery off: the stall was not reported 1.5 s after the grace");
+  }
+  // The event says that no reopen follows: the bridge then promises none.
+  bool saysNoRecovery = false;
+  for (const auto &event : broadify::helper::recentHelperEvents(eventsBeforeStall)) {
+    saysNoRecovery = saysNoRecovery ||
+                     (event.line.find("\"type\":\"camera_stalled\"") != std::string::npos &&
+                      event.line.find("\"recovery\":false") != std::string::npos);
+  }
+  if (!saysNoRecovery) {
+    failLoop(program, "recovery off: the stall event did not say that no reopen follows");
   }
   if (program.rpc("{\"id\":\"off3\",\"method\":\"camera.start\",\"camera_index\":0}")
           .find("\"ok\":true") == std::string::npos) {
@@ -511,8 +522,16 @@ int main() {
       fail("a camera is not scriptable");
     }
   }
+  const uint64_t eventsBeforeStall = broadify::helper::latestHelperEventSeq();
   if (!waitUntil(stalledFlags, milliseconds(3000))) {
     fail("a camera without frames was not reported as stalled");
+  }
+  for (const auto &event : broadify::helper::recentHelperEvents(eventsBeforeStall)) {
+    if (event.line.find("\"type\":\"camera_stalled\",") != std::string::npos &&
+        event.line.find("\"event\":\"reopen\"") == std::string::npos &&
+        event.line.find("\"recovery\":true") == std::string::npos) {
+      fail("a stall event with recovery on did not say that a reopen follows");
+    }
   }
   while (sinceStall() < milliseconds(2700)) {
     std::this_thread::sleep_for(milliseconds(20));

@@ -1220,6 +1220,38 @@ describe("meeting-helper-manager", () => {
       );
     });
 
+    it.each([
+      [true, "Camera stopped delivering frames; attempting automatic recovery."],
+      [undefined, "Camera stopped delivering frames; attempting automatic recovery."],
+      [
+        false,
+        "Camera stopped delivering frames; restart the camera if it does not come back.",
+      ],
+    ])(
+      "promises a recovery in the stall error only when the helper reopens (recovery %s)",
+      (recovery, message) => {
+        const manager = new MeetingHelperManager();
+        const internals = manager as unknown as {
+          publishStatus: (reason: string, force: boolean) => Promise<void>;
+          handleStdoutLine: (line: string, logger: typeof mockLogger) => void;
+        };
+        internals.publishStatus = jest.fn(async () => {});
+        mockPublishBridgeEvent.mockClear();
+
+        internals.handleStdoutLine(
+          JSON.stringify({ type: "camera_stalled", age_ms: 1500, recovery }),
+          mockLogger,
+        );
+
+        expect(mockPublishBridgeEvent).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "meeting_error",
+            data: expect.objectContaining({ code: "camera_stalled", message }),
+          }),
+        );
+      },
+    );
+
     it("does not raise an error event for the periodic reopen stall re-trigger", () => {
       const manager = new MeetingHelperManager();
       const publishStatus = jest.fn(async () => {});
