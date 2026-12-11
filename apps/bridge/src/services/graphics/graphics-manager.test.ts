@@ -75,6 +75,13 @@ const createValidConfig = () => ({
   colorspace: "auto" as const,
 });
 
+/** An output on a device, as opposed to the stub ("no output"). */
+const createRealOutputConfig = () => ({
+  ...createValidConfig(),
+  outputKey: "video_sdi" as const,
+  targets: { output1Id: "decklink-1-sdi" },
+});
+
 describe("GraphicsManager", () => {
   beforeEach(() => {
     mockOutputStoreGetConfig.mockReturnValue(null);
@@ -478,6 +485,9 @@ describe("GraphicsManager", () => {
     expect(outputSupervisor.start).toHaveBeenCalledWith({
       reason: "helper_exit",
       config: expect.objectContaining({ outputKey: "stub" }),
+      error: expect.objectContaining({
+        message: expect.stringContaining("DeckLink device not found"),
+      }),
     });
   });
 
@@ -506,8 +516,16 @@ describe("GraphicsManager", () => {
         isDevelopmentMode: () => true,
         publishGraphicsError: jest.fn(),
       });
+      // The device stays listed (its ports are in the device cache), but its
+      // helper cannot start: the supervisor keeps attempting.
+      jest
+        .spyOn(
+          manager as unknown as { isOutputTargetPresent: () => Promise<boolean> },
+          "isOutputTargetPresent",
+        )
+        .mockResolvedValue(true);
       await manager.initialize();
-      await manager.configureOutputs(createValidConfig());
+      await manager.configureOutputs(createRealOutputConfig());
       mockOutputStoreClear.mockClear();
 
       devicePresent = false;
@@ -521,10 +539,10 @@ describe("GraphicsManager", () => {
       // The supervisor's attempts: 2 s, then 4 s, 8 s later.
       await jest.advanceTimersByTimeAsync(2000 * 1.2 + 4000 * 1.2 + 8000 * 1.2);
 
-      expect(adapter.configure.mock.calls.length).toBeGreaterThan(1);
+      expect(adapter.configure.mock.calls.length).toBeGreaterThan(2);
       expect(mockOutputStoreClear).not.toHaveBeenCalled();
       expect(manager.getStatusSnapshot().pendingOutputConfig).toMatchObject({
-        outputKey: "stub",
+        outputKey: "video_sdi",
       });
     } finally {
       jest.useRealTimers();
@@ -587,6 +605,272 @@ describe("GraphicsManager", () => {
         framebusSlotCount: 3,
       }),
     );
+  });
+
+  describe("the output as a connection the bridge owns (ADR-0014)", () => {
+    const createOutputSupervisor = () => {
+      let state: { active: boolean; config: unknown } = { active: false, config: null };
+      return {
+        start: jest.fn((params: { config: unknown }) => {
+          state = { active: true, config: params.config };
+        }),
+        cancel: jest.fn(),
+        reset: jest.fn(),
+        adopt: jest.fn(),
+        getState: jest.fn(() => ({
+          active: state.active,
+          reason: null,
+          attempt: 0,
+          nextRetryAt: null,
+          config: state.config,
+        })),
+      };
+    };
+    const presence = (manager: GraphicsManager, present: boolean) =>
+      jest
+        .spyOn(
+          manager as unknown as { isOutputTargetPresent: () => Promise<boolean> },
+          "isOutputTargetPresent",
+        )
+        .mockResolvedValue(present);
+
+    it("keeps an output the operator configured up from then on", async () => {
+      const outputSupervisor = createOutputSupervisor();
+      const adapter = {
+        configure: jest.fn().mockResolvedValue(undefined),
+        stop: jest.fn().mockResolvedValue(undefined),
+        sendFrame: jest.fn(),
+      };
+      const manager = new GraphicsManager({
+        createRenderer,
+        selectOutputAdapter: async () => adapter as never,
+        isDevelopmentMode: () => true,
+        outputSupervisor: outputSupervisor as never,
+      });
+      await manager.initialize();
+
+      await manager.configureOutputs(createRealOutputConfig());
+
+      expect(outputSupervisor.adopt).toHaveBeenCalledWith(
+        expect.objectContaining({ outputKey: "video_sdi" }),
+      );
+      expect(outputSupervisor.reset).not.toHaveBeenCalled();
+    });
+
+    it("keeps nothing up for a stub output", async () => {
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        isDevelopmentMode: () => true,
+        outputSupervisor: outputSupervisor as never,
+      });
+      await manager.initialize();
+
+      await manager.configureOutputs(createValidConfig());
+
+      expect(outputSupervisor.adopt).not.toHaveBeenCalled();
+      expect(outputSupervisor.reset).toHaveBeenCalledTimes(1);
+    });
+
+    it("restores the saved output at start when its device is there", async () => {
+      const persistedConfig = createRealOutputConfig();
+      mockOutputStoreGetConfig.mockReturnValue(persistedConfig);
+      const applyPersistedOutput = jest.fn(async () => ({
+        persistedApplyFailed: false,
+        persistedConfig,
+      }));
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        runtimeInitService: {
+          initialize: jest.fn(async () => undefined),
+          applyPersistedOutput,
+        },
+        outputSupervisor: outputSupervisor as never,
+      });
+      presence(manager, true);
+
+      await manager.restoreOutputOnStart();
+
+      expect(applyPersistedOutput).toHaveBeenCalledTimes(1);
+      expect(outputSupervisor.start).not.toHaveBeenCalled();
+    });
+
+    it("stays quiet at start when the device of the saved output is not there, and waits for it", async () => {
+      const persistedConfig = createRealOutputConfig();
+      mockOutputStoreGetConfig.mockReturnValue(persistedConfig);
+      const applyPersistedOutput = jest.fn();
+      const publishGraphicsError = jest.fn();
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        runtimeInitService: {
+          initialize: jest.fn(async () => undefined),
+          applyPersistedOutput,
+        },
+        outputSupervisor: outputSupervisor as never,
+        publishGraphicsError,
+      });
+      presence(manager, false);
+
+      await manager.restoreOutputOnStart();
+
+      expect(applyPersistedOutput).not.toHaveBeenCalled();
+      expect(publishGraphicsError).not.toHaveBeenCalled();
+      expect(outputSupervisor.start).toHaveBeenCalledWith({
+        reason: "init_failed",
+        config: persistedConfig,
+      });
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: false,
+        outputStatus: "error",
+        lastOutputError: expect.objectContaining({ code: "output_device_not_found" }),
+      });
+    });
+
+    it("restores nothing at start for a saved stub or without a saved output", async () => {
+      const applyPersistedOutput = jest.fn();
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        runtimeInitService: {
+          initialize: jest.fn(async () => undefined),
+          applyPersistedOutput,
+        },
+        outputSupervisor: outputSupervisor as never,
+      });
+      presence(manager, true);
+
+      mockOutputStoreGetConfig.mockReturnValue(null);
+      await manager.restoreOutputOnStart();
+      mockOutputStoreGetConfig.mockReturnValue(createValidConfig());
+      await manager.restoreOutputOnStart();
+
+      expect(applyPersistedOutput).not.toHaveBeenCalled();
+      expect(outputSupervisor.start).not.toHaveBeenCalled();
+    });
+
+    it("starts no second restore while the output is already being recovered", async () => {
+      const persistedConfig = createRealOutputConfig();
+      mockOutputStoreGetConfig.mockReturnValue(persistedConfig);
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        runtimeInitService: {
+          initialize: jest.fn(async () => undefined),
+          applyPersistedOutput: jest.fn(),
+        },
+        outputSupervisor: outputSupervisor as never,
+      });
+      presence(manager, false);
+
+      await manager.restoreOutputOnStart();
+      await manager.restoreOutputOnStart();
+      // A web app that still sends mode_activate.
+      await manager.applyPersistedOutput();
+
+      expect(outputSupervisor.start).toHaveBeenCalledTimes(1);
+    });
+
+    it("a recovery attempt that fails is quiet: no graphics_error, the reason once as a status", async () => {
+      jest.useFakeTimers();
+      try {
+        let helperStarts = true;
+        let lifecycleHandler: ((event: unknown) => void) | null = null;
+        const adapter = {
+          configure: jest.fn(async () => {
+            if (!helperStarts) {
+              throw new Error("device is held by another application");
+            }
+          }),
+          stop: jest.fn().mockResolvedValue(undefined),
+          sendFrame: jest.fn(),
+          onLifecycle: jest.fn((handler: (event: unknown) => void) => {
+            lifecycleHandler = handler;
+            return () => undefined;
+          }),
+        };
+        const publishGraphicsError = jest.fn();
+        const manager = new GraphicsManager({
+          createRenderer,
+          selectOutputAdapter: async () => adapter as never,
+          isDevelopmentMode: () => true,
+          publishGraphicsError,
+        });
+        presence(manager, true);
+        await manager.initialize();
+        await manager.configureOutputs(createRealOutputConfig());
+
+        helperStarts = false;
+        lifecycleHandler?.({
+          type: "exited",
+          code: 1,
+          signal: null,
+          requested: false,
+          lastStderr: [],
+        });
+        // The exit itself is announced once.
+        expect(publishGraphicsError).toHaveBeenCalledTimes(1);
+        publishGraphicsError.mockClear();
+
+        await jest.advanceTimersByTimeAsync(2400 + 4800 + 9600 + 19200);
+
+        expect(adapter.configure.mock.calls.length).toBeGreaterThan(3);
+        expect(publishGraphicsError).not.toHaveBeenCalled();
+        expect(manager.getStatus()).toMatchObject({
+          outputStatus: "error",
+          lastOutputError: expect.objectContaining({
+            message: expect.stringContaining("device is held by another application"),
+          }),
+        });
+
+        // The device is free again: the output comes back by itself.
+        helperStarts = true;
+        await jest.advanceTimersByTimeAsync(60_000 * 1.2);
+
+        expect(manager.getStatus()).toMatchObject({
+          outputsConfigured: true,
+          outputStatus: "ready",
+          lastOutputError: null,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("describes the output for the connection list", async () => {
+      const persistedConfig = createRealOutputConfig();
+      mockOutputStoreGetConfig.mockReturnValue(persistedConfig);
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        runtimeInitService: {
+          initialize: jest.fn(async () => undefined),
+          applyPersistedOutput: jest.fn(),
+        },
+        outputSupervisor: outputSupervisor as never,
+      });
+      presence(manager, false);
+      const changes = jest.fn();
+      manager.onOutputConnectionChange(changes);
+
+      expect(manager.getOutputConnectionView()).toMatchObject({
+        // Saved, but nothing started yet.
+        config: persistedConfig,
+        ready: false,
+        configuring: false,
+        lastError: null,
+      });
+
+      await manager.restoreOutputOnStart();
+
+      expect(changes).toHaveBeenCalled();
+      expect(manager.getOutputConnectionView()).toMatchObject({
+        config: persistedConfig,
+        ready: false,
+        lastError: expect.objectContaining({ code: "output_device_not_found" }),
+      });
+    });
   });
 
   it("initialize does not apply the persisted output; applyPersistedOutput does", async () => {

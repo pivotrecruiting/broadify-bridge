@@ -13,6 +13,7 @@ const mockClampMaxLevel = jest.fn();
 
 const mockGraphicsInitialize = jest.fn().mockResolvedValue(undefined);
 const mockGraphicsShutdown = jest.fn().mockResolvedValue(undefined);
+const mockGraphicsRestoreOutputOnStart = jest.fn().mockResolvedValue(undefined);
 const mockUsageRecorderInitialize = jest.fn().mockResolvedValue(undefined);
 const mockUsageRecorderShutdown = jest.fn().mockResolvedValue(undefined);
 const mockCiCoordinatorInitialize = jest.fn().mockResolvedValue(undefined);
@@ -122,6 +123,8 @@ jest.mock("./services/graphics/graphics-manager.js", () => ({
   graphicsManager: {
     initialize: (...args: unknown[]) => mockGraphicsInitialize(...args),
     shutdown: (...args: unknown[]) => mockGraphicsShutdown(...args),
+    restoreOutputOnStart: (...args: unknown[]) =>
+      mockGraphicsRestoreOutputOnStart(...args),
   },
 }));
 
@@ -563,6 +566,31 @@ describe("server", () => {
 
       await startServer(server, config);
 
+      expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("restores the saved graphics output at its own start, without a web app (ADR-0014)", async () => {
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+
+      await startServer(server, config);
+
+      expect(mockGraphicsRestoreOutputOnStart).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts although restoring the graphics output fails", async () => {
+      mockGraphicsRestoreOutputOnStart.mockRejectedValueOnce(new Error("renderer broke"));
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+
+      await startServer(server, config);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(mockLog.warn).toHaveBeenCalledWith(
+        "[Server] Restoring the graphics output failed: renderer broke",
+      );
       expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
     });
 

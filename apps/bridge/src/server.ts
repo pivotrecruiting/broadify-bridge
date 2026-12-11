@@ -257,6 +257,17 @@ export async function startServer(
     // quiet: its attempts change the connection state and publish no error.
     // An engine the operator disconnected is not restored.
     engineAdapter.startPersistedAutoConnect();
+    // The same for the Studio graphics output. With its device connected it
+    // is applied now; without it nothing is attempted and nothing published
+    // until the device appears, so a bridge whose operator is in a meeting
+    // stays quiet.
+    void graphicsManager.restoreOutputOnStart().catch((error: unknown) => {
+      server.log.warn(
+        `[Server] Restoring the graphics output failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
     // Bring what the connections keep on disk into memory once, so the
     // connection list in `get_status` shows the target of a connection that
     // is off from the first poll on.
@@ -273,10 +284,6 @@ export async function startServer(
       await relayClient.connect();
     }
 
-    // The persisted graphics output is not applied here yet: `mode_activate`
-    // applies it once the web app reports a Studio/Conference mode
-    // (docs/bridge/features/mode-activation.md). Applying it at startup hit a
-    // missing display while the operator was in a meeting.
   } catch (err: unknown) {
     // Check for port already in use
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

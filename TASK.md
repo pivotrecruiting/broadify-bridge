@@ -1,68 +1,82 @@
-# Task: A failed output recovery no longer deletes the saved output config (`fix/output-recovery-keeps-saved-config`)
+# Task: The graphics output is a connection the bridge keeps up (`feature/output-connection`)
 
 ## Raw request
-Audit of the device connections, 2026-12-11, and the product owner's complaint that after a bridge start
-"everything has to be connected by hand again". The audit left one suspicion about the graphics output open
-(read from the code, not verified): a recovery attempt that fails may delete the saved output config.
+ADR-0014, stages 4 and 5 for the Studio graphics output (DeckLink / UltraStudio, display), and the product
+owner's goal "as stable and as automatic as Companion". Until now:
 
-Verified now, with a test through the real manager, supervisor and transition service: it does.
-
-- The output's device (UltraStudio, DeckLink) is unplugged while the bridge runs. The output helper exits; the
-  supervisor starts a recovery with the same config, 2 s later.
-- The attempt fails (no device). The transition service "rolls back" by configuring the previous adapter with
-  the previous config. That adapter is the one that just died; starting it fails for the same reason.
-- A failed rollback clears the persisted output config.
-
-So two seconds after the unplug the config was gone from disk. In the same bridge run a replug still brought
-the output back (the supervisor holds the config in memory) and saved it again. But a bridge that was
-restarted before that, or stopped in the evening with the device already packed away, had nothing to restore.
+- The saved output was applied only when a web app sent `mode_activate`, which depended on a visible tab and
+  on the buttons of the selected session.
+- The recovery made six attempts and then only reacted to "device added". An output whose device was there
+  but held by another application stayed down until the operator configured it again.
+- Every recovery attempt was loud: the status flipped to `configuring` and back to `error`, and each failure
+  published `graphics_error`.
+- Nothing listed the output as a connection.
 
 Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `fix/output-recovery-keeps-saved-config`, stacked on
-  `feature/connections-in-status`
+- Worktree / branch: worktree `connection-stats`, `feature/output-connection`, stacked on
+  `fix/output-recovery-keeps-saved-config`
 - Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: `apps/bridge/src/services/graphics/graphics-output-transition-service.ts`,
-  `graphics-manager.ts` (one call), tests, `docs/bridge/features/output-config.md`.
-- Not touched: the output adapters, the native helpers, the renderer, the supervisor's schedule.
+- Zones touched: `apps/bridge/src/services/graphics` (supervisor, manager, new connection entry),
+  `apps/bridge/src/services/connections` (supervisor: `adopt`, `recover`; registration), command router
+  (capability), `server.ts`, docs.
+- Not touched: the output adapters, the native helpers, the renderer, the transition service, the validation
+  of ports and formats, the meeting graphics planes (their managers get the same supervisor class, as before,
+  but are not registered as connections and restore nothing at start).
 
 ## Plan
-1. Tests first, failing on the old code: at the transition service (the saved config is not cleared, the dead
-   adapter is not started again, no `rollback_failed`), and through the manager with the real supervisor.
-2. `runAtomicTransition(config, { recovery })`. A recovery that fails stops the new adapter, restores FrameBus
-   env and renderer config, does not configure the previous adapter and never clears the persisted config.
-3. `applyOutputConfig` passes `recovery` for `source: "supervisor"`.
-4. A config the operator applies keeps the rollback and the clear after a failed rollback as they were.
+1. `ConnectionSupervisor`: `adopt(config)` (a session opened outside is desired and connected) and
+   `recover(config, error)` (desired, not connected, first attempt after the first wait).
+2. `GraphicsOutputSupervisor` on top of it, with the interface the manager already uses (`start`, `cancel`,
+   `reset`, `getState`) plus `adopt`, `shutdown`, `getConnectionSnapshot`. Backoff 2 s to 60 s without an end;
+   an attempt only while every target port is in the device cache; a device that appears wakes it.
+3. Manager: the supervisor's apply is quiet (no `configuring`, no `graphics_error`; the reason as one status
+   when it changes). A manual configure of an output on a device is adopted. `restoreOutputOnStart()`: the
+   same apply as on `mode_activate` when the device is there; without the device no attempt, no event, and
+   the supervisor waits for it.
+4. `createGraphicsOutputConnection`: the output in the connection list (read-only).
+5. `startServer()` restores the output; the capability lists `graphics_output`.
 
 ## Acceptance criteria
-1. After the device of the configured output is gone and recovery attempts fail, `outputConfigStore.clear()`
-   is not called, and the config stays pending in the status.
-2. A failed recovery attempt does not call `configure` on the previous adapter.
-3. When the device is back, a recovery attempt takes the output over and persists the config as before.
-4. A failed transition the operator started behaves as before, including the clear after a failed rollback.
-5. All bridge tests pass.
+1. A bridge that starts with a saved output on a device restores it without any command; without the device it
+   publishes nothing and attempts nothing until the device is in the device cache.
+2. After a helper exit the output is brought back; with the device present and the helper failing, attempts go
+   on without an end, publish no `graphics_error`, and the output returns once the helper starts again.
+3. While the device is absent no attempt is made and one `output_recovery_scheduled` is published in total.
+4. A device that appears triggers an attempt at once; a device that is not the target does not.
+5. A manual configure of an output on a device makes it desired; a stub does not; a manual configure and the
+   shutdown end a running recovery.
+6. `mode_activate` after the restore at start starts nothing a second time.
+7. `connections_get` lists `graphics_output` with desired, phase, target ports, attempt, next attempt and the
+   reason; `connection_set_desired` for it answers `connection_not_switchable`.
+8. All bridge tests pass.
 
 ## Review
 - Round: 1/3
 - Verdict: PASS
 - Must-fix (open): none
 - Notes (non-blocking):
-  - Proven with fakes of the adapter ("configure fails while the device is gone"), not with an UltraStudio.
-    That the real DeckLink helper fails to start without its device follows from its arguments
-    (`--playback --device <id>`); the exact failure (exit or ready timeout) was not observed.
-  - The clear after a failed rollback of an operator's own transition is left as it was. Whether deleting the
-    previous, working config is right there too is a separate question.
-  - The supervisor still stops after six attempts and waits for the device to reappear.
-- Handoff to human (if any): none
+  - Not seen on a device. Every attempt on a device that is present runs the atomic output transition (renderer
+    session, helper start). How a DeckLink helper behaves when another application holds the device, how long
+    an attempt takes there, and whether the 60 s cadence is right, need the session with the UltraStudio.
+  - Consequence for operators (ADR-0014): whoever configured an output gets it back at every bridge start as
+    soon as the device is connected, also on a day with meetings only, until they reset it once.
+  - The reason `output_recovery_waiting_for_device` of the previous stage is gone again: there is no "attempts
+    used up" any more. `output_recovery_scheduled` now also covers the wait for a device.
+  - The entry is read-only. An output that is "off but remembered" (as the engine has it) would need the last
+    real config to be kept beside a reset; not built.
+  - Changed tests: the supervisor's suite is rewritten for the new behaviour (15 tests); one manager test
+    expects the exit's reason to be handed to the supervisor.
+- Handoff to human (if any): the device session for the output.
 
 ## Verification
-- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 209 suites, 3088 tests passed
-- [x] Lint / type-check pass: `npx eslint` on the four changed files: clean; `npx tsc -p tsconfig.build.json
-  --noEmit` in `apps/bridge`: no errors
+- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 210 suites, 3121 tests passed
+- [x] Lint / type-check pass: `npx eslint` on the changed folders and files: clean; `npx tsc -p
+  tsconfig.build.json --noEmit` in `apps/bridge`: no errors
 - [ ] Browser-verified (if UI-affecting): not UI-affecting
-- [x] Bug reproduced before the fix, gone after: with the transition service of the previous commit the manager
-  test counts 3 calls of `outputConfigStore.clear()` in the 17 s after the unplug; with the fix 0. Three of the
-  five new transition tests fail on the old code.
+- [x] Bug reproduced before the fix, gone after: with the new manager and the old supervisor expectations, six
+  tests failed for the replaced behaviour (give up after six attempts, loud attempts); the rewritten and new
+  tests pin the new behaviour
 - Not run: no bridge started, no device opened.

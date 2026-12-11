@@ -2,6 +2,8 @@ import type { ConnectionsStatusT } from "@broadify/protocol";
 import { getBridgeContext } from "../bridge-context.js";
 import { engineAdapter } from "../engine-adapter.js";
 import { createEngineConnection } from "../engine/engine-connection.js";
+import { graphicsManager } from "../graphics/graphics-manager.js";
+import { createGraphicsOutputConnection } from "../graphics/graphics-output-connection.js";
 import { ConnectionRegistry } from "./connection-registry.js";
 
 /** Name of the bridge event that carries the connection list. */
@@ -27,3 +29,4 @@ export const connectionRegistry = new ConnectionRegistry({
 });
 
 connectionRegistry.register(createEngineConnection(engineAdapter));
+connectionRegistry.register(createGraphicsOutputConnection(graphicsManager));

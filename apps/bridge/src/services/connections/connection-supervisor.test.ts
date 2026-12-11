@@ -483,6 +483,82 @@ describe("ConnectionSupervisor", () => {
     });
   });
 
+  describe("a session that was opened outside", () => {
+    it("is desired and connected once it was adopted, without an open", () => {
+      const { supervisor, driver } = createSupervisor();
+
+      supervisor.adopt(config);
+
+      expect(driver.open).not.toHaveBeenCalled();
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "connected",
+        config,
+        attempt: 0,
+        lastError: null,
+      });
+      expect(supervisor.getSnapshot().stats).toMatchObject({ connects: 1 });
+    });
+
+    it("is recovered like any other when it is lost", async () => {
+      const { supervisor, calls, events } = createSupervisor();
+      supervisor.adopt(config);
+
+      supervisor.sessionLost(new Error("helper exited"));
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(calls).toEqual(["release", "open:background"]);
+      expect(supervisor.getSnapshot().phase).toBe("connected");
+      expect(events.map((event) => event.kind)).toEqual(["drop", "recovery"]);
+    });
+
+    it("replaces whatever was desired before", async () => {
+      const { supervisor, driver } = createSupervisor();
+      driver.open.mockRejectedValue(new Error("no device"));
+      await supervisor.connect(config, "restore");
+
+      supervisor.adopt({ target: "device-b" });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(supervisor.getSnapshot()).toMatchObject({
+        phase: "connected",
+        config: { target: "device-b" },
+      });
+    });
+  });
+
+  describe("recover", () => {
+    it("keeps the config desired and waits before its first attempt", async () => {
+      const { supervisor, driver } = createSupervisor();
+
+      supervisor.recover(config, new Error("no device at start"));
+
+      expect(driver.open).not.toHaveBeenCalled();
+      expect(supervisor.getSnapshot()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 0,
+        nextAttemptAt: Date.now() + 1000,
+        lastError: { message: "no device at start" },
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(driver.open).toHaveBeenCalledTimes(1);
+      expect(supervisor.getSnapshot().phase).toBe("connected");
+    });
+
+    it("counts no drop: nothing was connected", () => {
+      const { supervisor, events } = createSupervisor();
+
+      supervisor.recover(config);
+
+      expect(events).toEqual([]);
+      expect(supervisor.getSnapshot().stats).toMatchObject({ drops: 0, downSince: null });
+    });
+  });
+
   describe("disconnect and shutdown", () => {
     it("a disconnect ends the desire, stops the retries and closes", async () => {
       const { supervisor, driver, calls } = createSupervisor();

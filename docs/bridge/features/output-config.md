@@ -106,13 +106,28 @@ sequenceDiagram
 - Fehlerbehandlung wie der frühere Startup-Apply: Config bleibt gespeichert,
   Stub-Adapter aktiv, `graphics_error` (typisierter Code, z. B.
   `output_device_not_found`, sonst `renderer_error`/`output_helper_error`),
-  Supervisor `init_failed` mit Backoff 2 s → 60 s (max. 6 Versuche, danach
-  Warten auf Device-Change). Jeder geplante Versuch meldet `graphics_status`
-  mit `reason: output_recovery_scheduled`; sind die Versuche aufgebraucht,
-  meldet der Supervisor einmal `reason: output_recovery_waiting_for_device`
-  (`outputRecovery.nextRetryAt` ist dann `null`), statt einen Versuch
-  anzukündigen, den es nicht gibt. Bei Erfolg `graphics_status` mit
-  `reason: outputs_configured`.
+  danach übernimmt der Supervisor mit `init_failed` (siehe unten). Bei Erfolg
+  `graphics_status` mit `reason: outputs_configured`.
+- **Wiederherstellung beim Bridge-Start (ADR-0014).** `startServer()` ruft
+  `graphicsManager.restoreOutputOnStart()`, ohne Web-App. Ist das Gerät des gespeicherten Ausgangs angeschlossen
+  (alle Ziel-Ports im Geräte-Cache), ist das derselbe Apply wie bei `mode_activate`. Ist es nicht angeschlossen, wird
+  nichts versucht und nichts veröffentlicht: `outputStatus` wird `error` mit `output_device_not_found`, und der
+  Supervisor wartet auf das Gerät. Eine Bridge, deren Anwender im Meeting sitzt und deren Studio-Gerät im Schrank
+  liegt, bleibt still. Eine gespeicherte Stub-Config wird weiterhin erst bei `mode_activate` angewendet.
+- **Der Ausgang wird gehalten (`GraphicsOutputSupervisor` auf dem allgemeinen `ConnectionSupervisor`).**
+  Ein Ausgang auf einem Gerät, den der Anwender eingerichtet hat, ist von da an gewünscht (`adopt`); ein Stub ist
+  kein Ausgang. Fällt sein Helper weg (`helper_exit`) oder konnte er beim Start nicht wiederhergestellt werden
+  (`init_failed`), holt der Supervisor ihn zurück:
+  - Versuche mit Backoff 2 s → 60 s, **ohne Ende**.
+  - Ein Versuch findet nur statt, solange das Gerät angeschlossen ist (`canAttempt` aus dem Geräte-Cache). Ein
+    abgezogenes Gerät kostet nichts und meldet nichts; erscheint es, wird sofort versucht (`wake`).
+  - Die Versuche des Supervisors sind still: `outputStatus` springt nicht auf `configuring`, es gibt kein
+    `graphics_error`. Ändert sich der Grund des Fehlschlags, kommt einmal `graphics_status` mit
+    `reason: output_error`. Ist das Gerät da und der Ausgang scheitert trotzdem (von einem anderen Programm belegt),
+    versucht die Bridge es weiter, und der Ausgang kommt von selbst zurück, sobald das Gerät frei ist.
+  - `graphics_status` mit `reason: output_recovery_scheduled` einmal je geplantem Versuch, nicht für ein Warten,
+    das nur erneuert wird.
+  - Ein manuelles `graphics_configure_outputs` und der Shutdown beenden das (`cancel`).
 - **Wiederherstellung löscht die gespeicherte Config nie.** Ein Versuch des Supervisors (`applyOutputConfig` mit
   `source: "supervisor"`) läuft als `recovery` durch den Transition-Service: Schlägt er fehl, wird der neue Adapter
   gestoppt, FrameBus-Env und Renderer-Config bleiben beim bisherigen Stand, und es gibt kein „Rollback“ auf den alten

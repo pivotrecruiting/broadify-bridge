@@ -56,7 +56,7 @@ Protocol-Typen: `BridgeModeT`, `ModeActivationRestoreTargetT`,
 ## Was je Modus wiederhergestellt wird
 | Modus | Engine-Auto-Connect | Persistierte Graphics-Output-Config | `restored` |
 | --- | --- | --- | --- |
-| `studio` | ja, falls nicht schon geschehen: Die Bridge stellt den Mischer seit ADR-0014 bereits beim eigenen Start wieder her (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, danach Versuche ohne Ende; nicht nach einem Trennen durch den Anwender). Der Aufruf hier ist dann ein No-op | ja (`graphicsManager.applyPersistedOutput()`) | `["engine_autoconnect", "graphics_output"]` |
+| `studio` | ja, falls nicht schon geschehen: Die Bridge stellt den Mischer seit ADR-0014 bereits beim eigenen Start wieder her (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, danach Versuche ohne Ende; nicht nach einem Trennen durch den Anwender). Der Aufruf hier ist dann ein No-op | ja, falls nicht schon geschehen: Auch den Ausgang stellt die Bridge seit ADR-0014 beim eigenen Start wieder her (`graphicsManager.restoreOutputOnStart()`). `graphicsManager.applyPersistedOutput()` ist dann ein No-op; nur eine gespeicherte Stub-Config wird weiterhin erst hier angewendet | `["engine_autoconnect", "graphics_output"]` |
 | `conference` (nur noch von älteren Web-Apps gesendet) | ja | ja | `["engine_autoconnect", "graphics_output"]` |
 | `meeting` | nein | nein | `[]` |
 
@@ -83,8 +83,8 @@ in `ModeActivationState` geführt (`apps/bridge/src/services/mode/`).
   Output-Adapter – mit derselben Fehlerbehandlung wie der frühere Startup-Apply:
   Bei Fehler bleibt die persistierte Config erhalten, Stub-Adapter aktiv,
   `graphics_error` + `graphics_status(output_error)`, Supervisor startet mit
-  `init_failed` (Backoff 2 s → 60 s, max. 6 Versuche, danach Warten auf
-  Device-Change). Bei Erfolg wird `graphics_status` mit `reason:
+  `init_failed` (Backoff 2 s → 60 s, ohne Ende, nur solange das Gerät
+  angeschlossen ist; siehe `output-config.md`). Bei Erfolg wird `graphics_status` mit `reason:
   outputs_configured` veröffentlicht, weil jetzt – anders als beim Start –
   Clients verbunden sind.
 

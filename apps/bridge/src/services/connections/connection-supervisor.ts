@@ -178,6 +178,32 @@ export class ConnectionSupervisor<TConfig> {
     this.markConnected();
   }
 
+  /**
+   * Take over a session that was opened outside the supervisor (the
+   * operator's own, validated configure): this config is desired and
+   * connected from now on. A later `sessionLost` is recovered like any other.
+   */
+  adopt(config: TConfig): void {
+    this.startGeneration();
+    this.shutdownRequested = false;
+    this.desired = config;
+    this.markConnected();
+  }
+
+  /**
+   * Keep this config desired although it is not connected and an attempt
+   * just failed outside the supervisor (a restore at start that found no
+   * device). The first attempt of the supervisor comes after the first wait.
+   */
+  recover(config: TConfig, error?: unknown): void {
+    const generation = this.startGeneration();
+    this.shutdownRequested = false;
+    this.desired = config;
+    this.attempt = 0;
+    this.lastError = error === undefined ? null : this.toFailure(error);
+    this.scheduleNext(generation);
+  }
+
   /** The operator does not want this connection any more. */
   async disconnect(): Promise<void> {
     this.startGeneration();
