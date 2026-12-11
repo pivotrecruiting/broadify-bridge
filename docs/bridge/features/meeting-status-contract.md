@@ -541,7 +541,9 @@ viele Leser sehen dieselben Werte. Beide Objekte sind volatil: allein loesen sie
 keinen Status-Push aus (siehe Publish-Kadenz). Aeltere Helper und Bridges liefern
 sie nicht.
 
-`engine.continuity` kommt vom Helper (`state.get`) und zaehlt ab dessen Start:
+`engine.continuity` kommt vom Helper (`state.get`) und zaehlt ab dessen Start.
+Mit `engine_stale: true` ist es der Stand des letzten gelungenen Lesens (siehe
+[Stand unbekannt](#stand-unbekannt-engine_stale)):
 
 - `camera_sessions`: je Kamera (stable key) `session_token`, `opens` und
   `closes`. Eine Sitzung zaehlt, solange das Backend sie haelt; `opens - closes`
@@ -568,7 +570,8 @@ sie nicht.
   war, nicht wie lang sie war.
 
 Top-level `continuity` kommt von der Bridge und zaehlt ab dem Bridge-Start. Es
-steht in jedem Snapshot, auch ohne laufenden Helper:
+steht in jedem Snapshot, auch ohne laufenden Helper, und ist auch mit
+`engine_stale: true` aktuell:
 
 - `helper_process.starts`: gestartete Helper-Prozesse, Neustarts nach einem
   Absturz eingeschlossen.
@@ -949,10 +952,11 @@ Jetzt gilt:
 - `engine_stale: true` deckt genau die Helper-Abschnitte: `engine`, `framebus`,
   `keyer`, `recording`, `virtualCamera`, `camera_permission_status`
   (`MeetingHelperSectionsT`). Alles andere (`manager`, `call`,
-  `content_source`, `program_format`) ist Bridge-Zustand und aktuell.
+  `content_source`, `program_format`, top-level `continuity`) ist
+  Bridge-Zustand und aktuell.
 - Die Abschnitte sind die des letzten gelungenen Lesens dieses Engine-Laufs.
   Zaehler und Alter darin (`rendered_frames`, `last_frame_age_ms`,
-  `elapsed_seconds`) stehen still.
+  `elapsed_seconds`, `engine.continuity`) stehen still.
 - Die Bridge haelt sie nur, solange sie von keiner Aenderung weiss. Ein
   gelungener Befehl mit Status-Push verwirft sie sofort, ein Kamera- oder
   Bildschirm-Ereignis des Helpers auch. Scheitert das Lesen danach, ist der

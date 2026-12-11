@@ -1873,6 +1873,8 @@ describe("meeting-helper-manager", () => {
             engine_stale: true,
             engineError: "state.get failed",
           });
+          // Bridge counters are not a helper section: current, not held.
+          expect(stale.continuity).toEqual(manager.getContinuity());
           expect(stale.engine).toEqual(good.engine);
 
           const fresh = await manager.getFullStatus();
