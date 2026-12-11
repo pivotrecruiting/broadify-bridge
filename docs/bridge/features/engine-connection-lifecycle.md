@@ -148,27 +148,29 @@ that late error to its caller.
 `connectedSince` is cleared whenever the status is not `connected`, so a
 recovered session starts a new timestamp.
 
-## Mode-driven startup restore
+## Restore at bridge start
 
-The persisted startup connect is no longer scheduled in `startServer()`. The
-web app announces its mode with `mode_activate`; for `studio` and `conference`
-the command calls `engineAdapter.startPersistedAutoConnect()`, for `meeting`
-nothing happens (see `docs/bridge/features/mode-activation.md`).
+The bridge restores the engine the operator left connected at its own start,
+without a web app (ADR-0014): `startServer()` calls
+`engineAdapter.startPersistedAutoConnect()`, which waits 3 s and then connects
+the persisted choice as a restore. An engine the operator disconnected
+(`desired: false` in `engine-connection.json`) is not restored.
+
+The restore is quiet. Its attempts change the connection state
+(`connecting`, `waiting`) and publish no `engine_error`, whatever the web app
+is doing; that is what makes a restore at start acceptable while an operator
+is in a meeting (the field finding of rc.19 was the error events, not the
+attempts).
+
+`mode_activate` for `studio` and `conference` still calls
+`startPersistedAutoConnect()`, for web apps that send it; `meeting` still does
+nothing (see `docs/bridge/features/mode-activation.md`).
 
 `startPersistedAutoConnect()` is idempotent: no-op while a startup timer is
 pending, while any connect is in flight, while the engine is not
-`disconnected`, or while the supervisor is recovering or probing an engine.
-Repeated activations (reload, second client, relay replay) therefore never arm
-a second restore and never pull a probing engine back to `connecting`.
-
-A failed restore attempt publishes no `engine_error`, whatever mode is active:
-it is a background attempt and stays on `connecting` (see above). A manual
-`engine_connect` is the operator's own action, so its failure is always
-published.
-
-The same supervisor also observes vMix adapter drops. vMix polling failures that
-move the adapter to `error` are therefore auto-reconnected through the same
-fresh-adapter path.
+`disconnected`, or while the supervisor already keeps an engine. Repeated
+calls (the start, an activation, a reload, a second client, a relay replay)
+therefore never arm a second restore.
 
 ## Liveness of the HTTP engines (vMix, TriCaster)
 

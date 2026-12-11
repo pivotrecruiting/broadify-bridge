@@ -251,6 +251,11 @@ export async function startServer(
     await server.listen({ host: config.host, port: config.port });
     // Live program: restore a persisted source (helper starts lazily, gate permitting).
     void pgmHelperManager.restoreOnBoot();
+    // The bridge owns its connections (ADR-0014): the engine the operator
+    // left connected is restored here, without a web app. The restore is
+    // quiet: its attempts change the connection state and publish no error.
+    // An engine the operator disconnected is not restored.
+    engineAdapter.startPersistedAutoConnect();
     server.log.info(
       `Bridge server listening on http://${config.host}:${config.port}`
     );
@@ -263,11 +268,10 @@ export async function startServer(
       await relayClient.connect();
     }
 
-    // No Studio restore here: the persisted engine auto-connect and the
-    // persisted graphics output are applied by `mode_activate` once the web
-    // app reports a Studio/Conference mode (docs/bridge/features/mode-activation.md).
-    // Restoring at startup hit an unreachable ATEM and a missing display while
-    // the operator was in a meeting, and every failure became a toast.
+    // The persisted graphics output is not applied here yet: `mode_activate`
+    // applies it once the web app reports a Studio/Conference mode
+    // (docs/bridge/features/mode-activation.md). Applying it at startup hit a
+    // missing display while the operator was in a meeting.
   } catch (err: unknown) {
     // Check for port already in use
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -67,8 +67,9 @@ The commands that carry a target stay what they are (`engine_connect`,
 
 `get_status.capabilities.connections`: `{ state_model: 1, connects_on_start }`.
 Absent on older bridges; a web app then reads the older engine status.
-`connects_on_start` says whether the bridge connects what is desired at its
-own start, without `mode_activate`.
+`connects_on_start` lists the kinds whose desired connections the bridge
+connects at its own start, without `mode_activate`: `["engine"]` today. A kind
+that is missing there is restored only on `mode_activate`.
 
 ## Tests
 - `services/connections/connection-supervisor.test.ts`

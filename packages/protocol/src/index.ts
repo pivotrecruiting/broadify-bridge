@@ -541,8 +541,12 @@ export type ConnectionSetDesiredPayloadT = {
 export type ConnectionsCapabilitiesT = {
   /** Version of the connection state model; 1 = this contract. */
   state_model: 1;
-  /** The bridge connects what is desired at its own start, without `mode_activate`. */
-  connects_on_start: boolean;
+  /**
+   * The kinds whose desired connections the bridge connects at its own start,
+   * without `mode_activate`. A kind that is missing here is restored only when
+   * the web app announces Studio with `mode_activate`.
+   */
+  connects_on_start: ConnectionKindT[];
 };
 
 /**

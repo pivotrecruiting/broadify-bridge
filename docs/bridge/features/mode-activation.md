@@ -56,7 +56,7 @@ Protocol-Typen: `BridgeModeT`, `ModeActivationRestoreTargetT`,
 ## Was je Modus wiederhergestellt wird
 | Modus | Engine-Auto-Connect | Persistierte Graphics-Output-Config | `restored` |
 | --- | --- | --- | --- |
-| `studio` | ja (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, danach ohne Ende: aktive Versuche, dann stilles Prüfen alle 30 s; nicht nach einem Trennen durch den Anwender) | ja (`graphicsManager.applyPersistedOutput()`) | `["engine_autoconnect", "graphics_output"]` |
+| `studio` | ja, falls nicht schon geschehen: Die Bridge stellt den Mischer seit ADR-0014 bereits beim eigenen Start wieder her (`engineAdapter.startPersistedAutoConnect()`, 3 s Delay, danach Versuche ohne Ende; nicht nach einem Trennen durch den Anwender). Der Aufruf hier ist dann ein No-op | ja (`graphicsManager.applyPersistedOutput()`) | `["engine_autoconnect", "graphics_output"]` |
 | `conference` (nur noch von älteren Web-Apps gesendet) | ja | ja | `["engine_autoconnect", "graphics_output"]` |
 | `meeting` | nein | nein | `[]` |
 

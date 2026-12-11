@@ -67,7 +67,7 @@ davon, ob eine Web-App geöffnet, sichtbar oder mehrfach geöffnet ist.
 | 1 | Zustandsmodell im Protokoll, diese ADR | umgesetzt |
 | 2 | `ConnectionSupervisor`; der Mischer läuft darüber | umgesetzt |
 | 3 | Verbindungsliste, `connections_status`, `connections_get`, `connection_set_desired`, Fähigkeit | umgesetzt für den Mischer |
-| 4 | Verbinden beim Bridge-Start | offen |
+| 4 | Verbinden beim Bridge-Start | umgesetzt für den Mischer; der Ausgang folgt mit Stufe 5 |
 | 5 | Programmquelle und Grafik-Ausgang über dieselbe Überwachung (Ausgang mit Gerätesitzung) | offen |
 | 6 | Bridge-Dienst startet mit der App, startet nach Absturz neu, Schalter „Beim Anmelden starten“ | offen |
 | 7 | Web-App liest den neuen Zustand; Relay stellt Events an jeden Browser zu | offen |

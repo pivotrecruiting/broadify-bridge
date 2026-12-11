@@ -421,7 +421,7 @@ describe("command-router", () => {
 
       expect(result.data).toMatchObject({
         capabilities: expect.objectContaining({
-          connections: { state_model: 1, connects_on_start: false },
+          connections: { state_model: 1, connects_on_start: ["engine"] },
         }),
       });
     });

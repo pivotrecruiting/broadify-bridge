@@ -545,18 +545,33 @@ describe("server", () => {
       );
     });
 
-    it("does not start the persisted engine auto-connect at startup (mode_activate owns the Studio restore)", async () => {
-      // Field finding (rc.19, Meeting mode): the startup auto-connect hammered
-      // an unreachable persisted ATEM and every timeout surfaced as an
-      // engine_error toast in the web app although the operator was in a
-      // meeting. The web app now tells the bridge which mode it is in.
+    it("restores the persisted engine at its own start, without a web app (ADR-0014)", async () => {
+      // The field finding of rc.19 (a startup restore of an unreachable ATEM
+      // became engine_error toasts during a meeting) is solved at its root:
+      // background attempts publish no engine_error. So the bridge may
+      // connect what the operator left connected as soon as it runs.
       const { createServer, startServer } = await import("./server.js");
       const config = createBaseConfig();
       const server = await createServer(config);
 
       await startServer(server, config);
 
-      expect(mockEngineStartPersistedAutoConnect).not.toHaveBeenCalled();
+      expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("restores the engine although the relay is not connected", async () => {
+      mockRelayConnect.mockImplementationOnce(() => new Promise(() => {}));
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig({
+        relayEnabled: true,
+        bridgeId: "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee",
+      });
+      const server = await createServer(config);
+
+      void startServer(server, config);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
     });
 
     it("does not connect relay when relayClient not attached", async () => {

@@ -89,12 +89,12 @@ export interface RelayCommandResult {
  */
 
 /**
- * `get_status.capabilities.connections`. `connects_on_start` is false: the
- * bridge still restores on `mode_activate`, not at its own start.
+ * `get_status.capabilities.connections`. The engine is restored at the
+ * bridge's own start; the graphics output still waits for `mode_activate`.
  */
 const CONNECTIONS_CAPABILITIES: ConnectionsCapabilitiesT = {
   state_model: 1,
-  connects_on_start: false,
+  connects_on_start: ["engine"],
 };
 export class CommandRouter {
   /**
