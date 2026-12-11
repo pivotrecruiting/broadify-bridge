@@ -281,6 +281,10 @@ wiederhergestellt (MAC-4, WIN-V1, CTRL-3, PIPE-1, OUT-V1, S-MULTI-8;
 `frame_pipeline_stall_test`, `frame_pipeline_loop_test`), und Aufwachen oder Entsperren
 oeffnet nichts mehr neu (CTRL-V1, MGR-2, MAC-V4, CTRL-4; `control_server_test`).
 
+Welche Zaehler sich je Ausloeser aendern duerfen und wie weit das heute stimmt, fuehrt
+`meeting-continuity-contract.md`; dort stehen auch die Messung am Geraet (Messskript,
+Kamera-Labor `--camera-lab`).
+
 ## Grenzen
 
 - Der warme Wechsel und die parallele Session-Startzeit wurden in diesem Stand nicht am
