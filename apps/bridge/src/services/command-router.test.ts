@@ -425,7 +425,7 @@ describe("command-router", () => {
         capabilities: expect.objectContaining({
           connections: {
             state_model: 1,
-            connects_on_start: ["engine", "graphics_output"],
+            connects_on_start: ["engine", "graphics_output", "program_source"],
           },
         }),
       });

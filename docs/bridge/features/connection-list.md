@@ -13,15 +13,24 @@ Code: `apps/bridge/src/services/connections/` (`connection-supervisor.ts`,
 |---|---|---|
 | `engine` | `engine` | stage 3 |
 | `graphics_output` | `graphics_output` | stage 5 |
+| `program_source` | `program_source` | stage 5 |
 
-The program source follows. One connection per kind today, with the kind as
-its id; the list and the state are built for several.
+One connection per kind today, with the kind as its id; the list and the
+state are built for several.
 
 The graphics output is desired while an output on a device is up, is being
 brought back, or waits for its device; a stub output and "nothing configured"
 are `off`. Its entry is read-only: `connection_set_desired` answers
 `connection_not_switchable`, because the output is configured and reset with
 `graphics_configure_outputs`, which validates ports and formats.
+
+The program source (live program preview) is desired from the moment the
+operator selects it until they clear it. Its entry is read-only too
+(`connection_not_switchable`): it is selected with `pgm_select_source` and
+cleared with `pgm_clear_source`, and clearing forgets it. `connected` means
+the helper runs with this source selected; whether the source delivers a
+picture is in the PGM status (`signal`), not in the phase. `waiting` means the
+helper is being started again or the source's device is not listed.
 
 ## State of one connection
 
@@ -76,7 +85,7 @@ is off is there from the first poll on.
   the bridge does not restore it until it is turned on again.
 - Errors: `connection_unknown` (no such id), `connection_not_configured`
   (turned on without a target), `connection_not_switchable` (the graphics
-  output).
+  output, the program source).
 
 The commands that carry a target stay what they are (`engine_connect`,
 `engine_disconnect`): they set and clear `desired` as well.
@@ -87,8 +96,9 @@ The commands that carry a target stay what they are (`engine_connect`,
 Absent on older bridges; a web app then reads the older engine status.
 `connects_on_start` lists the kinds whose desired connections the bridge
 connects at its own start, without `mode_activate`: `["engine",
-"graphics_output"]`. A kind that is missing there is restored only on
-`mode_activate`.
+"graphics_output", "program_source"]`. A kind that is missing there is
+restored only on `mode_activate` (the program source never was: an older
+bridge selects it once at its start and does not keep trying).
 
 ## Tests
 - `services/connections/connection-supervisor.test.ts`
@@ -96,6 +106,7 @@ connects at its own start, without `mode_activate`: `["engine",
 - `services/engine/engine-connection.test.ts`
 - `services/graphics/graphics-output-connection.test.ts`,
   `graphics-output-supervisor.test.ts`, `graphics-manager.test.ts`
+- `services/pgm/program-source-connection.test.ts`, `pgm-helper-manager.test.ts`
 - `services/engine-adapter.test.ts`
 - `services/command-router.test.ts` (`connections_get`, `connection_set_desired`, capability)
 - `services/relay-client.test.ts` (resync snapshot)

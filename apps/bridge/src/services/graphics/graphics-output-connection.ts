@@ -1,5 +1,6 @@
 import type { ConnectionPhaseT, ConnectionStateT } from "@broadify/protocol";
 import {
+  CONNECTION_NOT_SWITCHABLE,
   ConnectionRegistryError,
   toConnectionStats,
   type RegisteredConnectionT,
@@ -9,8 +10,6 @@ import type { GraphicsOutputConnectionViewT } from "./graphics-manager.js";
 
 /** Id of the Studio graphics output; the only one of its kind today. */
 export const GRAPHICS_OUTPUT_CONNECTION_ID = "graphics_output";
-/** Error code of `setDesired` for the output: it is switched by its own commands. */
-export const CONNECTION_NOT_SWITCHABLE = "connection_not_switchable";
 
 /** What the Studio graphics manager has to offer for the connection list. */
 export type GraphicsOutputConnectionSourceT = {

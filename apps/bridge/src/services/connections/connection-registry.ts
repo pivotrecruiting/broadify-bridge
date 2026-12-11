@@ -10,6 +10,11 @@ import type { ConnectionStatsSnapshotT } from "../shared/connection-stats.js";
 export const CONNECTION_NOT_CONFIGURED = "connection_not_configured";
 /** Error code for an id the registry does not know. */
 export const CONNECTION_UNKNOWN = "connection_unknown";
+/**
+ * Error code of `setDesired` for a connection that is switched by its own
+ * commands (the graphics output, the program source).
+ */
+export const CONNECTION_NOT_SWITCHABLE = "connection_not_switchable";
 
 export class ConnectionRegistryError extends Error {
   constructor(
