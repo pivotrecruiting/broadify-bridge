@@ -2071,6 +2071,70 @@ int main() {
     }
   }
 
+  // Keying is turned on while a pending switch waits for a camera planned in
+  // 4K (ADR-0010: 4K only without keying). Portrait program, A (1080p) on
+  // air, B upright with 4K at the program rate (3840x2160) awaited. The
+  // re-plan opens B at 1080p and, like every re-plan, ends the switch; B's
+  // first frame then leaves A on air, and no camera runs keyed above 1080
+  // lines. Before, keyer.configure looked at A's plan only and B came on air
+  // keyed in 4K.
+  {
+    std::atomic<int64_t> keyMs{6'000'000};
+    SyntheticCameraSource keyCamera(
+        {testCamera("camera-a-key", "Camera A"),
+         testCamera("camera-b-key", "Camera B", std::vector<uint32_t>{30u})},
+        [&keyMs] {
+          return std::chrono::steady_clock::time_point{} +
+                 std::chrono::milliseconds(keyMs.load());
+        });
+    DirectRpc rpc(keyCamera, uhdPortraitOptions);
+    // What the program loop does on each tick.
+    const auto loopTick = [&rpc, &keyCamera] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      const int pendingIndex = keyCamera.pendingProgramCameraIndex();
+      broadify::meeting::settlePendingProgramCameraPlanLocked(
+          rpc.state(), keyCamera.activeCameraIndex(), pendingIndex);
+    };
+    const auto planHeight = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraPlan.height;
+    };
+    (void)rpc("{\"id\":\"s32c\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setDelivering(keyCamera, "camera-b-key", false);
+    const std::string pending =
+        rpc("{\"id\":\"s32d\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}");
+    if (!contains(pending, "\"switch_pending\":true") || keyCamera.counters().lastOpenWidth != 3840u ||
+        planHeight() != 1080u) {
+      std::cerr << pending << std::endl;
+      fail("the switch to the 4K camera B did not wait beside the 1080p camera A");
+    }
+    const int opensOfB = sessions(keyCamera.counters().opens, "camera-b-key");
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    const std::string keyed =
+        rpc("{\"id\":\"s32e\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    int cancelEvents = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      cancelEvents += contains(event.line, "\"type\":\"camera_program_switch_cancelled\"") ? 1 : 0;
+    }
+    setDelivering(keyCamera, "camera-b-key", true);
+    keyMs += 100;
+    loopTick();
+    const std::optional<CameraCaptureFormat> format = keyCamera.programCaptureFormat();
+    bool keyerEnabled = false;
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      keyerEnabled = rpc.state().keyerEnabled;
+    }
+    if (!contains(keyed, "\"camera_reopened\":true") || !keyerEnabled ||
+        sessions(keyCamera.counters().opens, "camera-b-key") != opensOfB + 1 ||
+        keyCamera.counters().lastOpenWidth != 1920u || cancelEvents != 1 ||
+        keyCamera.activeCameraIndex() != 0 || planHeight() > 1080u || !format ||
+        std::min(format->width, format->height) > 1080u) {
+      std::cerr << keyed << std::endl;
+      fail("keying turned on during a switch to a 4K camera let that camera on air keyed in 4K");
+    }
+  }
+
   // The program camera's session is gone (its reopen could not open it):
   // camera.start of it opens it again as the program at once, also when its
   // first frame comes late. The answer names no pending switch, and no

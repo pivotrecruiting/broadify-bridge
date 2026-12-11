@@ -389,6 +389,18 @@ void rememberCameraPlanReasons(MeetingState &state, const Options &options,
   state.cameraPlanReasonByIndex = std::move(reasons);
 }
 
+// The tallest capture plan on air or about to come on air: the program plan
+// and the plan a pending warm switch waits with (the awaited camera's first
+// frame brings it on air). 0 before the first plan. Caller holds
+// state.mutex.
+uint32_t plannedCameraHeightLocked(const MeetingState &state) {
+  uint32_t height = state.programCameraPlanned ? state.programCameraPlan.height : 0u;
+  if (state.pendingProgramCameraPlan) {
+    height = std::max(height, state.pendingProgramCameraPlan->plan.height);
+  }
+  return height;
+}
+
 // Whether the program camera was opened with another size than `plan` asks
 // for (nothing to compare before the first plan).
 bool programCameraPlanChanges(MeetingState &state, const CameraCapturePlan &plan) {
@@ -1552,14 +1564,17 @@ std::string handleRpc(const std::string &line,
     // in 4K (portrait from an upright 4K camera) first opens the camera
     // again at the plan's 1080p, then turns keying on. The picture stands
     // still for the reopen; a running recording repeats the last frame.
+    // The same holds while a pending warm switch waits for a camera planned
+    // in 4K: its first frame would bring that plan on air keyed. The re-plan
+    // opens it at 1080p too and, like every re-plan, ends the switch
+    // (camera_program_switch_cancelled); the camera on air stays.
     bool cameraReopened = false;
     bool cameraAboveKeyerSize = false;
     {
       // Only a camera opened above 1080 lines can need it; this keeps the
       // device enumeration off every other (idempotent) keyer patch.
       std::lock_guard<std::mutex> lock(state.mutex);
-      cameraAboveKeyerSize = state.programCameraPlanned &&
-                             state.programCameraPlan.height > 1080u;
+      cameraAboveKeyerSize = plannedCameraHeightLocked(state) > 1080u;
     }
     if (cameraAboveKeyerSize && hasField(line, "enabled") &&
         extractBoolField(line, "enabled", false) && camera.isRunning()) {
@@ -1568,8 +1583,7 @@ std::string handleRpc(const std::string &line,
       bool lowers = false;
       {
         std::lock_guard<std::mutex> lock(state.mutex);
-        lowers = state.programCameraPlanned &&
-                 keyedPlan.height < state.programCameraPlan.height;
+        lowers = keyedPlan.height < plannedCameraHeightLocked(state);
       }
       if (lowers) {
         CameraCapturePlan runningPlan;
