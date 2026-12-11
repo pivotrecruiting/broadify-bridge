@@ -1,112 +1,126 @@
-# Task: Camera lab, continuity measurement script and the continuity contract (`feature/continuity-camera-lab`)
+# Task: Engine status "unknown", guarded engine stop, camera_set capability, web payload net (`feature/engine-status-stale-stop-guard`)
 
 ## Raw request
-Stage 0e of the camera connection cleanup ("Messwerkzeug"):
-- A standalone helper mode `--camera-lab` that works without the bridge, opens the real cameras and prints JSON
-  lines: the device list with stable keys before and after a prompt, time from open to first frame per camera, on
-  macOS the frame gap when format and frame duration change on a running session, the notifications around
-  sleep/wake, on Windows whether a second reader opens on a streaming device. Device I/O separated from the
-  measuring and reporting, which is unit-tested on the test camera. The mode must not be run here.
-- `scripts/measure-meeting-continuity.cjs`: a guided script (one Enter per step, German prompts) that reads the
-  continuity counters from the bridge's local route before and after each trigger (format switch, static picture
-  for 60 s, camera switch, keying on/off, helper kill, web reload) and writes JSON and a Markdown table into a
-  folder outside the repository. Pure parts tested with node:test.
-- `docs/bridge/features/meeting-continuity-contract.md`: one table (trigger, allowed counter deltas, where proven,
-  test id, status today).
-- `docs/bridge/architecture/adr/0013-kamera-kontinuitaet.md`: rules R1 to R10, proof method, what is deliberately
-  not done.
+Bridge part of stage 2 of the approved cleanup plan "a connected camera stays connected" (stages 2d and 2e,
+plus the bridge half of the compatibility net 0d):
 
-Local commits only; nothing is pushed.
+1. The web app must be able to tell "engine state unknown for a moment" from "no camera". Today a status read
+   that fails while the engine runs publishes `engine: null`, which every client reads as "no camera".
+2. The web app must be able to stop the engine safely while a recording may run. Today `meeting_engine_stop`
+   always finalizes a running recording and stops; the only protection is a separate recording read in the web
+   app, one command before the stop.
+3. The web app must see whether the multi-camera set is additive. Windows closes every camera on each set
+   change, macOS does not, and nothing in the capabilities says so.
+4. A safety net: the payloads the web app sends today for the meeting commands, checked against the bridge
+   schemas, so a strict schema can never start to reject a released web app.
+
+Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: `continuity` worktree, `feature/continuity-camera-lab`, stacked on `fix/viewer-grace-framebus`
+- Worktree / branch: worktree `continuity-ts`, `feature/engine-status-stale-stop-guard`
 - Base branch: dev (197bc036 = v0.27.3-rc.30)
-- Zones touched: `apps/bridge/native/meeting-helper` (new `src/lab/`, `src/capture/avfoundation_capture_format.*`,
-  `src/main.cpp`, `src/common/options.*`, CMake, tests), `scripts/`, `package.json`, docs.
-- Audit: `remaining_unknowns` (open timing, in-place format change, device list after replug, sleep/wake
-  notifications, Windows second reader); red-team notes "the camera lab needs the installed app's engine
-  stopped" and "no measurement data, device names or ids in the public repository".
+- Zones touched: bridge meeting services (`apps/bridge/src/services/meeting`), shared protocol
+  (`packages/protocol`), docs (`docs/bridge/features`). TypeScript only: no native code, no Windows-only line.
+- Web app read for reference only (its dev branch at commit 99798839): how it parses the status, which
+  payloads it sends, which error codes it already knows.
 
 ## Plan
-1. Move the macOS device-format helpers (`captureFormatCandidates`, `readActiveCaptureFormat`,
-   `applyCaptureFormat`, `verifyAppliedCaptureFormat`) unchanged into `capture/avfoundation_capture_format.{h,mm}`,
-   so the lab sets a format exactly the way the backend does.
-2. `lab/camera_lab.{h,cpp}`: `CameraLab` runs the guided session on any `CameraSource`; `CameraLabProbes` holds
-   what `CameraSource` cannot do (format change in place, second reader, notifications), returning futures so the
-   lab keeps reading frames meanwhile; clock, sleep, output and prompts are injected (`CameraLabIo`).
-3. Probes: macOS (`lab/camera_lab_avfoundation.mm`: `applyCaptureFormat` on the device of the running session;
-   workspace, lock, capture session and device notifications), Windows (`lab/camera_lab_mediafoundation.cpp`:
-   second source and async reader), none elsewhere.
-4. `--camera-lab` in `main.cpp` next to the other standalone modes: the platform `CameraSource`, JSON lines via
-   `printEvent`, prompts on stderr, Ctrl+C ends at once; on macOS the lab runs beside the main run loop.
-5. `camera_lab_test` on the synthetic camera with a manual clock and fake probes.
-6. The measurement script with injected I/O, its node:test file and `npm run test:measure-continuity`.
-7. Contract doc, ADR-0013, dev setup sections, a link from the lifecycle doc.
+1. **`engine_stale` (status).** `getFullStatus` keeps the helper sections of the last good read (`engine`,
+   `framebus`, `keyer`, `recording`, `virtualCamera`, `camera_permission_status`). When a read fails while the
+   engine runs, the snapshot carries them with `engine_stale: true` and `engineError` instead of
+   `engine: null`. They are kept for 15 s from the first failed read (a read waits in the same queue as the
+   commands, so it can fail long after the last good one) and only for the helper client they were read
+   through, so they never outlive their engine run; after that the snapshot has `engine: null` again, still
+   with `engine_stale: true`. They are dropped as soon as a state change is announced (a command that
+   succeeded and requests a status publish, a camera or screen event of the helper), so a failed read never
+   reports the state from before such a change.
+   `engine_stale` is set on every snapshot (`false` when read, `false` when no engine runs), so a stopped
+   engine stays distinguishable from an unknown one and a client that merges snapshots key by key never keeps
+   an old `true`. No sequence number: the web app already orders by bridge time.
+   While `engine_stale` is `true` the Stream Deck REC mirror and the session log stay as they were: unknown is
+   not stopped. A stopped or exited engine is not stale and resets both.
+2. **No "running" after the lifecycle event.** A read that spans a stop, an exit or a restart is discarded and
+   the snapshot is taken again from the current state; the manager status is read after the helper answered,
+   not before.
+3. **Guarded stop.** `meeting_engine_stop` takes the optional boolean `refuse_if_recording` (payload stays
+   strict). With `true` the bridge asks the helper (`recording.status`) and refuses with
+   `meeting_recording_active` while it records, or `meeting_recording_unknown` when the helper cannot say -
+   the two codes the web app already uses for its own check. Without the field, or with `false`, the command
+   behaves exactly as before. Capability `engine_stop_guard: true` on every platform, also in
+   `packages/protocol`.
+4. **Capability `camera_set: "additive"`** on macOS only, behind one platform list (Windows is one line once
+   its backend follows and has been checked on a device). No new platform field: `get_status.data.platform`
+   (since v0.27.2) and `platform` of the meeting status already carry it; both are pinned by existing tests.
+5. **Golden file** `fixtures/web-meeting-command-payloads.json`: the payload of every `meeting_*` command as
+   the web app builds it, derivation in the file header. The Jest test runs each case through the command
+   handler and stops right after the handler's own schema accepted it, so the schema that really guards a
+   command is the one tested.
+6. **Docs:** `meeting-status-contract.md` and `relay-protocol.md`.
 
 ## Acceptance criteria
-1. `camera_lab_test`: device rounds and the comparison after a reorder and hot-plug, `n` lists once more; every
-   camera is opened by its stable key although the list changes after the last round (an unplugged one is "not
-   listed"), and a different streaming device is reported as an error; three opens per camera with the time to
-   the first frame (400 ms for a delayed camera, an error for one that fails to open); format changes whose probe
-   answers later while the device keeps its old size for 60 ms: a gap of 120 ms plus at most one frame, the new
-   size after 180 ms, no new-size time for a change of rate only, a 3.5 s pause measured past the 3 s window with
-   the backend's reopen counted (1 / 1), a gap still open at the 10 s limit reported as a lower bound and counted
-   on into the next change; a second reader that answers after 300 ms while the first reader is read (5 frames),
-   then a 533 ms gap, the HRESULTs in hex and a reopen counted; the observation reports both notifications, the
-   2.3 s gap of the camera that stopped, 400 ms from the wake to its next frame, the reopen of that camera (1 / 1,
-   the other 0 / 0), and opens the cameras at their current positions; a backend without per-camera status is read
-   per camera; an unconfirmed start opens nothing. Every session the lab opened is closed again. A lab that waits
-   on a probe before reading frames blocks on the fake clock and fails by the 60 s ctest timeout.
-2. `options_test`: `--camera-lab` is off by default and takes no value. With `--synthetic-cameras` the lab runs on
-   the test cameras without probes and opens no device (one run of the binary by hand, exit code 0; not in CI).
-3. The helper builds on macOS with the lab and the moved helpers; `frame_pipeline_loop_test` still leaves device
-   code (now also `src/lab/` and the moved file) out.
-4. Script tests: default folder under the home directory, a folder inside the repository is refused, file names
-   carry time and platform only; deltas within one helper, after a restart (also one seen only in a sample) and
-   without a helper; the table has no device keys; the runner reads before, polls, reads after, and waits the full
-   hold time; a failed read is retried; the route is read over HTTP on an ephemeral port; every step id is in the
-   "Test" column of the contract table.
-5. The contract has one row per trigger with allowed deltas, proof, test and status today from the pin tests; a
-   row without a test or measurement is "ungeprueft", code reading alone is "kein Beleg"; ADR-0013 has R1 to R10,
-   the proof method and what is not done; no device names or measurement data.
-6. All repository checks pass (lint, protocol, bridge build, Jest, release contracts, the new script tests,
-   meeting-helper ctest).
+1. A failed status read of a running engine reports the last good helper sections with `engine_stale: true`
+   and `engineError`; the next good read reports `engine_stale: false` without `engineError`
+   (`meeting-helper-manager.test.ts`, "engine_stale").
+2. The kept sections are dropped 15 s after the first failed read, however long that read waited, and are
+   never those of an earlier engine run; a good read starts the 15 s anew (same file).
+3. A stopped engine reports `engine: null`, `engine_stale: false`, no `engineError` (same file).
+4. A read that the helper's exit interrupts reports the exited engine (`manager.state: "error"`), in the
+   failing and in the succeeding flavour; the last published status after `engine_exited` is never "running"
+   (same file).
+5. A stale snapshot is published at once and keeps the Stream Deck REC mirror on. A stale snapshot without
+   sections changes neither the REC mirror nor the session log; the engine exit ends the recording for both
+   (same file).
+6. `meeting_engine_stop` without the field, with `{}` and with `refuse_if_recording: false` stops without
+   asking the recorder; any other key is an invalid payload (`meeting-command-handler.test.ts`).
+7. With `refuse_if_recording: true`: refused with `meeting_recording_active` while the helper records, with
+   `meeting_recording_unknown` when the helper does not answer, both without calling `stop()`; stops after
+   the helper reported no recording; stops without asking when no engine runs (same file).
+8. `engine_stop_guard: true` on darwin, win32 and linux; `camera_set: "additive"` on darwin only
+   (`meeting-capabilities.test.ts`, `command-router.test.ts`, `server-registration.test.ts`).
+9. Every golden payload passes the handler's validation; every meeting command of the relay allowlist has a
+   case or is listed as not sent; a tightened schema makes the test fail
+   (`web-meeting-command-payloads.test.ts`).
+10. `npm run lint`, `npm run build:protocol`, `npm run build:bridge`, `npm run test:jest` and
+    `npm run test:release-contracts` pass.
+11. After `requestStatusPublish` and after a camera or screen event of the helper, a failed read reports
+    `engine: null` with `engine_stale: true`. A read that delivered the event itself (stdout not connected)
+    still stands in for a later failed read (`meeting-helper-manager.test.ts`, "engine_stale").
 
 ## Review
-- Round: 3/3
-- Verdict: PASS after fixes (two independent reviewers, round 1)
-- Must-fix (resolved): session deltas in `observe_summary` untested (now a scripted reopen); the second reader's
-  reading during the probe untested (the fake answers later on the manual clock); cameras opened by list position
-  (now by stable key from a fresh list, the streaming device checked, the observation maps keys to positions).
-- Should-fix (resolved): a format-change gap longer than the 3 s window was lost (reading goes on while a gap is
-  open, up to 10 s, `open_gap_ms`, the last frame carries into the next change); the new-size condition untested
-  (`first_new_size_ms` null without a size change); `n` reused a stale list; `--synthetic-cameras` ignored by the
-  lab; no session counts for format change and second reader; the contract test only searched the whole file;
-  "erfuellt laut Audit" rows without a test.
-- Notes (non-blocking): the lab has never run against a device; the Windows probe is compiled only by CI; the
-  macOS format change works on the device of the backend's running session (the device format is process-wide),
-  without touching the session preset; the script's maximum picture age may include up to 10 s before a step.
-- Round 3 (four nits on measurement accuracy in `src/lab/camera_lab.cpp`, all acted on, each with a
-  `camera_lab_test` case that fails without its fix):
-  - The 1 s lead before a format change is covered: the session snapshots chain from line to line, so a backend
-    reopen during a lead is counted in the next line (`testReopenDuringTheLead`).
-  - A call still running at the 10 s limit: the window ends where the lab stopped reading frames, before it waits
-    in `get()`; that wait is no `open_gap_ms`, and a frame that came during the wait starts the next change, so
-    no stale frame carries into its `baseline_gap_ms` (`testFormatCallBeyondTheLimit`, a deferred fake call).
-    Without a new frame the camera's own gap still goes on from the last frame (`testFormatChangeGapBeyondTheLimit`
-    unchanged).
-  - `observe()` checks after `startSet` which devices stream (where the backend names them, as `open()` does) and
-    emits `not opened` / `opened, not requested` lines (`testObserveChecksTheOpenedCameras`). Backends without
-    per-camera status (Windows) are not checked.
-  - `open()` keeps the listed `CameraInfo` it opened; the format change probe gets that one (and the second reader
-    probe too, same defect, its Windows code only reads the stable id). Checked in `testFullSession` after a swap.
-- Handoff to human (if any): device sessions with the lab and the script, only after the owner's go.
+- Round: 2/3
+- Verdict: round 1 (two independent reviewers) found two should-fix points; both were confirmed in the code
+  and are fixed. The fixes are not re-reviewed yet.
+  - The 15 s were counted from the last good read, so a read that failed behind a slow command reported
+    `engine: null` at once. Now counted from the first failed read; a stale snapshot no longer touches the REC
+    mirror or the session log.
+  - The kept sections survived a successful command, so a failed read re-published the state from before it.
+    Now dropped when a state change is announced.
+- Must-fix (open): none
+- Notes (non-blocking):
+  - The guarded stop is not atomic in the helper: check and stop are two helper requests. A recording start
+    that reaches the helper in between is still finalized by the stop. Closing that needs a helper-side check
+    (native code, not part of this TypeScript-only branch).
+  - `engine_stale` snapshots show the state of the last good read. A command without a status publish of its
+    own (`meeting_camera_auto_director`), or one that timed out in the bridge while the helper carried on, is
+    not in them; the 15 s and the next good read limit how long.
+  - When the helper does not answer at all, a failed snapshot takes about 25 s (five requests of 5 s each), so
+    only the first one carries the kept sections.
+  - While the engine is stale the REC key stays as it was. After a recording stop whose next read fails it
+    stays lit until the helper is read again; on the base commit it went off there, and also went off during
+    a running recording.
+  - An older web app does not read `engine_stale`: for at most 15 s from the first failed read, and only
+    while no state change was announced, it shows the last known engine state where it used to show
+    "no camera".
+- Handoff to human (if any): the web app has to adopt the three additions (treat `engine_stale: true` as
+  unknown; send `refuse_if_recording` only with `engine_stop_guard`; read `camera_set` with the platform).
 
 ## Verification
-- [x] Tests pass
-- [x] Lint / type-check pass
-- [ ] Browser-verified (if UI-affecting): not UI-affecting; the lab mode ran once with `--synthetic-cameras` only,
-  never against a device
-- [x] New logic shown red: mutations of the lab (fallback frame path, resume time) and of the script (retry,
-      all-time maximum) turn their tests red
+- [x] Tests pass: `npm run test:jest` - 250 suites, 3451 tests, 0 failures. `npm run test:release-contracts`
+      - 142 tests, 142 pass, 0 fail.
+- [x] Lint / type-check pass: `npm run lint` (exit 0), `npm run build:protocol`, `npm run build:bridge`.
+- [ ] Browser-verified (if UI-affecting): not applicable, no UI in this branch.
+- [x] Bug reproduced before the fix, gone after: with the production files of the base commit the new
+      `engine_stale` tests fail (11 of 11; the two exit tests show `manager.state: "running"` after the exit)
+      and 5 of the 6 new stop tests fail (the sixth pins the strict payload, which already held).
+- [ ] Device test: none. Nothing here was run against a helper, a camera or a recorder.

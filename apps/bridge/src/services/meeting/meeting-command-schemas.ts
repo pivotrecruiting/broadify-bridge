@@ -24,6 +24,15 @@ export const MeetingEngineStartSchema = z
   })
   .strict();
 
+// `refuse_if_recording` is optional and the object stays strict. Every
+// released bridge takes only an empty payload here, so the web app sends the
+// field only to a bridge that reports `capabilities.meeting.engine_stop_guard`.
+export const MeetingEngineStopSchema = z
+  .object({
+    refuse_if_recording: z.boolean().optional(),
+  })
+  .strict();
+
 export const MeetingPassthroughSchema = z.record(z.unknown());
 
 export const MeetingCameraSelectionSchema = z

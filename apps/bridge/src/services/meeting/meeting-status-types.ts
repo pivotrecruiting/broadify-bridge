@@ -177,6 +177,17 @@ export type MeetingStatusT = {
         continuity?: MeetingHelperContinuityT;
       })
     | null;
+  /**
+   * True when the helper could not be read for this snapshot while the engine
+   * runs (`engineError` says why): the engine state is unknown, not absent.
+   * The sections read from the helper (`MeetingHelperSectionsT`) are then
+   * those of the last good read, or empty when the manager no longer keeps
+   * it: a state change was announced since, or the failure lasts too long.
+   * False whenever they were read for this snapshot and whenever no engine
+   * runs (`engine: null` then means stopped). Always set, so a client that
+   * merges snapshots key by key never keeps an old `true`.
+   */
+  engine_stale: boolean;
   engineError?: string;
   framebus?: Record<string, unknown>;
   keyer?: {
@@ -192,6 +203,20 @@ export type MeetingStatusT = {
   program_format: MeetingProgramFormatT | null;
   continuity?: MeetingContinuityT;
 };
+
+/**
+ * The part of the status that is read from the helper; everything else is
+ * bridge state. What `engine_stale` covers.
+ */
+export type MeetingHelperSectionsT = Pick<
+  MeetingStatusT,
+  | "engine"
+  | "framebus"
+  | "keyer"
+  | "recording"
+  | "virtualCamera"
+  | "camera_permission_status"
+>;
 
 export type MeetingStatusEventT = {
   reason: string;

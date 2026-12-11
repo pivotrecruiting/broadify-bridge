@@ -1530,11 +1530,14 @@ describe("meeting-helper-manager", () => {
         platform: process.platform,
         manager: expect.objectContaining({ state: "stopped" }),
         engine: null,
+        // Stopped, not unknown: nothing to read, so nothing is stale.
+        engine_stale: false,
         recording: null,
         call: { active: false, call_id: null },
         content_source: { video: null, browser: null },
         camera_permission_status: null,
       });
+      expect(status).not.toHaveProperty("engineError");
     });
 
     it("camera_permission_completed publishes a full snapshot", async () => {
@@ -1816,6 +1819,335 @@ describe("meeting-helper-manager", () => {
         expect(kill).toHaveBeenCalledWith("SIGTERM");
       });
 
+      describe("engine_stale: a failed read is unknown, not 'no engine'", () => {
+        type FakeClientT = ReturnType<typeof createFakeClient>;
+        type StatusInternalsT = LivenessInternalsT & {
+          publishStatus: (reason: string, force: boolean) => Promise<void>;
+          handleStdoutLine: (line: string, logger: typeof mockLogger) => void;
+          stdoutConnected: boolean;
+        };
+
+        const requestFailed = () =>
+          Promise.reject(
+            new MeetingHelperRequestError("request_failed", "state.get failed"),
+          );
+        const lastStatusEvent = (): {
+          reason: string;
+          status: MeetingStatusT;
+        } =>
+          mockPublishBridgeEvent.mock.calls
+            .map(([event]) => event)
+            .filter((event) => event.event === "meeting_status")
+            .at(-1).data;
+
+        afterEach(() => {
+          jest.restoreAllMocks();
+        });
+
+        it("keeps the helper sections of the last good read and marks them stale", async () => {
+          const { manager, internals } = armRunningManager(
+            jest
+              .fn()
+              .mockResolvedValueOnce({ camera_running: true, active_camera_index: 1 })
+              .mockImplementationOnce(requestFailed)
+              .mockResolvedValueOnce({ camera_running: true, active_camera_index: 0 }),
+          );
+          const client = internals.client as FakeClientT;
+          client.framebusStatus.mockResolvedValue({ running: true });
+          client.keyerGet.mockResolvedValue({ settings: { enabled: true }, status: {} });
+          client.recordingStatus.mockResolvedValue({ recording: { active: true } });
+          client.virtualCameraStatus.mockResolvedValue({ active: true });
+
+          const good = await manager.getFullStatus();
+          expect(good.engine_stale).toBe(false);
+          expect(good).not.toHaveProperty("engineError");
+
+          const stale = await manager.getFullStatus();
+          expect(stale).toMatchObject({
+            manager: { state: "running" },
+            engine: { camera_running: true, active_camera_index: 1 },
+            framebus: { running: true },
+            keyer: { settings: { enabled: true } },
+            recording: { active: true },
+            virtualCamera: { active: true },
+            engine_stale: true,
+            engineError: "state.get failed",
+          });
+          // Bridge counters are not a helper section: current, not held.
+          expect(stale.continuity).toEqual(manager.getContinuity());
+          expect(stale.engine).toEqual(good.engine);
+
+          const fresh = await manager.getFullStatus();
+          expect(fresh.engine_stale).toBe(false);
+          expect(fresh).not.toHaveProperty("engineError");
+          expect(fresh.engine).toMatchObject({ active_camera_index: 0 });
+        });
+
+        it("holds the sections for 15 s from the first failed read, however long that read waited", async () => {
+          let readable = true;
+          const { manager } = armRunningManager(
+            jest.fn(() =>
+              readable
+                ? Promise.resolve({ camera_running: true })
+                : requestFailed(),
+            ),
+          );
+          const kept = { engine: { camera_running: true }, engine_stale: true };
+          const now = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+          await manager.getFullStatus();
+
+          // The next read waited 25 s behind a slow command before it failed.
+          readable = false;
+          now.mockReturnValue(1_025_000);
+          await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
+
+          now.mockReturnValue(1_040_000);
+          await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
+
+          now.mockReturnValue(1_040_001);
+          await expect(manager.getFullStatus()).resolves.toMatchObject({
+            manager: { state: "running" },
+            engine: null,
+            recording: null,
+            engine_stale: true,
+            engineError: "state.get failed",
+          });
+
+          // A good read starts the 15 s anew.
+          readable = true;
+          await manager.getFullStatus();
+          readable = false;
+          now.mockReturnValue(1_100_000);
+          await expect(manager.getFullStatus()).resolves.toMatchObject(kept);
+        });
+
+        it("drops the kept sections when a command announces a state change", async () => {
+          jest.useFakeTimers();
+          try {
+            const { manager } = armRunningManager(
+              jest
+                .fn()
+                .mockResolvedValueOnce({ camera_running: true })
+                .mockImplementation(requestFailed),
+            );
+            await manager.getFullStatus();
+
+            manager.requestStatusPublish("program_update");
+
+            // At once, not only when the coalesced publish runs.
+            await expect(manager.getFullStatus()).resolves.toMatchObject({
+              engine: null,
+              recording: null,
+              engine_stale: true,
+              engineError: "state.get failed",
+            });
+            await jest.advanceTimersByTimeAsync(150);
+            expect(lastStatusEvent()).toMatchObject({
+              reason: "program_update",
+              status: { engine: null, engine_stale: true },
+            });
+          } finally {
+            jest.useRealTimers();
+          }
+        });
+
+        it.each(["camera_stalled", "screen_capture_started"])(
+          "drops the kept sections on the helper event %s",
+          async (type) => {
+            const { manager, internals } = armRunningManager(
+              jest
+                .fn()
+                .mockResolvedValueOnce({ camera_running: true })
+                .mockImplementation(requestFailed),
+            );
+            await manager.getFullStatus();
+
+            (internals as StatusInternalsT).handleStdoutLine(
+              JSON.stringify({ type }),
+              mockLogger,
+            );
+
+            await expect(manager.getFullStatus()).resolves.toMatchObject({
+              engine: null,
+              engine_stale: true,
+            });
+          },
+        );
+
+        it("keeps the sections of the read that delivered a helper event", async () => {
+          // Stdout not connected (macOS): the event arrives inside state.get,
+          // so the same read already shows the engine after it.
+          const { manager, internals } = armRunningManager(
+            jest
+              .fn()
+              .mockResolvedValueOnce({
+                camera_running: true,
+                helper_events: {
+                  seq: 1,
+                  events: [{ seq: 1, line: { type: "camera_recovered" } }],
+                },
+              })
+              .mockImplementation(requestFailed),
+          );
+          (internals as StatusInternalsT).stdoutConnected = false;
+          const publishStatus = jest.spyOn(
+            internals as StatusInternalsT,
+            "publishStatus",
+          );
+          await manager.getFullStatus();
+          expect(publishStatus).toHaveBeenCalledWith("camera_recovered", true);
+
+          await expect(manager.getFullStatus()).resolves.toMatchObject({
+            engine: { camera_running: true },
+            engine_stale: true,
+          });
+        });
+
+        it("never reports the sections of an earlier engine run", async () => {
+          const { manager, internals } = armRunningManager(
+            jest.fn().mockResolvedValue({ camera_running: true }),
+          );
+          await manager.getFullStatus();
+
+          // A restart: the new helper has a new client and was not read yet.
+          internals.client = createFakeClient(jest.fn().mockImplementation(requestFailed));
+
+          await expect(manager.getFullStatus()).resolves.toMatchObject({
+            engine: null,
+            engine_stale: true,
+          });
+        });
+
+        it("reports the exited engine, not a stale running one, when the helper exits during a failing read", async () => {
+          const exitThenFail = jest.fn();
+          const { manager, internals } = armRunningManager(exitThenFail);
+          exitThenFail.mockResolvedValueOnce({ camera_running: true });
+          await manager.getFullStatus();
+          // The exit handler runs first and publishes engine_exited; the
+          // read in flight fails only afterwards.
+          exitThenFail.mockImplementationOnce(async () => {
+            await Promise.resolve();
+            internals.handleProcessExit(1);
+            return requestFailed();
+          });
+
+          await (internals as StatusInternalsT).publishStatus("status_poll", false);
+          manager.beginShutdown();
+
+          expect(lastStatusEvent().status).toMatchObject({
+            manager: { state: "error" },
+            engine: null,
+            engine_stale: false,
+          });
+          expect(lastStatusEvent().status).not.toHaveProperty("engineError");
+        });
+
+        it("reports the exited engine when the helper exits while a read still succeeds", async () => {
+          const { manager, internals } = armRunningManager(
+            jest.fn().mockResolvedValue({ camera_running: true }),
+          );
+          // state.get answered; the helper dies before the last (best effort)
+          // RPC of the same snapshot does.
+          (internals.client as FakeClientT).virtualCameraStatus.mockImplementationOnce(
+            async () => {
+              await Promise.resolve();
+              internals.handleProcessExit(1);
+              return requestFailed();
+            },
+          );
+
+          const status = await manager.getFullStatus();
+          manager.beginShutdown();
+
+          expect(status).toMatchObject({
+            manager: { state: "error" },
+            engine: null,
+            engine_stale: false,
+          });
+        });
+
+        it("publishes the stale snapshot at once and keeps the deck REC mirror on", async () => {
+          const { streamDeckManager } =
+            require("../streamdeck/stream-deck-manager.js");
+          const recSpy = jest.spyOn(streamDeckManager, "setRecordingActive");
+          const { internals } = armRunningManager(
+            jest
+              .fn()
+              .mockResolvedValueOnce({ camera_running: true })
+              .mockImplementation(requestFailed),
+          );
+          (internals.client as FakeClientT).recordingStatus.mockResolvedValue({
+            recording: { active: true },
+          });
+          const publish = (internals as StatusInternalsT).publishStatus.bind(internals);
+
+          await publish("status_poll", false);
+          await publish("status_poll", false);
+
+          expect(lastStatusEvent()).toMatchObject({
+            reason: "status_poll",
+            status: { engine: { camera_running: true }, engine_stale: true },
+          });
+          expect(recSpy).toHaveBeenLastCalledWith(true);
+        });
+
+        it("leaves the deck REC mirror and the session log alone until the engine is read or gone", async () => {
+          setBridgeContext({
+            userDataDir: "/tmp",
+            logPath: "/tmp/bridge.log",
+            logger: mockLogger,
+            publishBridgeEvent: mockPublishBridgeEvent,
+            postproApiUrl: "https://postpro.example",
+          });
+          const { streamDeckManager } =
+            require("../streamdeck/stream-deck-manager.js");
+          const recSpy = jest.spyOn(streamDeckManager, "setRecordingActive");
+          const sessionEvents = (): string[] =>
+            (recordSwitcherEvent as jest.Mock).mock.calls.map(
+              ([event]) => event.type,
+            );
+          const { manager, internals } = armRunningManager(
+            jest
+              .fn()
+              .mockResolvedValueOnce({ camera_running: true })
+              .mockImplementation(requestFailed),
+          );
+          (internals.client as FakeClientT).recordingStatus.mockResolvedValue({
+            recording: { active: true },
+          });
+          const publish = (internals as StatusInternalsT).publishStatus.bind(internals);
+          const now = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+
+          await publish("status_poll", false);
+          await publish("status_poll", false);
+          // Past the 15 s: the snapshot carries no recording any more.
+          now.mockReturnValue(1_015_001);
+          await publish("status_poll", false);
+
+          expect(lastStatusEvent().status).toMatchObject({
+            recording: null,
+            engine_stale: true,
+          });
+          expect(recSpy).not.toHaveBeenCalledWith(false);
+          expect(sessionEvents()).toEqual(["recording_started"]);
+
+          // The exit is known: it ends the recording for both.
+          internals.handleProcessExit(1);
+          manager.beginShutdown();
+          await new Promise((resolve) => setImmediate(resolve));
+
+          expect(lastStatusEvent().status).toMatchObject({
+            engine: null,
+            engine_stale: false,
+          });
+          expect(recSpy).toHaveBeenLastCalledWith(false);
+          expect(sessionEvents()).toEqual([
+            "recording_started",
+            "recording_stopped",
+          ]);
+        });
+      });
+
       it("counts the exit after its own kill as control_channel_lost", async () => {
         const { manager, internals } = armRunningManager(
           jest.fn().mockImplementation(notReachable),
@@ -2087,6 +2419,7 @@ describe("meeting-helper-manager", () => {
     ): MeetingStatusT => ({
       manager: manager.getStatus(),
       engine: { program_revision: 3 },
+      engine_stale: false,
       recording: { active },
       call: { active: false, call_id: null },
       content_source: { video: null, browser: null },
@@ -2151,6 +2484,7 @@ describe("meeting-helper-manager", () => {
       const status: MeetingStatusT = {
         manager: manager.getStatus(),
         engine: { program_revision: 3 },
+        engine_stale: false,
         recording: { active: true, file_path: "/tmp/take.mp4.part", codec: "h264" },
         call: { active: false, call_id: null },
         content_source: { video: null, browser: null },

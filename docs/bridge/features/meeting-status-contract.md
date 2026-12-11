@@ -52,11 +52,16 @@ Geometrie/IDs in `engine.program`, `engine.program.media_layer.source`, sowie
 Compatibility-Ausnahmen bleiben camelCase: `virtualCamera` und `engineError`.
 Das Manager-Objekt traegt zusaetzlich seine historischen camelCase-Keys weiter.
 
+Seit Dez 2026 traegt jeder Snapshot `engine_stale` (boolean, additiv). `true`
+heisst: der Stand der Engine ist gerade unbekannt, nicht "keine Engine". Siehe
+[Stand unbekannt](#stand-unbekannt-engine_stale).
+
 ### Laufender Helper
 
 ```jsonc
 {
   "platform": "darwin", // string, optional, seit Bestand
+  "engine_stale": false, // boolean, optional fuer aeltere Clients, seit Dez 2026; true: Helper fuer diesen Snapshot nicht lesbar, siehe "Stand unbekannt"
   "manager": { // object, required, seit Bestand
     "state": "running", // string, required, seit Bestand
     "platform": "darwin", // string, required, seit Bestand
@@ -506,9 +511,11 @@ Kontrakt:
   der alten Kamera. `engine.active_camera_stable_key` und `engine.cameras_open`
   (je offene Kamera `frames`, `last_frame_age_ms`, `pending`) zeigen, welche
   Kamera wirklich liefert.
-- `meeting_camera_open_set` ist additiv: laufende Kameras im Satz bleiben
-  unberuehrt; nur fehlende werden geoeffnet, nur nicht mehr angeforderte
-  geschlossen.
+- `meeting_camera_open_set` ist unter macOS additiv: laufende Kameras im Satz
+  bleiben unberuehrt; nur fehlende werden geoeffnet, nur nicht mehr
+  angeforderte geschlossen. Die Bridge meldet das als
+  `capabilities.meeting.camera_set: "additive"`. Unter Windows fehlt das Feld:
+  dort schliesst jede Aenderung alle Kameras.
 - `meeting_camera_auto_director` mit `enabled: true` antwortet
   `auto_director_microphone_denied`, wenn das Mikrofon verweigert oder
   eingeschraenkt ist; `engine.microphone_permission_status` nennt den Stand
@@ -534,7 +541,9 @@ viele Leser sehen dieselben Werte. Beide Objekte sind volatil: allein loesen sie
 keinen Status-Push aus (siehe Publish-Kadenz). Aeltere Helper und Bridges liefern
 sie nicht.
 
-`engine.continuity` kommt vom Helper (`state.get`) und zaehlt ab dessen Start:
+`engine.continuity` kommt vom Helper (`state.get`) und zaehlt ab dessen Start.
+Mit `engine_stale: true` ist es der Stand des letzten gelungenen Lesens (siehe
+[Stand unbekannt](#stand-unbekannt-engine_stale)):
 
 - `camera_sessions`: je Kamera (stable key) `session_token`, `opens` und
   `closes`. Eine Sitzung zaehlt, solange das Backend sie haelt; `opens - closes`
@@ -561,7 +570,8 @@ sie nicht.
   war, nicht wie lang sie war.
 
 Top-level `continuity` kommt von der Bridge und zaehlt ab dem Bridge-Start. Es
-steht in jedem Snapshot, auch ohne laufenden Helper:
+steht in jedem Snapshot, auch ohne laufenden Helper, und ist auch mit
+`engine_stale: true` aktuell:
 
 - `helper_process.starts`: gestartete Helper-Prozesse, Neustarts nach einem
   Absturz eingeschlossen.
@@ -607,9 +617,29 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   "recording_upload": true, // boolean, optional, seit Nov 2026 (ADR-0011); Bridge kann fertige H.264/HEVC-Aufnahmen zur Plattform hochladen
   "graphics_format_guard": true, // boolean, optional, seit Nov 2026 (ADR-0010, Nachtrag 2026-11-26); graphics_send kennt rejectFormatMismatch
   "camera_rotation": true, // boolean, optional, seit Nov 2026; meeting_camera_rotation_set, nur macOS in v1
-  "camera_uhd_portrait": { "fps": [25, 30] } // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB (seit 2026-12-09 ohne Schalter)
+  "camera_uhd_portrait": { "fps": [25, 30] }, // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB (seit 2026-12-09 ohne Schalter)
+  "engine_stop_guard": true, // boolean, optional, seit Dez 2026; meeting_engine_stop kennt refuse_if_recording, alle Plattformen
+  "camera_set": "additive" // "additive", optional, seit Dez 2026; Kamerasatz aendert sich additiv (ADR-0012), nur macOS
 }
 ```
+
+- `engine_stop_guard`: `meeting_engine_stop` nimmt das optionale
+  `refuse_if_recording` (siehe
+  [`meeting_engine_stop` mit `refuse_if_recording`](#meeting_engine_stop-mit-refuse_if_recording)).
+  Die Payload war auf jeder aelteren Bridge strikt leer. Die Web-App sendet
+  das Feld deshalb nur mit diesem Flag.
+- `camera_set: "additive"`: eine Aenderung des Kamerasatzes
+  (`meeting_camera_open_set`, Kamerastart, Kamerawahl) laesst eine Kamera, die
+  im Satz bleibt und ihr Aufnahmeformat behaelt, weiterlaufen und oeffnet
+  fehlende daneben (ADR-0012). Nur macOS. Unter Windows fehlt das Feld: dort
+  schliesst jede Aenderung alle Kameras und oeffnet sie neu, das Kamerabild
+  faellt so lange aus. Windows meldet `additive` erst, wenn sein Backend
+  nachgezogen und am Geraet geprueft ist (eine Zeile:
+  `MEETING_CAMERA_SET_ADDITIVE_PLATFORMS`).
+- Die Plattform der Bridge steht nicht in `capabilities.meeting`, sondern
+  daneben: `get_status.data.platform` (seit v0.27.2) und `platform` im
+  Meeting-Status. Damit trennt die Web-App "Windows" (kein `camera_set`,
+  Hinweis zeigen) von "aeltere macOS-Bridge" (kein `camera_set`, kein Hinweis).
 
 - `program_formats` begrenzt `meeting_engine_start`. `max_width`/`max_height`
   gelten fuer eine Querformat-Leinwand; eine Hochformat-Leinwand wird mit
@@ -800,6 +830,37 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   `meeting_recording_toggle` nachziehen (siehe
   [meeting-recording.md](./meeting-recording.md), Abschnitt Finalize timeout).
 
+#### `meeting_engine_stop` mit `refuse_if_recording`
+
+`meeting_engine_stop` schliesst eine laufende Aufnahme ab und beendet den
+Helper. Ohne Payload lehnt die Bridge das nie ab. Der einzige Schutz war eine
+getrennte Aufnahme-Abfrage der Web-App, einen Befehl vor dem Stopp.
+
+Seit Dez 2026 (`capabilities.meeting.engine_stop_guard`) nimmt der Befehl ein
+optionales Feld. Die Payload bleibt strikt:
+
+```jsonc
+{ "refuse_if_recording": true } // boolean, optional; fehlt oder false: Verhalten wie bisher
+```
+
+Mit `true` fragt die Bridge zuerst den Helper (`recording.status`). Er
+entscheidet, nicht der zuletzt publizierte Status.
+
+| Lage | Antwort |
+| --- | --- |
+| Helper meldet keine laufende Aufnahme | Stopp wie bisher, `success: true` |
+| Engine laeuft nicht | Stopp wie bisher (es gibt keinen Recorder) |
+| Helper meldet `recording.active: true` | `success: false`, `errorCode: "meeting_recording_active"`, Engine laeuft weiter |
+| Helper antwortet nicht | `success: false`, `errorCode: "meeting_recording_unknown"`, Engine laeuft weiter |
+
+- Die beiden Codes sind die, die die Web-App schon fuer ihre eigene Pruefung
+  benutzt.
+- Ein abgelehnter Stopp aendert nichts. Will der Bediener trotzdem stoppen,
+  fragt die Web-App nach und sendet den Stopp ohne das Feld.
+- Grenze: Abfrage und Stopp sind zwei Anfragen an den Helper. Ein
+  Aufnahme-Start, der den Helper genau dazwischen erreicht, wird vom Stopp
+  noch abgeschlossen. Ganz schliessen laesst sich die Luecke nur im Helper.
+
 #### `fallback_active` / `fallback_reason` / `model_hash_ok` auf macOS (B-11)
 
 - `model_hash_ok` ist tri-state: `true`/`false` nur, wenn das aktive Backend die
@@ -826,12 +887,13 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
 
 ### Gestoppter Helper
 
-Wenn der Helper nicht laeuft oder der Control-Channel transient ausfaellt,
-bleibt die Form gleich, aber Engine-nahe Objekte koennen leer sein:
+Wenn der Helper nicht laeuft, bleibt die Form gleich, aber die Engine-nahen
+Objekte sind leer. `engine_stale` ist `false`: es gibt nichts zu lesen.
 
 ```jsonc
 {
   "platform": "darwin", // string, optional, seit Bestand
+  "engine_stale": false, // boolean, seit Dez 2026; gestoppt ist nicht "unbekannt"
   "manager": {
     "state": "stopped", // string, required, seit Bestand
     "platform": "darwin", // string, required, seit Bestand
@@ -853,8 +915,7 @@ bleibt die Form gleich, aber Engine-nahe Objekte koennen leer sein:
     "lastError": null, // string|null, required, camelCase, seit Bestand
     "program_format": null // object|null, null solange manager.state nicht "running" ist, seit Hochformat (ADR-0007)
   },
-  "engine": null, // object|null, required, null wenn Helper nicht erreichbar
-  "engineError": "connect ENOENT", // string, optional, camelCase, nur bei Statusfehler
+  "engine": null, // object|null, required, null ohne laufenden Helper
   "recording": null, // object|null, required
   "call": { "active": false, "call_id": null }, // object, required
   "content_source": { "video": null, "browser": null }, // object, required in Stage 2
@@ -863,6 +924,79 @@ bleibt die Form gleich, aber Engine-nahe Objekte koennen leer sein:
   "continuity": { "helper_process": { "starts": 1, "exits": { "stopped": 1, "crashed": 0, "control_channel_lost": 0, "start_failed": 0 } } } // object, optional fuer aeltere Clients, seit Dez 2026, volatil; auch ohne laufenden Helper
 }
 ```
+
+### Stand unbekannt (`engine_stale`)
+
+Die Engine laeuft (`manager.state: "running"`), aber der Helper liess sich fuer
+diesen Snapshot nicht lesen: eine Anfrage lief in den Timeout, der Helper war
+noch mit einem laengeren Befehl beschaeftigt, oder der Control-Channel war
+kurz weg. Bis Dez 2026 meldete die Bridge dann `engine: null` und
+`recording: null`. Clients lasen das als "keine Kamera".
+
+Jetzt gilt:
+
+```jsonc
+{
+  "manager": { "state": "running" /* ... */ }, // aktuell, nicht aus dem letzten Snapshot
+  "engine_stale": true, // der Helper wurde fuer diesen Snapshot nicht gelesen
+  "engineError": "Meeting helper request timed out after 5000ms", // string, camelCase, nur bei engine_stale: true
+  "engine": { "camera_running": true /* ... */ }, // letzter gelesener Stand; sonst null, siehe unten
+  "framebus": {}, // letzter gelesener Stand
+  "keyer": {}, // letzter gelesener Stand
+  "recording": { "active": true /* ... */ }, // letzter gelesener Stand; sonst null
+  "virtualCamera": {}, // letzter gelesener Stand
+  "camera_permission_status": "authorized" // letzter gelesener Stand
+}
+```
+
+- `engine_stale: true` deckt genau die Helper-Abschnitte: `engine`, `framebus`,
+  `keyer`, `recording`, `virtualCamera`, `camera_permission_status`
+  (`MeetingHelperSectionsT`). Alles andere (`manager`, `call`,
+  `content_source`, `program_format`, top-level `continuity`) ist
+  Bridge-Zustand und aktuell.
+- Die Abschnitte sind die des letzten gelungenen Lesens dieses Engine-Laufs.
+  Zaehler und Alter darin (`rendered_frames`, `last_frame_age_ms`,
+  `elapsed_seconds`, `engine.continuity`) stehen still.
+- Die Bridge haelt sie nur, solange sie von keiner Aenderung weiss. Ein
+  gelungener Befehl mit Status-Push verwirft sie sofort, ein Kamera- oder
+  Bildschirm-Ereignis des Helpers auch. Scheitert das Lesen danach, ist der
+  Snapshot leer (`engine: null`, `recording: null`), `engine_stale` ist
+  `true`. Der Stand von vor einem solchen Befehl gilt so nicht als letzter
+  Stand.
+- Nicht verworfen werden sie von einem Befehl, der fehlschlaegt oder in den
+  Timeout laeuft, und von einem Befehl ohne eigenen Status-Push (z. B.
+  `meeting_camera_auto_director`).
+- Sie werden hoechstens 15 s gehalten (`ENGINE_STALE_HOLD_MS`), gezaehlt ab
+  dem ersten gescheiterten Lesen. Das Lesen wartet in derselben Schlange wie
+  die Befehle. Nach einem langen Befehl (Timeout bis 25 s) scheitert es
+  deshalb erst spaet. Der gemeldete Stand ist dann aelter als 15 s.
+- Nach den 15 s, und solange ein Engine-Lauf noch nie gelesen wurde, sind die
+  Abschnitte leer. `engine_stale` bleibt `true`. Antwortet der Helper gar
+  nicht, liegen zwischen zwei gescheiterten Snapshots rund 25 s (fuenf
+  Anfragen mit je 5 s Timeout). Dann traegt nur der erste die Abschnitte.
+- Die Grenze schuetzt Clients, die `engine_stale` nicht lesen: sie zeigen nie
+  lange einen vergangenen Stand als aktuell. Nach fuenf Verbindungsfehlern in
+  Folge beendet die Bridge den Helper ohnehin und startet ihn neu
+  (`helper_control_channel_lost`).
+- Ein Client behandelt `engine_stale: true` als "unbekannt": nichts
+  umschalten, nichts neu starten, auf den naechsten Snapshot warten. Aus
+  `engine: null` darf er nur bei `engine_stale: false` auf "keine Engine"
+  schliessen.
+- `engine_stale` steht in jedem Snapshot, auch als `false`. Ein Client, der
+  Snapshots feldweise zusammenfuehrt, behaelt so nie ein altes `true`.
+  `engineError` steht nur bei `true`.
+- Stoppt oder endet die Engine, waehrend sie gelesen wird, meldet der
+  Snapshot den neuen Stand (`manager.state` `stopped` oder `error`,
+  `engine: null`, `engine_stale: false`). Nach `engine_exited` publiziert die
+  Bridge aus diesem Lauf keinen Snapshot mit `running` mehr.
+- Unbekannt ist nicht gestoppt. Bei `engine_stale: true` bleiben die
+  REC-Taste des Stream Decks und das Session-Log, wie sie waren, auch wenn
+  der Snapshot leer ist. Erst ein gelesener Stand oder das Ende der Engine
+  (`engine_stale: false`) aendert sie. Folge: scheitert das Lesen direkt nach
+  einem gelungenen Aufnahme-Stopp, leuchtet die REC-Taste bis zum naechsten
+  gelesenen Stand weiter.
+- Der Aufnahme-Upload wertet einen Snapshot mit `engineError` weiter nicht
+  als beendete Aufnahme.
 
 ## `engine.program` Summary
 
@@ -911,6 +1045,9 @@ Relay-Event wird:
 - Nur Counter-/Metric-Aenderungen werden auf
   `STATUS_METRICS_PUBLISH_INTERVAL_MS` = 6000 ms gedrosselt.
 - Unveraenderte Snapshots werden nicht publiziert.
+- `engine_stale` und `engineError` gehoeren zur stabilen Projektion: der
+  Wechsel auf "unbekannt" und zurueck wird sofort publiziert. Waehrend
+  "unbekannt" gilt weiter der 6-s-Takt.
 
 Volatile Keys auf beliebiger Tiefe sind `rendered_frames`, `reused_frames`,
 `published_preview_frames`, `written_framebus_frames`, `inference_ms`,
@@ -1153,6 +1290,29 @@ Stage-2-Felder optional behandeln, insbesondere `content_source`,
 `camera_permission_status`, `engine.screen_capture`,
 `engine.program.media_layer.source`, `engine.program.*`-Erweiterungen und die
 Keyer-Hintergrund-IDs.
+
+`engine_stale` (Dez 2026):
+
+- Aeltere Web-App, neue Bridge: die Web-App prueft den Status nicht gegen ein
+  Schema, sie uebernimmt das Objekt und liest einzelne Felder. `engine_stale`
+  liest sie nicht. Bei einem Lesefehler sieht sie den letzten Stand statt
+  `engine: null`, hoechstens 15 s ab dem ersten Lesefehler; danach
+  `engine: null` wie bisher. Sie spiegelt `engine.program` in ihre Schalter.
+  Darum meldet die Bridge nach einem gelungenen Befehl mit Status-Push nicht
+  den Stand davor: scheitert das Lesen dann, sieht die Web-App `engine: null`
+  wie bisher.
+- Neue Web-App, aeltere Bridge: das Feld fehlt. `engine: null` bei
+  `manager.state: "running"` mit `engineError` ist dort derselbe Fall
+  ("unbekannt").
+- Es gibt keine Sequenznummer. Die Reihenfolge der Snapshots bleibt die
+  Bridge-Zeit `at` des Events.
+
+Die Payloads, die die Web-App heute fuer die `meeting_*`-Commands sendet,
+stehen in
+`apps/bridge/src/services/meeting/fixtures/web-meeting-command-payloads.json`.
+Ein Jest-Test prueft jede davon gegen das Schema, das der Command-Handler
+wirklich anwendet. Schlaegt er fehl, wuerde die Bridge eine ausgelieferte
+Web-App ablehnen: dann das Schema aendern, nicht die Datei.
 
 Quellen fuer die belegten Keys: `meeting-status-types.ts`, `meeting-content-source-state.ts`,
 `meeting-helper-manager.ts`, `meeting-command-handler.ts`,
