@@ -1107,7 +1107,9 @@ export class GraphicsManager {
         "outputs_configuring",
         this.getStatusSnapshot(),
       );
-      await this.outputTransitionService.runAtomicTransition(config);
+      await this.outputTransitionService.runAtomicTransition(config, {
+        recovery: options.source === "supervisor",
+      });
       this.outputStatus = this.outputConfig ? "ready" : "unconfigured";
       this.lastOutputError = null;
       this.browserInputRuntime.configure(this.outputConfig);

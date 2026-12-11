@@ -113,6 +113,14 @@ sequenceDiagram
   (`outputRecovery.nextRetryAt` ist dann `null`), statt einen Versuch
   anzukündigen, den es nicht gibt. Bei Erfolg `graphics_status` mit
   `reason: outputs_configured`.
+- **Wiederherstellung löscht die gespeicherte Config nie.** Ein Versuch des Supervisors (`applyOutputConfig` mit
+  `source: "supervisor"`) läuft als `recovery` durch den Transition-Service: Schlägt er fehl, wird der neue Adapter
+  gestoppt, FrameBus-Env und Renderer-Config bleiben beim bisherigen Stand, und es gibt kein „Rollback“ auf den alten
+  Adapter. Der alte Adapter ist der ausgefallene; ihn neu zu starten scheitert bei abgezogenem Gerät ebenfalls, und
+  genau dieses gescheiterte Rollback löschte bis dahin die gespeicherte Config (`outputConfigStore.clear()`). Folge
+  war: UltraStudio bei laufender Bridge abgezogen, zwei Sekunden später war die Config von der Platte gelöscht, und
+  nach einem Bridge-Neustart gab es keinen Ausgang mehr wiederherzustellen. Für eine Config, die der Anwender anwendet
+  (`graphics_configure_outputs`), bleibt das Rollback mit dem Löschen bei gescheitertem Rollback, wie es war.
 - Das Warten auf den Device-Change hängt an der Geräteüberwachung. Die
   DeckLink-Überwachung (`watchDecklinkDevices`) startet ihren Helper nach einem
   Exit mit Backoff neu (1 s → 30 s). Acht Exits in Folge ohne stabilen Lauf

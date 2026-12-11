@@ -202,7 +202,9 @@ describe("GraphicsManager", () => {
     expect(runAtomicTransition).toHaveBeenCalledWith(
       expect.objectContaining({
         outputKey: "stub",
-      })
+      }),
+      // The operator applied it: not a recovery.
+      { recovery: false }
     );
   });
 
@@ -338,7 +340,9 @@ describe("GraphicsManager", () => {
       expect.objectContaining({ width: 1920, height: 1080, fps: 50 })
     );
     expect(runAtomicTransition).toHaveBeenCalledWith(
-      expect.objectContaining({ outputKey: "stub" })
+      expect.objectContaining({ outputKey: "stub" }),
+      // The operator applied it: not a recovery.
+      { recovery: false },
     );
   });
 
@@ -475,6 +479,56 @@ describe("GraphicsManager", () => {
       reason: "helper_exit",
       config: expect.objectContaining({ outputKey: "stub" }),
     });
+  });
+
+  it("keeps the saved output config when the device of the output is unplugged and the recovery fails", async () => {
+    jest.useFakeTimers();
+    try {
+      let lifecycleHandler: ((event: unknown) => void) | null = null;
+      let devicePresent = true;
+      const adapter = {
+        // The helper starts while the device is there, and not without it.
+        configure: jest.fn(async () => {
+          if (!devicePresent) {
+            throw new Error("DeckLink device not found");
+          }
+        }),
+        stop: jest.fn().mockResolvedValue(undefined),
+        sendFrame: jest.fn(),
+        onLifecycle: jest.fn((handler: (event: unknown) => void) => {
+          lifecycleHandler = handler;
+          return () => undefined;
+        }),
+      };
+      const manager = new GraphicsManager({
+        createRenderer,
+        selectOutputAdapter: async () => adapter as never,
+        isDevelopmentMode: () => true,
+        publishGraphicsError: jest.fn(),
+      });
+      await manager.initialize();
+      await manager.configureOutputs(createValidConfig());
+      mockOutputStoreClear.mockClear();
+
+      devicePresent = false;
+      lifecycleHandler?.({
+        type: "exited",
+        code: 1,
+        signal: null,
+        requested: false,
+        lastStderr: ["DeckLink device not found"],
+      });
+      // The supervisor's attempts: 2 s, then 4 s, 8 s later.
+      await jest.advanceTimersByTimeAsync(2000 * 1.2 + 4000 * 1.2 + 8000 * 1.2);
+
+      expect(adapter.configure.mock.calls.length).toBeGreaterThan(1);
+      expect(mockOutputStoreClear).not.toHaveBeenCalled();
+      expect(manager.getStatusSnapshot().pendingOutputConfig).toMatchObject({
+        outputKey: "stub",
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("writes process FrameBus env for the default Studio manager path", async () => {
