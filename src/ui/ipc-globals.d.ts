@@ -40,6 +40,15 @@ declare global {
         success: boolean;
         error?: string;
       }>;
+      bridgeGetLaunchAtLogin: () => Promise<{
+        available: boolean;
+        enabled: boolean;
+      }>;
+      bridgeSetLaunchAtLogin: (enabled: boolean) => Promise<{
+        success: boolean;
+        enabled: boolean;
+        error?: string;
+      }>;
       bridgeSetName: (bridgeName: string) => Promise<{
         success: boolean;
         error?: string;

@@ -10,6 +10,11 @@ import { getPreloadPath, getUIPath, getIconPath } from "./pathResolver.js";
 import { getStaticData, pollResources } from "./test.js";
 import { bridgeProcessManager } from "./services/bridge-process-manager.js";
 import {
+  BridgeServiceController,
+  type BridgeStartOriginT,
+} from "./services/bridge-service-controller.js";
+import { BridgeStartConfigStore } from "./services/bridge-start-config-store.js";
+import {
   startHealthCheckPolling,
   checkBridgeHealth,
 } from "./services/bridge-health-check.js";
@@ -170,6 +175,27 @@ const webAppOpenGate = createWebAppOpenGate({
 // Outputs are now configured in the web app, not stored here
 let currentNetworkBindingId: string | null = null;
 let mainWindow: BrowserWindow | null = null;
+// Keeps the bridge service running while the app runs (ADR-0014): created
+// with the IPC handlers, told about the shutdown from the module scope.
+let bridgeService: BridgeServiceController | null = null;
+const bridgeStartConfigStore = new BridgeStartConfigStore(() =>
+  app.getPath("userData"),
+);
+
+/**
+ * True when the app was started with the session (login item) instead of by
+ * the operator: it then stays in the background and opens no browser.
+ */
+function wasLaunchedAtLogin(): boolean {
+  if (process.argv.includes("--hidden")) {
+    return true;
+  }
+  try {
+    return app.getLoginItemSettings().wasOpenedAtLogin === true;
+  } catch {
+    return false;
+  }
+}
 let rendererDomReady = false;
 let rendererSafeMode = false;
 let rendererCrashRecoveryAttempted = false;
@@ -601,6 +627,7 @@ async function shutdownAndExit(): Promise<void> {
     return;
   }
   appShutdownStarted = true;
+  bridgeService?.beginShutdown();
 
   try {
     await awaitAppShutdownCleanup();
@@ -707,6 +734,7 @@ if (!isRendererProcess) {
       // during the install from force-exiting underneath the installer.
       appUpdaterService.setInstallPreparationHook(async () => {
         appShutdownStarted = true;
+        bridgeService?.beginShutdown();
         await awaitAppShutdownCleanup();
       });
 
@@ -769,7 +797,27 @@ if (!isRendererProcess) {
         }
       });
 
-      ipcMainHandle("bridgeStart", async (event, config: BridgeConfig) => {
+      const launchedAtLogin = wasLaunchedAtLogin();
+      if (launchedAtLogin) {
+        // Started with the session: stay out of the way. The window can be
+        // brought back from the Dock or the taskbar.
+        logAppInfo("[Main] Launched at login; staying in the background");
+        if (process.platform === "darwin") {
+          app.hide();
+        } else {
+          mainWindow.minimize();
+        }
+      }
+
+      /**
+       * Start the bridge service: for the operator's click, for the app's
+       * own start at launch, and for the restart after an exit nobody asked
+       * for.
+       */
+      const startBridgeService = async (
+        config: BridgeConfig,
+        origin: BridgeStartOriginT,
+      ) => {
         // console.log("[Bridge] Starting bridge with config:", config);
 
         // Outputs are now configured in the web app via POST /config endpoint
@@ -912,7 +960,11 @@ if (!isRendererProcess) {
           // spawned at this point: the server is not listening and the relay
           // is not authenticated yet, so opening the browser now would make
           // the web app's first bridge lookup fail (#257 timing).
-          if (webAppUrl) {
+          // No browser for a restart after a crash, and none when the app
+          // came up with the session: nobody asked for a window then.
+          const opensWebApp =
+            origin === "operator" || (origin === "launch" && !launchedAtLogin);
+          if (webAppUrl && opensWebApp) {
             webAppOpenGate.arm(webAppUrl);
           }
 
@@ -969,6 +1021,69 @@ if (!isRendererProcess) {
         webAppOpenGate.disarm();
         bridgePairing.clear();
         return result;
+      };
+
+      const controller = new BridgeServiceController({
+        start: (config, origin) => startBridgeService(config, origin),
+        stop: () => bridgeProcessManager.stop(),
+        loadConfig: () => bridgeStartConfigStore.load(),
+        saveConfig: (config) => bridgeStartConfigStore.save(config),
+        // The same conditions the start itself enforces.
+        canStartWithoutOperator: () => {
+          const profile = bridgeProfile.getProfile();
+          return Boolean(profile.termsAcceptedAt && profile.bridgeName);
+        },
+        logger: { info: logAppInfo, warn: logAppWarn },
+      });
+      bridgeService = controller;
+      bridgeProcessManager.setExitListener((exit) => {
+        if (!exit.expected) {
+          logAppWarn(
+            `[Bridge] Bridge service exited without being asked to (code ${exit.code}, signal ${exit.signal})`,
+          );
+        }
+        controller.handleExit(exit.expected || appShutdownStarted);
+      });
+
+      ipcMainHandle("bridgeStart", (event, config: BridgeConfig) =>
+        controller.startByOperator({
+          host: config.host,
+          port: config.port,
+          networkBindingId: config.networkBindingId,
+        }),
+      );
+
+      ipcMainHandle("bridgeGetLaunchAtLogin", () => ({
+        // Only an installed app can register itself; a development run
+        // would register the bare Electron binary.
+        available: app.isPackaged,
+        enabled: app.isPackaged && app.getLoginItemSettings().openAtLogin,
+      }));
+
+      ipcMainHandle("bridgeSetLaunchAtLogin", (event, enabled: boolean) => {
+        if (typeof enabled !== "boolean") {
+          return { success: false, enabled: false, error: "Invalid value." };
+        }
+        if (!app.isPackaged) {
+          return {
+            success: false,
+            enabled: false,
+            error: "Only available in the installed app.",
+          };
+        }
+        try {
+          app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
+          return {
+            success: true,
+            enabled: app.getLoginItemSettings().openAtLogin,
+          };
+        } catch (error) {
+          return {
+            success: false,
+            enabled: false,
+            error: error instanceof Error ? error.message : "Unknown error",
+          };
+        }
       });
 
       ipcMainHandle("bridgeStop", async () => {
@@ -997,7 +1112,7 @@ if (!isRendererProcess) {
           }
         }
 
-        const result = await bridgeProcessManager.stop();
+        const result = await controller.stopByOperator();
         bridgePairing.clear();
 
         // Reset web app flag and outputs
@@ -1390,6 +1505,32 @@ if (!isRendererProcess) {
       ipcMainHandle("openExternal", async (event, url: string) => {
         await openExternalUrl(url);
       });
+
+      // Every handler is registered: start the bridge service by itself
+      // with the operator's last start config. Nothing happens before the
+      // operator started it once, or while terms or name are missing.
+      void controller
+        .startOnLaunch()
+        .then((result) => {
+          if (!result) {
+            logAppInfo(
+              "[BridgeService] Not started at launch: no earlier start, or setup incomplete",
+            );
+          } else if (result.success) {
+            logAppInfo("[BridgeService] Started at launch");
+          } else {
+            logAppWarn(
+              `[BridgeService] Start at launch failed: ${result.error ?? "unknown error"}; retrying`,
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          logAppWarn(
+            `[BridgeService] Start at launch failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        });
 
       // Cleanup on window close
       mainWindow.on("close", (event) => {

@@ -408,6 +408,77 @@ describe("BridgeProcessManager", () => {
       expect(mockQuitVcamHelperApp).toHaveBeenCalled();
     });
 
+    it("tells its exit listener that an exit nobody asked for was not expected", async () => {
+      jest.useFakeTimers();
+      const fakeProcess = createFakeChildProcess();
+      mockSpawn.mockReturnValue(fakeProcess);
+      const exits: unknown[] = [];
+      bridgeProcessManager.setExitListener((exit) => exits.push(exit));
+
+      const startPromise = bridgeProcessManager.start(baseConfig);
+      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(2000);
+      await startPromise;
+
+      fakeProcess.emit("exit", 1, null);
+
+      expect(exits).toEqual([{ code: 1, signal: null, expected: false }]);
+      expect(bridgeProcessManager.isRunning()).toBe(false);
+      bridgeProcessManager.setExitListener(null);
+    });
+
+    it("tells its exit listener that the exit of a stop was expected", async () => {
+      jest.useFakeTimers();
+      const fakeProcess = createFakeChildProcess();
+      mockSpawn.mockReturnValue(fakeProcess);
+      mockStopChildProcessGracefully.mockImplementationOnce(async () => {
+        fakeProcess.emit("exit", 0, "SIGTERM");
+      });
+      const exits: unknown[] = [];
+      bridgeProcessManager.setExitListener((exit) => exits.push(exit));
+
+      const startPromise = bridgeProcessManager.start(baseConfig);
+      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(2000);
+      await startPromise;
+      await bridgeProcessManager.stop();
+
+      expect(exits).toEqual([{ code: 0, signal: "SIGTERM", expected: true }]);
+
+      // The flag does not stick: the next exit is judged on its own.
+      const second = createFakeChildProcess();
+      mockSpawn.mockReturnValue(second);
+      const restart = bridgeProcessManager.start(baseConfig);
+      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(2000);
+      await restart;
+      second.emit("exit", 1, null);
+
+      expect(exits.at(-1)).toEqual({ code: 1, signal: null, expected: false });
+      bridgeProcessManager.setExitListener(null);
+    });
+
+    it("a late exit of an older process does not hide the one started after it", async () => {
+      jest.useFakeTimers();
+      const first = createFakeChildProcess();
+      const second = createFakeChildProcess();
+      mockSpawn.mockReturnValueOnce(first).mockReturnValueOnce(second);
+
+      const firstStart = bridgeProcessManager.start(baseConfig);
+      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(2000);
+      await firstStart;
+      // The stop inside start() does not see the old process exit here.
+      const secondStart = bridgeProcessManager.start(baseConfig);
+      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(2000);
+      await secondStart;
+
+      first.emit("exit", 0, null);
+
+      expect(bridgeProcessManager.isRunning()).toBe(true);
+    });
+
     it("returns error when stopChildProcessGracefully throws", async () => {
       jest.useFakeTimers();
       const fakeProcess = createFakeChildProcess();

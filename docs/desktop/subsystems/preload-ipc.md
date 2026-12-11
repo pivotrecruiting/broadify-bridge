@@ -17,6 +17,7 @@ Das Preload‑Subsystem definiert die sichere API‑Oberfläche (`window.electro
 - `appGetVersion()`
 - `bridgeGetProfile()` / `bridgeAcceptTerms()` / `bridgeSetName(name)`
 - `bridgeStart(config)` / `bridgeStop()`
+- `bridgeGetLaunchAtLogin()` / `bridgeSetLaunchAtLogin(enabled)` – Start mit der Anmeldung (nur installierte App)
 - `bridgeGetStatus()` / `subscribeBridgeStatus(cb)`
 - `getNetworkConfig()` / `detectNetworkInterfaces()` / `getNetworkBindingOptions()`
 - `checkPortAvailability()` / `checkPortsAvailability()`
