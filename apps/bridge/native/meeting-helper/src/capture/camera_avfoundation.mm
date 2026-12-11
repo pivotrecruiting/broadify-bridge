@@ -142,10 +142,6 @@ bool requestCameraAccessBlockingOnMainThread() {
   return granted == YES;
 }
 
-// How long a camera opened beside a running program may take to deliver its
-// first frame before the switch is given up (the program stays on the old
-// camera). External USB cameras need up to ~2 s after startRunning.
-constexpr auto kFirstFrameTimeout = std::chrono::seconds(4);
 // Upper bound for the parallel startRunning of a set; a session that takes
 // longer keeps starting in the background and is reported by the event.
 constexpr auto kSessionStartTimeout = std::chrono::seconds(20);
@@ -684,6 +680,8 @@ class AvFoundationCameraSource final : public CameraSource {
       status.lastFrameAgeMs =
           stream.hasFrame ? static_cast<int64_t>(steadyAgeMs(stream.lastFrameAt, now)) : -1;
       status.latestFrameNs = stream.hasFrame ? stream.latestFrame.timestampNs : 0u;
+      status.sessionId = stream.token;
+      status.sessionOpenedAt = stream.openedAt;
       const auto committed = streams_.find(stream.cameraIndex);
       status.pending = committed == streams_.end() || committed->second.get() != &stream;
       result.push_back(status);
@@ -1031,6 +1029,9 @@ class AvFoundationCameraSource final : public CameraSource {
     std::chrono::steady_clock::time_point lastFrameAt{};
     // startRunning returned (set by startStreams; guarded by mutex_).
     bool sessionStarted = false;
+    // When the session was opened: the stall watch's startup grace runs from
+    // here (CameraStreamStatus::sessionOpenedAt; the session id is `token`).
+    std::chrono::steady_clock::time_point openedAt{};
     // V3 auto-director: paired microphone level (smoothed RMS, 0..1).
     AVCaptureDeviceInput *audioInput = nil;
     AVCaptureAudioDataOutput *audioOutput = nil;
@@ -1286,6 +1287,7 @@ class AvFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stream->token = ++nextStreamToken_;
+      stream->openedAt = std::chrono::steady_clock::now();
       streamsByToken_[stream->token] = stream;
       noteCameraSessionOpened(cameraId);
     }
@@ -1426,11 +1428,12 @@ class AvFoundationCameraSource final : public CameraSource {
       return false;
     }
     startStreams({stream});
-    if (awaitFirstFrame && !waitForFirstFrame(stream, kFirstFrameTimeout)) {
+    if (awaitFirstFrame && !waitForFirstFrame(stream, kWarmStartFirstFrameTimeout)) {
       closeStream(stream);
       std::ostringstream message;
       message << "Camera \"" << camera.label << "\" delivered no frame within "
-              << std::chrono::duration_cast<std::chrono::seconds>(kFirstFrameTimeout).count()
+              << std::chrono::duration_cast<std::chrono::seconds>(kWarmStartFirstFrameTimeout)
+                     .count()
               << " s; the program stays on the current camera.";
       emitCameraSessionEvent("camera_first_frame_timeout", camera.cameraIndex, camera.label);
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1799,15 +1802,24 @@ class AvFoundationCameraSource final : public CameraSource {
         closeStream(stream);
       }
 
+      // The new session applies the planned format again (openStream: device
+      // format and frame rate for the job's size, verified after
+      // startRunning), so a camera another app switched to another mode
+      // comes back in ours. It gets the full first-frame wait: a camera may
+      // need several seconds after each stream start.
       std::string error;
       auto stream = openStream(camera->cameraIndex, camera->cameraId, job.width,
                                job.height, job.fps, error);
       if (stream != nullptr) {
         startStreams({stream});
-        if (!waitForFirstFrame(stream, kFirstFrameTimeout)) {
+        if (!waitForFirstFrame(stream, kCameraReopenFirstFrameTimeout)) {
           closeStream(stream);
           stream = nullptr;
-          error = "Camera delivered no frame after the reopen.";
+          error = "Camera delivered no frame within " +
+                  std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+                                     kCameraReopenFirstFrameTimeout)
+                                     .count()) +
+                  " s of the reopen.";
         }
       }
       if (stream == nullptr) {

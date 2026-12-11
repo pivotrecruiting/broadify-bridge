@@ -1,4 +1,6 @@
 #include "capture/camera_reopen_policy.h"
+#include "capture/camera_warm_switch.h"
+#include "pipeline/camera_stall_watch.h"
 
 #include <algorithm>
 #include <chrono>
@@ -267,6 +269,20 @@ int main() {
     ok &= expect(commit.staleSessionIndex == 0,
                  "empty program id still cleans stale session");
   }
+
+  // First-frame waits. A reopen attempt waits 15 s for its first frame: a
+  // camera may need several seconds after each stream start, and a shorter
+  // wait closed sessions that were about to deliver. It waits at least as
+  // long as the stall watch's startup grace, so the attempt, not a second
+  // reopen, decides about a session that is still starting. A warm switch
+  // of a control call keeps 4 s: it blocks the control channel meanwhile.
+  ok &= expect(broadify::meeting::kCameraReopenFirstFrameTimeout == std::chrono::seconds(15),
+               "a reopen attempt waits 15 s for its first frame");
+  ok &= expect(broadify::meeting::kCameraReopenFirstFrameTimeout >=
+                   broadify::meeting::kCameraStallStartupGrace,
+               "a reopen attempt waits at least the startup grace");
+  ok &= expect(broadify::meeting::kWarmStartFirstFrameTimeout == std::chrono::seconds(4),
+               "a warm switch waits 4 s for its first frame");
 
   return ok ? 0 : 1;
 }

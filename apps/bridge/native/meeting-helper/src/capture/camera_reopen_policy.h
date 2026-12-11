@@ -52,6 +52,14 @@ inline constexpr std::array<std::chrono::milliseconds, 4> kCameraReopenBackoffs{
     std::chrono::milliseconds(500), std::chrono::milliseconds(1000),
     std::chrono::milliseconds(2000), std::chrono::milliseconds(5000)};
 
+// How long one reopen attempt waits for the new session's first frame before
+// it counts as failed and closes that session. A camera may need several
+// seconds after each stream start for its first frame; a shorter wait closed
+// sessions that were about to deliver, and every next attempt started the
+// stream and the wait anew. Since a control call on the device joins a
+// running attempt, it may wait up to this long plus the session start.
+inline constexpr auto kCameraReopenFirstFrameTimeout = std::chrono::seconds(15);
+
 // A pending reopen of one camera device (after a stall, a runtime error or a
 // disconnect).
 struct CameraReopenJob {
@@ -107,7 +115,9 @@ struct CameraControlHold {
 // - A failed attempt always leaves its job with the next backoff, so a camera
 //   under recovery is never left without a pending job.
 // - While a device has a job or a control call opens it, an open of it is
-//   pending: the program loop's stall watch does not count it.
+//   pending: the program loop's stall watch does not count it. An attempt
+//   waits up to kCameraReopenFirstFrameTimeout for its first frame, so the
+//   next attempt never restarts a session that is still starting.
 class CameraReopenJobs {
  public:
   using Clock = std::chrono::steady_clock;
