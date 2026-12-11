@@ -43,6 +43,16 @@ While a connection waits, one event per attempt carries the new
 After `bridge_auth_ok` the bridge publishes `connections_status_snapshot`
 with the other resync snapshots (`{ reason, snapshot, at }`).
 
+## In `get_status`
+
+`get_status.data.connections_status` carries the same payload as the event
+(`{ connections, at }`) as it is in memory (no disk read); `at` lets a reader
+tell which of a poll answer and an event is newer. The web app polls `get_status` every few seconds for its bridge link, so
+the connection state is right there within one poll even when a
+`connections_status` event did not arrive. The bridge reads what the
+connections keep on disk once at its start, so the target of a connection that
+is off is there from the first poll on.
+
 ## Commands
 
 | Command | Payload | Answer |

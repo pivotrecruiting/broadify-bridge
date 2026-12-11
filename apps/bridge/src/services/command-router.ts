@@ -148,6 +148,12 @@ export class CommandRouter {
               outputCapabilities: {
                 decklink: process.platform === "darwin",
               },
+              // The connection list (ADR-0014) rides on the status the web app
+              // polls anyway: it is right there within one poll even when a
+              // `connections_status` event did not arrive.
+              // Same payload as the event, with its time: a reader can tell
+              // which of a poll answer and an event is newer.
+              connections_status: connectionRegistry.getStatus(),
               engine: {
                 configured: !!runtimeConfigData?.engine,
                 status: engineState.status,

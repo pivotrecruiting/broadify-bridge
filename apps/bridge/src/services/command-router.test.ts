@@ -19,8 +19,10 @@ jest.mock("./engine/engine-connection-store.js", () => ({
 
 const mockConnectionsLoadStatus = jest.fn();
 const mockConnectionsSetDesired = jest.fn();
+const mockConnectionsGetStatus = jest.fn(() => ({ connections: [] as unknown[], at: 0 }));
 jest.mock("./connections/bridge-connections.js", () => ({
   connectionRegistry: {
+    getStatus: () => mockConnectionsGetStatus(),
     loadStatus: (...args: unknown[]) => mockConnectionsLoadStatus(...args),
     setDesired: (...args: unknown[]) => mockConnectionsSetDesired(...args),
   },
@@ -424,6 +426,18 @@ describe("command-router", () => {
           connections: { state_model: 1, connects_on_start: ["engine"] },
         }),
       });
+    });
+
+    it("get_status carries the connection list as it is in memory", async () => {
+      const connections = [{ id: "engine", kind: "engine", desired: true, phase: "waiting" }];
+      mockConnectionsGetStatus.mockReturnValueOnce({ connections, at: 7 });
+
+      const result = await commandRouter.handleCommand("get_status", {});
+
+      expect(result.data).toMatchObject({
+        connections_status: { connections, at: 7 },
+      });
+      expect(mockConnectionsLoadStatus).not.toHaveBeenCalled();
     });
 
     it("connections_get returns the connection list after it was loaded", async () => {

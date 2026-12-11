@@ -91,6 +91,13 @@ const mockEngineConnect = jest.fn().mockResolvedValue(undefined);
 const mockEngineDisconnect = jest.fn().mockResolvedValue(undefined);
 const mockEngineGetStatus = jest.fn().mockReturnValue("disconnected");
 const mockEngineStartPersistedAutoConnect = jest.fn();
+const mockConnectionsLoadStatus = jest.fn().mockResolvedValue({ connections: [], at: 0 });
+jest.mock("./services/connections/bridge-connections.js", () => ({
+  connectionRegistry: {
+    loadStatus: (...args: unknown[]) => mockConnectionsLoadStatus(...args),
+    getStatus: () => ({ connections: [], at: 0 }),
+  },
+}));
 const mockEngineBeginShutdown = jest.fn();
 jest.mock("./services/engine-adapter.js", () => ({
   engineAdapter: {
@@ -557,6 +564,16 @@ describe("server", () => {
       await startServer(server, config);
 
       expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("loads what the connections keep on disk at its start", async () => {
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+
+      await startServer(server, config);
+
+      expect(mockConnectionsLoadStatus).toHaveBeenCalledTimes(1);
     });
 
     it("restores the engine although the relay is not connected", async () => {

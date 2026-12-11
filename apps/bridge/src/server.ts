@@ -18,6 +18,7 @@ import { initializeModules } from "./modules/index.js";
 import { RelayClient } from "./services/relay-client.js";
 import { deviceCache } from "./services/device-cache.js";
 import { engineAdapter } from "./services/engine-adapter.js";
+import { connectionRegistry } from "./services/connections/bridge-connections.js";
 import {
   resolveUserDataDir,
   setBridgeContext,
@@ -256,6 +257,10 @@ export async function startServer(
     // quiet: its attempts change the connection state and publish no error.
     // An engine the operator disconnected is not restored.
     engineAdapter.startPersistedAutoConnect();
+    // Bring what the connections keep on disk into memory once, so the
+    // connection list in `get_status` shows the target of a connection that
+    // is off from the first poll on.
+    void connectionRegistry.loadStatus();
     server.log.info(
       `Bridge server listening on http://${config.host}:${config.port}`
     );
