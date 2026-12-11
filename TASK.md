@@ -130,10 +130,63 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
     program at once with a late first frame, no `switch_pending`, no timeout event; both fail before.
 17. `npm run lint`, `npm run build:bridge`, `npm run test:jest`, `npm run test:release-contracts`, helper ctest pass.
 
+## Plan, round 3 (verification findings on the round-2 fixes)
+17. A warm switch's deadline is the end of the awaited session's grace, never before the call's own 4 s
+    (`warmSwitchDeadline`): a frame within the call's wait always moves the program. macOS and the test camera.
+18. macOS gives a pending switch up once its deadline has passed without a frame (`warmSwitchExpired`), in every read of
+    it (`pendingProgramCameraIndex`, `openCameraStatus` each loop tick, an explicit choice), with
+    `camera_first_frame_timeout`; a select of that camera then opens it again (the test camera already did this).
+19. A cancel of a pending switch (an auto-director cut) wakes the control call that waits for it; that call answers ok
+    without a sticky error. A stop during the wait says so, without a sticky error. `openProgramCamera` records the plan
+    only for the camera on air; when another choice holds the program, the plan of the camera on air stays.
+20. The auto-director hears the program camera always, any other camera only with a picture and not while a pending
+    switch waits for it (`cameraHeardByAutoDirector`); macOS and the test camera (scripted `audioLevel`).
+21. `keyer.configure` compares against the taller of the program plan and the waiting plan
+    (`plannedCameraHeightLocked`): keying on during a switch to a 4K camera re-plans the set at 1080p, which ends the
+    switch.
+22. `camera.start` of the camera on air that opens nothing no longer ends a pending switch; `camera.select` of it still
+    does (corrects round-2 plan 13 for `camera.start`).
+23. Not fixed, documented as limits: a camera whose switch ends without any frame stays a standby and is reopened with
+    backoff; whole-set calls (also `keyer.configure`) and status polls wait for a reopen's first frame; one reopen worker
+    commits a delivered session only when it is free.
+
+## Acceptance criteria, round 3
+18. `camera_warm_switch_test`: the deadline rule, the expiry rule and the director rule; each fails with the old rule.
+19. `camera_synthetic_test`: a standby chosen 1 s before the end of its grace takes the program on a frame 2 s later; a
+    switch without a frame ends 4 s after the choice (fails with the grace end as deadline); a pending camera and a
+    standby without a frame are not heard by the director (fails when every committed camera is heard).
+20. `control_server_test`: after the deadline without a frame a select opens the camera again (pin on the test camera);
+    a director cut right after the start of an awaited camera answers ok and keeps the 1080p plan (fails before);
+    keying on during a switch to a 4K camera reopens it at 1080p, ends the switch, and no camera above 1080 lines comes
+    on air keyed (fails before); `camera.start` of the camera on air leaves the switch and the slow camera's frame
+    moves the program, `camera.select` of it ends it (fails before).
+21. `frame_pipeline_loop_test`: with the director on, a loud slow camera chosen while a quiet one is on air takes the
+    program with its first frame, without a cut or a cancel (fails when every committed camera is heard).
+22. `npm run lint` and the helper ctest pass; TypeScript unchanged in round 3.
+
 ## Review
-- Round: 2/3
-- Verdict: round 2 findings fixed (1 must_fix, 1 should_fix, 2 nits).
+- Round: 3/3
+- Verdict: round 3 findings handled: 4 should_fix fixed, 4 of 6 nits fixed, 2 nits documented as limits (reasons
+  below). No round 4; open points go to the human.
 - Must-fix (open): none known.
+- Fixed in round 3:
+  - should_fix keying during a pending switch to a 4K camera brought it on air keyed in 4K (plan 21).
+  - should_fix a macOS pending switch did not end at its deadline without a frame (plan 18).
+  - should_fix the auto-director could cut to the awaited camera before its picture (plan 20).
+  - should_fix `camera.start` of the camera on air (other clients' connection flows) cancelled the operator's switch
+    (plan 22). This reverses part of round-2 plan 13: the round-2 finding asked that choosing the camera on air ends
+    the switch; that stays for `camera.select`, the operator's back-out.
+  - nit a select late in a standby's grace failed with "delivered no frame" on a frame within its 4 s (plan 17).
+  - nit and nit (same cause) a director cut during the call's wait gave a false failure and a sticky error; a cut right
+    after the start recorded the awaited camera's plan for the camera on air (plan 19).
+- Documented, not fixed (plan 23):
+  - nit a never-delivering camera stays a standby after its switch ends and is reopened with backoff without end.
+    Closing it when the switch is given up needs a blocking `stopRunning` off the program loop and the frame queue;
+    not cheap. Same as any open-set standby that never delivers.
+  - nit whole-set calls wait for a reopen's 15 s first-frame wait (`keyer.configure` can pass its 15 s timeout with a
+    4K camera under reopen). A fix needs a re-plan that takes over a starting reopen session; not cheap.
+  - nit one reopen worker commits a delivered session only between its own opens. A fix needs an attempt per thread or
+    a commit from the frame handler with deferred closes; macOS-only, untestable here, not cheap.
 - Fixed in round 2:
   - must_fix a pending switch survived the choice of the camera on air (plan 13).
   - should_fix the grace of a session whose start never returns had no end (plan 14).
@@ -158,9 +211,14 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
   - A real stall within the grace is reported after it (16.5 s, up to 8 s later after a late first frame).
   - Every macOS open still starts the stream more than once (`verifyAppliedCaptureFormat`); not changed here.
   - `CloseAndOpen` of a standby whose device then fails to open loses that standby, as before.
+  - A pending switch to a camera planned in 4K ends when keying is turned on (the re-plan); the operator chooses that
+    camera again for it to come on air at 1080p.
+  - The pending switch's macOS expiry runs on the next read (each loop tick at the latest), not on a timer.
 - Handoff to human (if any): device test of the slowly starting camera on macOS (open, standby, warm switch to
-  it, backing out of that switch by choosing the camera on air, reopen after another app reconfigured it, a second
-  camera's reopen while the slow one waits), only after the owner's go.
+  it, backing out of that switch by `camera.select` of the camera on air, a second client connecting during the
+  switch, the auto-director beside it, keying on during a switch to a 4K camera, a camera that never delivers with
+  stall recovery off, reopen after another app reconfigured it, a second camera's reopen while the slow one waits),
+  only after the owner's go. Decide on the three documented limits (plan 23).
 
 ## Verification
 - [x] Tests pass: helper ctest 84 of 84 via `npm run test:meeting-helper-native` (126.4 s;
@@ -184,4 +242,18 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
       switch for the program's own index); `frame_pipeline_stall_test` failed with the unbounded rule (pure rule and
       "stalled 36.5 s after its open"); `frame_pipeline_loop_test` failed without the loop's settle;
       `meeting-helper-manager.test.ts` failed without the forwarded event.
+- [x] Round 3: helper ctest 84 of 84 (`ctest --test-dir apps/bridge/native/meeting-helper/build
+      --output-on-failure` after a fresh configure with `-DBROADIFY_ENABLE_MODNET=OFF` and build, 133.8 s;
+      `frame_pipeline_loop_test` 55.6 s, `meeting_recorder_writer_test` passed first time); `npm run lint` (exit 0);
+      `npm run test:release-contracts` 143 of 143. No TypeScript changed in round 3, so `build:bridge` and
+      `test:jest` were not run again (round-2 results above).
+- [x] Round 3, before the fixes (production file reverted or rule swapped back, test rebuilt):
+      `camera_warm_switch_test` failed with the grace end as deadline, with a switch that never expires and with a
+      director that hears every committed camera; `camera_synthetic_test` failed with the grace end as deadline
+      ("activeCameraIndex() == 0 && pendingProgramCameraIndex() == 1") and with the old hearing rule;
+      `control_server_test` failed on the previous `control_server.cpp` ("a cut beside a warm switch recorded the
+      plan of the awaited camera for the camera on air"; "keying turned on during a switch to a 4K camera let that
+      camera on air keyed in 4K"; "a camera.start of the camera on air ended the pending switch");
+      `frame_pipeline_loop_test` failed with the old hearing rule ("auto-director: it cut to a camera without a
+      picture"). The expiry pin in `control_server_test` passes before too (the test camera had the rule).
 - [ ] Device test: none. `camera_avfoundation.mm` is only built; nothing ran against a camera.
