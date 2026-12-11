@@ -335,6 +335,54 @@ int main() {
     CHECK(error.empty());
   }
 
+  // A standby chosen in the last second of its grace: the switch waits at
+  // least the 4 s of the control call (warmSwitchDeadline), so the first
+  // frame 2 s after the choice, 1 s after the end of the grace, still moves
+  // the program (on macOS within the call's wait). Without a frame the
+  // switch ends 4 s after the choice.
+  {
+    std::atomic<int64_t> lateMs{300'000};
+    SyntheticCameraDevice lateStandby = device("late-standby", 80);
+    lateStandby.firstFrameDelay = milliseconds(16'000);
+    SyntheticCameraSource lateCamera({device("on-air", 30), lateStandby}, [&lateMs] {
+      return steady_clock::time_point{} + milliseconds(lateMs.load());
+    });
+    const auto eventsOf = [](uint64_t since, const std::string &type) {
+      int count = 0;
+      for (const auto &event : broadify::helper::recentHelperEvents(since)) {
+        count += contains(event.line, "\"type\":\"" + type + "\"") ? 1 : 0;
+      }
+      return count;
+    };
+    CHECK(lateCamera.startSet({0, 1}, 64, 36, 30));
+    CHECK(lateCamera.activeCameraIndex() == 0);
+    lateMs += 14'000;
+    uint64_t since = broadify::helper::latestHelperEventSeq();
+    CHECK(lateCamera.start(1, 64, 36, 30));
+    CHECK(lateCamera.activeCameraIndex() == 0 && lateCamera.pendingProgramCameraIndex() == 1);
+    CHECK(lateCamera.counters().opens.at("late-standby") == 1);
+    lateMs += 1'500;
+    CHECK(lateCamera.activeCameraIndex() == 0 && lateCamera.pendingProgramCameraIndex() == 1);
+    lateMs += 500;
+    CHECK(lateCamera.activeCameraIndex() == 1 && lateCamera.pendingProgramCameraIndex() == -1);
+    CHECK(eventsOf(since, "camera_first_frame_timeout") == 0);
+    CHECK(eventsOf(since, "camera_program_switched") == 1);
+
+    CHECK(lateCamera.updateDevice("late-standby", [](SyntheticCameraDevice &script) {
+      script.firstFrameDelay = milliseconds(30'000);
+    }));
+    CHECK(lateCamera.startSet({0}, 64, 36, 30));
+    CHECK(lateCamera.startSet({0, 1}, 64, 36, 30));
+    lateMs += 14'000;
+    since = broadify::helper::latestHelperEventSeq();
+    CHECK(lateCamera.start(1, 64, 36, 30));
+    lateMs += 3'900;
+    CHECK(lateCamera.pendingProgramCameraIndex() == 1);
+    lateMs += 200;
+    CHECK(lateCamera.activeCameraIndex() == 0 && lateCamera.pendingProgramCameraIndex() == -1);
+    CHECK(eventsOf(since, "camera_first_frame_timeout") == 1);
+  }
+
   // Every explicit program choice ends a pending switch, once, with
   // camera_program_switch_cancelled: the program stays where the choice put
   // it, and the awaited camera's frame no longer moves it. The choice of

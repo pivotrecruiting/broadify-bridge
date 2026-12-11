@@ -651,7 +651,8 @@ void SyntheticCameraSource::awaitProgramLocked(int cameraIndex, const Stream &st
   pending.stableKey = stream.stableKey;
   pending.sessionId = stream.sessionId;
   pending.framesBefore = stream.frames;
-  pending.until = cameraStartupGraceEnd(stream.openedAt, stream.firstFrameAt);
+  pending.until =
+      warmSwitchDeadline(cameraStartupGraceEnd(stream.openedAt, stream.firstFrameAt), now());
   pendingProgram_ = pending;
   emitCameraSessionEvent("camera_program_switch_pending", cameraIndex, "first_frame");
 }

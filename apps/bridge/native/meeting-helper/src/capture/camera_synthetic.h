@@ -79,10 +79,11 @@ struct SyntheticCameraCounters {
 // open), as on macOS. The warm switch without its wait: a device whose first
 // frame comes within kWarmStartFirstFrameTimeout takes the program at once;
 // a later one stays open as a standby and takes the program on its first
-// frame while its startup grace runs (a pending switch, settled whenever the
-// camera is read), and so does an open standby that is still starting. Every
-// explicit program choice ends a pending switch (a start, a set, a select, a
-// program select, a stop, cancelPendingProgramSwitch). It emits the macOS
+// frame by the switch's deadline (warmSwitchDeadline: the end of its startup
+// grace, not before the 4 s of the call; a pending switch, settled whenever
+// the camera is read), and so does an open standby that is still starting.
+// Every explicit program choice ends a pending switch (a start, a set, a
+// select, a program select, a stop, cancelPendingProgramSwitch). It emits the macOS
 // events of the pending switch (camera_program_switch_pending,
 // camera_program_switched, camera_first_frame_timeout,
 // camera_program_switch_cancelled).
@@ -174,8 +175,8 @@ class SyntheticCameraSource : public CameraSource {
 
   // A warm switch that waits for a frame of one session: the program moves
   // to `cameraIndex` with the session's next frame after it had
-  // `framesBefore`, if that frame comes by `until` (the end of its startup
-  // grace when the switch was asked for).
+  // `framesBefore`, if that frame comes by `until` (warmSwitchDeadline as of
+  // the moment the switch was asked for).
   struct PendingProgram {
     int cameraIndex = -1;
     std::string stableKey;

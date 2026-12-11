@@ -986,8 +986,8 @@ class AvFoundationCameraSource final : public CameraSource {
       }
       if (pendingProgramToken_ == streamToken) {
         // The frame a pending warm switch waits for: it moves the program
-        // while the session's startup grace runs; a later one gives the
-        // switch up and the program stays.
+        // by the switch's deadline (warmSwitchDeadline); a later one gives
+        // the switch up and the program stays.
         pendingProgramToken_ = 0;
         const auto committed = streams_.find(stream.cameraIndex);
         switched = running_ && committed != streams_.end() &&
@@ -1605,7 +1605,7 @@ class AvFoundationCameraSource final : public CameraSource {
   // Moves the program to `stream`, an open (committed) standby, on its next
   // frame: the frame handler moves the pointer (handleSampleBuffer). Waits
   // kWarmStartFirstFrameTimeout for that frame; without it the switch stays
-  // pending while the session's startup grace runs, and the call answers
+  // pending until its deadline (warmSwitchDeadline), and the call answers
   // true (state: switch pending). False when the session or the source went
   // away meanwhile.
   bool awaitProgramSwitch(const CameraInfo &camera,
@@ -1621,8 +1621,10 @@ class AvFoundationCameraSource final : public CameraSource {
       const uint64_t token = stream->token;
       pendingProgramToken_ = token;
       const auto now = std::chrono::steady_clock::now();
-      pendingProgramUntil_ =
-          cameraStartupGraceEnd(graceStartLocked(*stream, now), stream->firstFrameAt);
+      // Never before this call's own wait ends: a frame within it always
+      // moves the program, also for a standby late in its grace.
+      pendingProgramUntil_ = warmSwitchDeadline(
+          cameraStartupGraceEnd(graceStartLocked(*stream, now), stream->firstFrameAt), now);
       frameCv_.wait_for(lock, kWarmStartFirstFrameTimeout, [&] {
         return pendingProgramToken_ != token || sessionGeneration_ != generation;
       });
@@ -2183,7 +2185,8 @@ class AvFoundationCameraSource final : public CameraSource {
   std::condition_variable frameCv_;
   // A pending warm switch (camera_warm_switch.h): the program moves to the
   // session with this token on its next frame, if that comes by
-  // pendingProgramUntil_ (the end of its startup grace); 0: none. Every
+  // pendingProgramUntil_ (warmSwitchDeadline: the end of its startup grace,
+  // not before the control call's wait ends); 0: none. Every
   // explicit program choice ends it (camera_program_switch_cancelled): a
   // start, a set, a re-plan, a select, a program select, a stop,
   // cancelPendingProgramSwitch.

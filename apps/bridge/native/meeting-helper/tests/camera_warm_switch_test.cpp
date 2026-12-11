@@ -1,9 +1,12 @@
 #include "capture/camera_warm_switch.h"
 
+#include <chrono>
 #include <iostream>
 
 using broadify::meeting::decideWarmStart;
 using broadify::meeting::kWarmFrameMaxAgeNs;
+using broadify::meeting::kWarmStartFirstFrameTimeout;
+using broadify::meeting::warmSwitchDeadline;
 using broadify::meeting::WarmStartAction;
 using broadify::meeting::WarmStartTarget;
 
@@ -92,6 +95,23 @@ int main() {
     program.starting = true;
     ok &= expect(decideWarmStart(true, program, kNow) == WarmStartAction::CloseAndOpen,
                  "a stale program camera is closed and opened, starting or not");
+  }
+
+  // The deadline of a pending switch: the end of the awaited session's
+  // grace, but never before the 4 s the control call waits, so a frame
+  // within that wait moves the program also for a standby chosen in the last
+  // seconds of its grace.
+  {
+    using std::chrono::seconds;
+    const auto askedAt = std::chrono::steady_clock::time_point{} + seconds(100);
+    ok &= expect(warmSwitchDeadline(askedAt + seconds(1), askedAt) ==
+                     askedAt + kWarmStartFirstFrameTimeout,
+                 "a switch asked for 1 s before the end of the grace waits the call's 4 s");
+    ok &= expect(warmSwitchDeadline(askedAt - seconds(3), askedAt) ==
+                     askedAt + kWarmStartFirstFrameTimeout,
+                 "a switch asked for after the grace still waits the call's 4 s");
+    ok &= expect(warmSwitchDeadline(askedAt + seconds(10), askedAt) == askedAt + seconds(10),
+                 "a switch asked for early in the grace waits to its end");
   }
 
   // Boundary: a frame exactly at the age limit is stale; one tick younger is fresh.
