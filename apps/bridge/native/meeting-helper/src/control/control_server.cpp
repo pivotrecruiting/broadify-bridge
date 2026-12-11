@@ -348,6 +348,9 @@ void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &pla
   std::lock_guard<std::mutex> lock(state.mutex);
   state.programCameraPlanned = true;
   state.programCameraPlan = plan;
+  // A plan recorded for the program replaces the one a pending switch
+  // waited with (the backend ended that switch).
+  state.pendingProgramCameraPlan.reset();
   if (opened) {
     state.programCameraOpenedAt = std::chrono::steady_clock::now();
   }
@@ -384,6 +387,18 @@ void rememberCameraPlanReasons(MeetingState &state, const Options &options,
   }
   std::lock_guard<std::mutex> lock(state.mutex);
   state.cameraPlanReasonByIndex = std::move(reasons);
+}
+
+// The tallest capture plan on air or about to come on air: the program plan
+// and the plan a pending warm switch waits with (the awaited camera's first
+// frame brings it on air). 0 before the first plan. Caller holds
+// state.mutex.
+uint32_t plannedCameraHeightLocked(const MeetingState &state) {
+  uint32_t height = state.programCameraPlanned ? state.programCameraPlan.height : 0u;
+  if (state.pendingProgramCameraPlan) {
+    height = std::max(height, state.pendingProgramCameraPlan->plan.height);
+  }
+  return height;
 }
 
 // Whether the program camera was opened with another size than `plan` asks
@@ -446,11 +461,30 @@ bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
 // On macOS the backend keeps the running program camera on air until the new
 // one delivers (warm switch); a failed switch therefore leaves the previous
 // camera running, and the state follows the backend instead of declaring the
-// camera stopped.
+// camera stopped. A camera that has not delivered within the switch's wait
+// stays open and the switch is pending (`switch_pending` in the answer): the
+// program moves to it on its first frame (camera_warm_switch.h). The camera on
+// air keeps the program plan and open time until then; the new camera's plan
+// waits beside it (MeetingState::pendingProgramCameraPlan).
 struct ProgramCameraStart {
   bool started = false;
+  bool switchPending = false;
   std::string errorResponse;
 };
+
+// `,"switch_pending":true` for an answer whose switch is pending, else
+// nothing (the answers without a pending switch stay as they were).
+std::string switchPendingField(bool pending) {
+  return pending ? ",\"switch_pending\":true" : "";
+}
+
+// The operator chose the camera on air: a pending switch to another camera
+// ends, and the plan it waited with goes with it.
+void cancelPendingProgramSwitch(CameraSource &camera, MeetingState &state) {
+  camera.cancelPendingProgramSwitch();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.pendingProgramCameraPlan.reset();
+}
 
 ProgramCameraStart openProgramCamera(const std::string &id, const char *failureCode,
                                      MeetingState &state, CameraSource &camera,
@@ -462,8 +496,23 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   // with 4K at the program rate where the host allows it.
   const CameraCapturePlan plan = planProgramCamera(state, options, cameras, cameraIndex);
   const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
-  if (started) {
+  // The pending camera first, then the program (as the loop settles them),
+  // so a switch made between the two reads still counts as made.
+  const bool switchPending = started && camera.pendingProgramCameraIndex() == cameraIndex;
+  const bool onAir = started && !switchPending && camera.activeCameraIndex() == cameraIndex;
+  if (switchPending) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pendingProgramCameraPlan = MeetingState::PendingProgramCameraPlan{cameraIndex, plan};
+  } else if (onAir) {
     rememberProgramCameraPlan(state, plan);
+  } else if (started) {
+    // Opened, but an explicit choice beside this call (an auto-director cut
+    // of the program loop) ended the switch and holds the program: the plan
+    // of the camera on air stays, and no switch waits any more.
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pendingProgramCameraPlan.reset();
+  }
+  if (started) {
     rememberCameraPlanReasons(state, options, cameras, camera.activeCameraSet());
     refreshCameraRotationIndex(state, cameras);
   }
@@ -475,6 +524,7 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   }
   ProgramCameraStart result;
   result.started = started;
+  result.switchPending = switchPending;
   if (!started) {
     const std::string permissionStatus = camera.cameraPermissionStatus();
     const std::string code = permissionStatus == "denied" || permissionStatus == "restricted"
@@ -981,8 +1031,19 @@ std::string handleRpc(const std::string &line,
     // (ADR-0012), so a closed one is opened on demand - warm on macOS (the
     // running camera stays on air until the new one delivers its first frame).
     if (activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
+      // The camera on air is the operator's choice: a pending switch to
+      // another camera ends, its first frame no longer moves the program.
+      cancelPendingProgramSwitch(camera, state);
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) +
                                 ",\"selection_source\":\"native_helper\",\"opened\":false}");
+    }
+    // The camera a pending switch already waits for: it is open and takes
+    // the program on its next frame; opening it again would restart it.
+    if (camera.pendingProgramCameraIndex() == cameraIndex) {
+      return okResponse(id, "{\"ok\":true,\"camera_index\":" +
+                                std::to_string(camera.activeCameraIndex()) +
+                                ",\"selection_source\":\"native_helper\",\"opened\":false" +
+                                switchPendingField(true) + "}");
     }
     const ProgramCameraStart opened = openProgramCamera(
         id, "camera_select_failed", state, camera, options, listed.get(), cameraIndex);
@@ -990,7 +1051,8 @@ std::string handleRpc(const std::string &line,
       return opened.errorResponse;
     }
     return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) +
-                              ",\"selection_source\":\"native_helper\",\"opened\":true}");
+                              ",\"selection_source\":\"native_helper\",\"opened\":true" +
+                              switchPendingField(opened.switchPending) + "}");
   }
 
   if (method == "camera.start") {
@@ -1023,20 +1085,28 @@ std::string handleRpc(const std::string &line,
     }
     // A stalled program camera (the program loop's flag, set until it
     // delivers a frame again) is opened again: camera.start is the restart.
-    // A camera opened less than one stall window ago is not judged yet: a
-    // restart answers before the new session's first frame, and a repeated
-    // camera.start (other clients' connection flows) must not restart it.
+    // Not while its session is starting: a restart answers before the new
+    // session's first frame, the flag of a stall before that session stays
+    // until a frame comes, and a repeated camera.start (other clients'
+    // connection flows) must not restart the session it waits for. Starting
+    // means within one stall window of a control call's open (before the
+    // loop has seen the new session) and, where the backend reports its
+    // sessions (macOS), while the loop reports the session's startup grace,
+    // also for a session a reopen opened.
     bool cameraStalled = false;
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       const auto openedFor = std::chrono::steady_clock::now() - state.programCameraOpenedAt;
-      cameraStalled = state.cameraStalled && openedFor >= kCameraStallWindow;
+      cameraStalled = state.cameraStalled && !state.programCameraStarting &&
+                      openedFor >= kCameraStallWindow;
     }
     if (!cameraStalled && activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
       // Same camera again: no reopen (connection flows of other clients
       // start it repeatedly), and no enumeration for the plan either.
       // `recapture` (e.g. "Restart camera" after keying was turned off) opens
-      // it again when the plan asks for another size.
+      // it again when the plan asks for another size. Like camera.select of
+      // it, the choice ends a pending switch to another camera.
+      cancelPendingProgramSwitch(camera, state);
       if (extractBoolField(line, "recapture", false)) {
         const CameraCapturePlan plan =
             planProgramCamera(state, options, listed.get(), cameraIndex);
@@ -1055,12 +1125,20 @@ std::string handleRpc(const std::string &line,
       state.activeCameraIndex = cameraIndex;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
+    // The camera a pending switch already waits for (camera.select opened
+    // it): it takes the program on its next frame; no second open.
+    if (camera.pendingProgramCameraIndex() == cameraIndex) {
+      return okResponse(id, "{\"ok\":true,\"camera_index\":" +
+                                std::to_string(camera.activeCameraIndex()) +
+                                ",\"backend\":\"native\",\"reopened\":false" +
+                                switchPendingField(true) + "}");
+    }
     const ProgramCameraStart opened = openProgramCamera(
         id, "camera_start_failed", state, camera, options, listed.get(), cameraIndex);
     if (!opened.started) {
       return opened.errorResponse;
     }
-    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
+    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true" + switchPendingField(opened.switchPending) + "}");
   }
 
   // The machine woke or was unlocked (the desktop app's power hook). No
@@ -1486,14 +1564,17 @@ std::string handleRpc(const std::string &line,
     // in 4K (portrait from an upright 4K camera) first opens the camera
     // again at the plan's 1080p, then turns keying on. The picture stands
     // still for the reopen; a running recording repeats the last frame.
+    // The same holds while a pending warm switch waits for a camera planned
+    // in 4K: its first frame would bring that plan on air keyed. The re-plan
+    // opens it at 1080p too and, like every re-plan, ends the switch
+    // (camera_program_switch_cancelled); the camera on air stays.
     bool cameraReopened = false;
     bool cameraAboveKeyerSize = false;
     {
       // Only a camera opened above 1080 lines can need it; this keeps the
       // device enumeration off every other (idempotent) keyer patch.
       std::lock_guard<std::mutex> lock(state.mutex);
-      cameraAboveKeyerSize = state.programCameraPlanned &&
-                             state.programCameraPlan.height > 1080u;
+      cameraAboveKeyerSize = plannedCameraHeightLocked(state) > 1080u;
     }
     if (cameraAboveKeyerSize && hasField(line, "enabled") &&
         extractBoolField(line, "enabled", false) && camera.isRunning()) {
@@ -1502,8 +1583,7 @@ std::string handleRpc(const std::string &line,
       bool lowers = false;
       {
         std::lock_guard<std::mutex> lock(state.mutex);
-        lowers = state.programCameraPlanned &&
-                 keyedPlan.height < state.programCameraPlan.height;
+        lowers = keyedPlan.height < plannedCameraHeightLocked(state);
       }
       if (lowers) {
         CameraCapturePlan runningPlan;

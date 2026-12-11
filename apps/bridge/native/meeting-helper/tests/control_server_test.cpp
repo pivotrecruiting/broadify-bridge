@@ -110,6 +110,25 @@ void setDelivering(SyntheticCameraSource &camera, const std::string &stableKey,
   }
 }
 
+// The test camera with an auto-director cut to `cutTo` right after a start
+// returns: the program loop cuts beside a control call (macOS: while the
+// call waits for its frame, or between its return and the control server's
+// next read). One cut, then `cutTo` is -1 again.
+class CutAfterStartCamera : public SyntheticCameraSource {
+ public:
+  using SyntheticCameraSource::SyntheticCameraSource;
+  std::atomic<int> cutTo{-1};
+
+  bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
+    const bool started = SyntheticCameraSource::start(cameraIndex, width, height, fps);
+    const int target = cutTo.exchange(-1);
+    if (started && target >= 0) {
+      (void)setProgramCamera(target);
+    }
+    return started;
+  }
+};
+
 // handleRpc on a state of its own with the given test camera, no socket.
 class DirectRpc {
  public:
@@ -437,34 +456,50 @@ int main() {
     stopServer();
     fail("camera.select of the running program camera opened it again");
   }
-  // A failed warm switch (the new camera never delivers) keeps the program
-  // on the camera that was on air: no camera_running:false, no -1 pointer.
+  // A warm switch to a camera that has not delivered keeps the program on
+  // the camera that was on air: no camera_running:false, no -1 pointer. The
+  // new camera stays open and the switch is pending (the answer says so); a
+  // second select or start of it opens nothing, and its first frame moves
+  // the program.
   setDelivering(camera, "camera-c-key", false);
-  const std::string failedSwitch =
+  const int opensOfCBefore = sessions(camera.counters().opens, "camera-c-key");
+  const std::string pendingSwitch =
       rpc("{\"id\":\"4a3\",\"method\":\"camera.start\","
                           "\"camera_index\":2}");
-  if (!contains(failedSwitch, "camera_start_failed") ||
-      !contains(failedSwitch, "delivered no frame")) {
+  if (!contains(pendingSwitch, "\"ok\":true") ||
+      !contains(pendingSwitch, "\"camera_index\":1") ||
+      !contains(pendingSwitch, "\"switch_pending\":true")) {
     stopServer();
-    fail("failed warm switch did not answer camera_start_failed with the reason");
+    fail("a warm switch to a camera without a frame did not answer a pending switch");
   }
   {
-    const std::string afterFailure = rpc("{\"id\":\"4a4\",\"method\":\"state.get\"}");
-    if (!contains(afterFailure, "\"camera_running\":true") ||
-        !contains(afterFailure, "\"active_camera_index\":1") ||
-        !contains(afterFailure, "\"active_camera_stable_key\":\"camera-b-key\"")) {
+    const std::string pendingState = rpc("{\"id\":\"4a4\",\"method\":\"state.get\"}");
+    if (!contains(pendingState, "\"camera_running\":true") ||
+        !contains(pendingState, "\"active_camera_index\":1") ||
+        !contains(pendingState, "\"active_camera_stable_key\":\"camera-b-key\"")) {
       stopServer();
-      fail("failed warm switch marked the running camera as stopped");
+      fail("a pending warm switch marked the running camera as stopped or moved the program");
     }
   }
-  const std::string failedSelect =
+  const std::string pendingSelect =
       rpc("{\"id\":\"4a5\",\"method\":\"camera.select\","
                           "\"camera_index\":2}");
-  if (!contains(failedSelect, "camera_select_failed") || camera.activeCameraIndex() != 1) {
+  const std::string pendingStart =
+      rpc("{\"id\":\"4a6\",\"method\":\"camera.start\","
+                          "\"camera_index\":2}");
+  if (!contains(pendingSelect, "\"opened\":false") ||
+      !contains(pendingSelect, "\"switch_pending\":true") ||
+      !contains(pendingStart, "\"reopened\":false") ||
+      !contains(pendingStart, "\"switch_pending\":true") || camera.activeCameraIndex() != 1 ||
+      sessions(camera.counters().opens, "camera-c-key") != opensOfCBefore + 1) {
     stopServer();
-    fail("failed opening select did not answer camera_select_failed or moved the pointer");
+    fail("a select or start of the camera a switch waits for opened it again");
   }
   setDelivering(camera, "camera-c-key", true);
+  if (camera.activeCameraIndex() != 2) {
+    stopServer();
+    fail("the first frame of the camera a switch waits for did not move the program");
+  }
 
   // recording.start parses the codec of the recording format (ADR-0010). A
   // name this helper does not know is refused with the stable token before
@@ -1498,7 +1533,8 @@ int main() {
     }
     if (!contains(syntheticRpc(stall),
                   "{\"stable_key\":\"camera-b-key\",\"camera_index\":1,\"delivering\":false,"
-                  "\"open_delay_ms\":0,\"open_fails\":false,\"opens\":0,\"closes\":0}")) {
+                  "\"open_delay_ms\":0,\"open_fails\":false,\"first_frame_delay_ms\":0,"
+                  "\"startup_gap_ms\":0,\"opens\":0,\"closes\":0}")) {
       fail("camera.synthetic.fault did not stall camera B");
     }
     if (!contains(syntheticRpc("{\"id\":\"x3\",\"method\":\"camera.synthetic.fault\","
@@ -1748,7 +1784,8 @@ int main() {
   // camera.start restarts a stalled program camera (the program loop's
   // flag, kept until a frame comes). A camera.start right after that
   // restart, before the new session's first frame, does not restart it
-  // again; one stall window later it does.
+  // again, nor does one while the loop reports the session's startup grace;
+  // one stall window later, without the grace, it does.
   {
     SyntheticCameraSource stallCamera(twoCameras());
     DirectRpc rpc(stallCamera, landscapeOptions);
@@ -1773,6 +1810,21 @@ int main() {
         opensOfA() != opensBefore + 1) {
       std::cerr << restarted << "\n" << repeated << std::endl;
       fail("a camera.start right after the restart of a stalled camera restarted it again");
+    }
+    // While the loop reports the program session's startup grace (macOS; also
+    // a session a reopen opened, which stamps no control open), the flag of
+    // the stall before it does not restart it either.
+    stalledSince(std::chrono::milliseconds(20000));
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().programCameraStarting = true;
+    }
+    if (!contains(rpc(start), "\"reopened\":false") || opensOfA() != opensBefore + 1) {
+      fail("a camera.start restarted a stalled program camera in its startup grace");
+    }
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().programCameraStarting = false;
     }
     stalledSince(std::chrono::milliseconds(1500));
     if (!contains(rpc(start), "\"reopened\":true") || opensOfA() != opensBefore + 2) {
@@ -1818,6 +1870,305 @@ int main() {
       std::cerr << restarted << std::endl;
       fail("a camera.start of the stalled program camera right after an additive "
            "camera.open_set did not restart it");
+    }
+  }
+
+  // The operator backs out of a pending warm switch by choosing the camera
+  // still on air: camera.select or camera.start of it opens nothing and ends
+  // the switch (camera_program_switch_cancelled), so the slow camera's first
+  // frame later does not cut the program to it.
+  for (const char *backOut :
+       {"{\"id\":\"s24\",\"method\":\"camera.select\",\"stable_key\":\"camera-a-key\"}",
+        "{\"id\":\"s25\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}"}) {
+    std::atomic<int64_t> switchMs{3'000'000};
+    SyntheticCameraSource switchCamera(twoCameras(), [&switchMs] {
+      return std::chrono::steady_clock::time_point{} +
+             std::chrono::milliseconds(switchMs.load());
+    });
+    DirectRpc rpc(switchCamera, landscapeOptions);
+    (void)rpc("{\"id\":\"s26\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setDelivering(switchCamera, "camera-b-key", false);
+    const std::string pending =
+        rpc("{\"id\":\"s27\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}");
+    if (!contains(pending, "\"switch_pending\":true") ||
+        switchCamera.pendingProgramCameraIndex() != 1) {
+      std::cerr << pending << std::endl;
+      fail("a select of a camera without a frame did not leave a pending switch");
+    }
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    const auto startsBefore = switchCamera.counters().startCalls;
+    const std::string backedOut = rpc(backOut);
+    int cancelEvents = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      cancelEvents += contains(event.line, "\"type\":\"camera_program_switch_cancelled\"") ? 1 : 0;
+    }
+    if (!contains(backedOut, "\"ok\":true") || contains(backedOut, "switch_pending") ||
+        switchCamera.counters().startCalls != startsBefore ||
+        switchCamera.pendingProgramCameraIndex() != -1 || cancelEvents != 1) {
+      std::cerr << backOut << "\n" << backedOut << std::endl;
+      fail("choosing the camera on air did not end the pending switch");
+    }
+    switchMs += 1000;
+    setDelivering(switchCamera, "camera-b-key", true);
+    switchMs += 100;
+    const std::string after = rpc("{\"id\":\"s28\",\"method\":\"state.get\"}");
+    if (switchCamera.activeCameraIndex() != 0 ||
+        !contains(after, "\"active_camera_stable_key\":\"camera-a-key\"")) {
+      std::cerr << backOut << std::endl;
+      fail("the first frame of a camera the operator backed out of moved the program");
+    }
+  }
+
+  // A pending switch to a camera that never delivers ends at its deadline
+  // without a frame (camera_first_frame_timeout), also with nothing to
+  // reopen it (no program loop here, as with stall recovery off). Choosing
+  // the camera again then opens it again instead of answering
+  // switch_pending for good. Pinned on the test camera; the macOS backend
+  // follows the same rule (warmSwitchExpired) and is only built.
+  {
+    std::atomic<int64_t> expiryMs{3'500'000};
+    SyntheticCameraSource expiryCamera(twoCameras(), [&expiryMs] {
+      return std::chrono::steady_clock::time_point{} +
+             std::chrono::milliseconds(expiryMs.load());
+    });
+    DirectRpc rpc(expiryCamera, landscapeOptions);
+    const std::string selectB =
+        "{\"id\":\"s28a\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}";
+    (void)rpc("{\"id\":\"s28b\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setDelivering(expiryCamera, "camera-b-key", false);
+    if (!contains(rpc(selectB), "\"switch_pending\":true")) {
+      fail("a select of a camera without a frame did not leave a pending switch");
+    }
+    const int opensOfB = sessions(expiryCamera.counters().opens, "camera-b-key");
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    expiryMs += 16'000;
+    if (expiryCamera.pendingProgramCameraIndex() != -1) {
+      fail("a pending switch to a camera that never delivers outlived its deadline");
+    }
+    int timeouts = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      timeouts += contains(event.line, "\"type\":\"camera_first_frame_timeout\"") ? 1 : 0;
+    }
+    const std::string again = rpc(selectB);
+    if (timeouts != 1 || !contains(again, "\"opened\":true") ||
+        sessions(expiryCamera.counters().opens, "camera-b-key") != opensOfB + 1 ||
+        expiryCamera.activeCameraIndex() != 0) {
+      std::cerr << again << std::endl;
+      fail("a camera whose switch ended at its deadline was not opened again on the next select");
+    }
+  }
+
+  // A pending warm switch keeps the capture plan of the camera on air (and
+  // its open time): the reopen size, keying, rotation and recapture decide
+  // on it. The plan of the awaited camera becomes the program plan when
+  // that camera takes the program (the program loop settles it each tick),
+  // and goes when the switch is given up or cancelled. Here the plans
+  // differ: portrait program, camera A upright with 4K at the program rate
+  // (3840x2160), camera B without (1920x1080).
+  {
+    std::atomic<int64_t> planMs{4'000'000};
+    SyntheticCameraSource planCamera(
+        {testCamera("camera-a-key", "Camera A", std::vector<uint32_t>{30u}),
+         testCamera("camera-b-key", "Camera B")},
+        [&planMs] {
+          return std::chrono::steady_clock::time_point{} +
+                 std::chrono::milliseconds(planMs.load());
+        });
+    DirectRpc rpc(planCamera, uhdPortraitOptions);
+    const std::string selectA =
+        "{\"id\":\"s29\",\"method\":\"camera.select\",\"stable_key\":\"camera-a-key\"}";
+    const std::string selectB =
+        "{\"id\":\"s30\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}";
+    // What the program loop does on each tick.
+    const auto loopTick = [&rpc, &planCamera] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      const int pendingIndex = planCamera.pendingProgramCameraIndex();
+      broadify::meeting::settlePendingProgramCameraPlanLocked(
+          rpc.state(), planCamera.activeCameraIndex(), pendingIndex);
+    };
+    const auto planWidth = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraPlan.width;
+    };
+    const auto openedAt = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraOpenedAt;
+    };
+    const auto pendingPlan = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().pendingProgramCameraPlan.has_value();
+    };
+    (void)rpc("{\"id\":\"s31\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const auto openedAtA = openedAt();
+    if (planWidth() != 3840u) {
+      fail("the 4K camera was not planned at 3840x2160");
+    }
+    setDelivering(planCamera, "camera-b-key", false);
+    const std::string pending = rpc(selectB);
+    loopTick();
+    if (!contains(pending, "\"switch_pending\":true") || planWidth() != 3840u ||
+        openedAt() != openedAtA || !pendingPlan()) {
+      std::cerr << pending << std::endl;
+      fail("a pending warm switch took the plan or open time of the camera it waits for");
+    }
+    // Given up at the end of B's grace: the plan of A stays.
+    planMs += 16'000;
+    loopTick();
+    if (planCamera.pendingProgramCameraIndex() != -1 || planWidth() != 3840u || pendingPlan()) {
+      fail("a given-up warm switch left the plan of the camera it waited for");
+    }
+    // Cancelled by the choice of A: the plan of A stays, at once.
+    (void)rpc(selectB);
+    (void)rpc(selectA);
+    if (planCamera.pendingProgramCameraIndex() != -1 || planWidth() != 3840u || pendingPlan()) {
+      fail("a cancelled warm switch left the plan of the camera it waited for");
+    }
+    // Made: B's first frame moves the program, and its plan becomes the
+    // program plan.
+    if (!contains(rpc(selectB), "\"switch_pending\":true")) {
+      fail("the second select of B did not leave a pending switch");
+    }
+    setDelivering(planCamera, "camera-b-key", true);
+    planMs += 100;
+    loopTick();
+    if (planCamera.activeCameraIndex() != 1 || planWidth() != 1920u || pendingPlan()) {
+      fail("a warm switch that was made did not take the plan of its camera");
+    }
+  }
+
+  // An auto-director cut to an open camera C ends the pending switch beside
+  // the select of B: B is open, C is on air. The answer is ok (no failure, no
+  // pending switch), and the plan of B (4K, an upright camera with 4K at the
+  // program rate) does not become the program plan of C.
+  {
+    CutAfterStartCamera cutCamera(
+        {testCamera("camera-a-key", "Camera A"),
+         testCamera("camera-b-key", "Camera B", std::vector<uint32_t>{30u}),
+         testCamera("camera-c-key", "Camera C")});
+    DirectRpc rpc(cutCamera, uhdPortraitOptions);
+    const auto planWidth = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraPlan.width;
+    };
+    const auto pendingPlan = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().pendingProgramCameraPlan.has_value();
+    };
+    (void)rpc("{\"id\":\"s32a\",\"method\":\"camera.open_set\",\"camera_indices\":[0,2],"
+              "\"camera_stable_keys\":[\"camera-a-key\",\"camera-c-key\"]}");
+    if (cutCamera.activeCameraIndex() != 0 || planWidth() != 1920u) {
+      fail("the set of A and C was not opened at 1080p with A on air");
+    }
+    setDelivering(cutCamera, "camera-b-key", false);
+    cutCamera.cutTo.store(2);
+    const std::string selected =
+        rpc("{\"id\":\"s32b\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}");
+    if (!contains(selected, "\"ok\":true") || !contains(selected, "\"camera_index\":2") ||
+        contains(selected, "switch_pending") || cutCamera.activeCameraIndex() != 2 ||
+        planWidth() != 1920u || pendingPlan()) {
+      std::cerr << selected << std::endl;
+      fail("a cut beside a warm switch recorded the plan of the awaited camera for the camera on air");
+    }
+  }
+
+  // Keying is turned on while a pending switch waits for a camera planned in
+  // 4K (ADR-0010: 4K only without keying). Portrait program, A (1080p) on
+  // air, B upright with 4K at the program rate (3840x2160) awaited. The
+  // re-plan opens B at 1080p and, like every re-plan, ends the switch; B's
+  // first frame then leaves A on air, and no camera runs keyed above 1080
+  // lines. Before, keyer.configure looked at A's plan only and B came on air
+  // keyed in 4K.
+  {
+    std::atomic<int64_t> keyMs{6'000'000};
+    SyntheticCameraSource keyCamera(
+        {testCamera("camera-a-key", "Camera A"),
+         testCamera("camera-b-key", "Camera B", std::vector<uint32_t>{30u})},
+        [&keyMs] {
+          return std::chrono::steady_clock::time_point{} +
+                 std::chrono::milliseconds(keyMs.load());
+        });
+    DirectRpc rpc(keyCamera, uhdPortraitOptions);
+    // What the program loop does on each tick.
+    const auto loopTick = [&rpc, &keyCamera] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      const int pendingIndex = keyCamera.pendingProgramCameraIndex();
+      broadify::meeting::settlePendingProgramCameraPlanLocked(
+          rpc.state(), keyCamera.activeCameraIndex(), pendingIndex);
+    };
+    const auto planHeight = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraPlan.height;
+    };
+    (void)rpc("{\"id\":\"s32c\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setDelivering(keyCamera, "camera-b-key", false);
+    const std::string pending =
+        rpc("{\"id\":\"s32d\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}");
+    if (!contains(pending, "\"switch_pending\":true") || keyCamera.counters().lastOpenWidth != 3840u ||
+        planHeight() != 1080u) {
+      std::cerr << pending << std::endl;
+      fail("the switch to the 4K camera B did not wait beside the 1080p camera A");
+    }
+    const int opensOfB = sessions(keyCamera.counters().opens, "camera-b-key");
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    const std::string keyed =
+        rpc("{\"id\":\"s32e\",\"method\":\"keyer.configure\",\"enabled\":true}");
+    int cancelEvents = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      cancelEvents += contains(event.line, "\"type\":\"camera_program_switch_cancelled\"") ? 1 : 0;
+    }
+    setDelivering(keyCamera, "camera-b-key", true);
+    keyMs += 100;
+    loopTick();
+    const std::optional<CameraCaptureFormat> format = keyCamera.programCaptureFormat();
+    bool keyerEnabled = false;
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      keyerEnabled = rpc.state().keyerEnabled;
+    }
+    if (!contains(keyed, "\"camera_reopened\":true") || !keyerEnabled ||
+        sessions(keyCamera.counters().opens, "camera-b-key") != opensOfB + 1 ||
+        keyCamera.counters().lastOpenWidth != 1920u || cancelEvents != 1 ||
+        keyCamera.activeCameraIndex() != 0 || planHeight() > 1080u || !format ||
+        std::min(format->width, format->height) > 1080u) {
+      std::cerr << keyed << std::endl;
+      fail("keying turned on during a switch to a 4K camera let that camera on air keyed in 4K");
+    }
+  }
+
+  // The program camera's session is gone (its reopen could not open it):
+  // camera.start of it opens it again as the program at once, also when its
+  // first frame comes late. The answer names no pending switch, and no
+  // camera_first_frame_timeout follows.
+  {
+    std::atomic<int64_t> goneMs{5'000'000};
+    SyntheticCameraSource goneCamera(twoCameras(), [&goneMs] {
+      return std::chrono::steady_clock::time_point{} +
+             std::chrono::milliseconds(goneMs.load());
+    });
+    DirectRpc rpc(goneCamera, landscapeOptions);
+    (void)rpc("{\"id\":\"s32\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    if (!goneCamera.updateDevice("camera-a-key", [](SyntheticCameraDevice &device) {
+          device.openFails = true;
+        }) ||
+        goneCamera.recoverCamera(0, 1280, 720, 30) || !goneCamera.activeCameraSet().empty()) {
+      fail("the test camera kept the session of a camera whose reopen failed");
+    }
+    (void)goneCamera.updateDevice("camera-a-key", [](SyntheticCameraDevice &device) {
+      device.openFails = false;
+      device.firstFrameDelay = std::chrono::milliseconds(20'000);
+    });
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    const std::string restarted =
+        rpc("{\"id\":\"s33\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    goneMs += 25'000;
+    int timeouts = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      timeouts += contains(event.line, "\"type\":\"camera_first_frame_timeout\"") ? 1 : 0;
+    }
+    if (!contains(restarted, "\"reopened\":true") || contains(restarted, "switch_pending") ||
+        goneCamera.activeCameraIndex() != 0 || timeouts != 0) {
+      std::cerr << restarted << std::endl;
+      fail("a camera.start of the program camera without a session left a pending switch");
     }
   }
 

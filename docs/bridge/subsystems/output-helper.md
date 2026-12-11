@@ -127,15 +127,28 @@ die Wiederherstellung aus diesem Bildstand standardmaessig aus
 (`BROADIFY_MEETING_STALL_RECOVERY=1` schaltet sie ein): die Schleife meldet den
 Stillstand nur, wie bisher. Unter Windows sieht sie nur die Programmkamera.
 
+Das Event `camera_stalled` traegt `recovery: true|false`; die Bridge verspricht
+im Fehlertext nur mit `recovery: true` eine Wiederherstellung.
+
 Unter macOS (ADR-0012) ist die Wiederherstellung an: nach zwei Fenstern ohne
 Bild (3 s) ruft die Schleife `recoverCamera`, danach mit Backoff 5/10/20/30 s.
+Eine frisch geoeffnete Session (Steuerbefehl oder Reopen) zaehlt die ersten 15 s
+nach ihrem Start und bis 8 s nach ihrem ersten Bild nicht (Anlauf-Schonfrist):
+eine Kamera darf so lange fuer ihr erstes Bild brauchen und in den ersten
+Sekunden Pausen machen. Ein Start, der nicht zurueckkehrt, haelt die Frist
+hoechstens 20 s nach dem Oeffnen auf. Ein Reopen-Versuch wartet bis zu 15 s auf das erste
+Bild und setzt dabei das geplante Format erneut; die Versuche anderer Kameras
+laufen derweil weiter.
 Die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
 mit denselben Backoff-Stufen wie unter Windows neu, ebenso nach
 `AVCaptureSessionRuntimeErrorNotification` (`camera_runtime_error`) und nach
 dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
 wartenden Reopen). PiP- und Standby-Kameras melden sich mit `role:"pip"` bzw.
 `role:"standby"` (`pip_camera_stalled`). `camera.open_set` ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
-Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung); Details in
+Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung; jede andere
+Programmwahl beendet einen ausstehenden Wechsel, `camera_program_switch_cancelled`, auch
+ein `camera.start` der Kamera auf Sendung; der Auto-Director hoert nur Kameras mit
+Bild); Details in
 `docs/bridge/features/meeting-camera-lifecycle.md`.
 
 ## Security‑Hinweise

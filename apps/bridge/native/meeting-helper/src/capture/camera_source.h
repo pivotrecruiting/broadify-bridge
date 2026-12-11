@@ -80,6 +80,15 @@ struct CameraStreamStatus {
   // Capture time (VideoFrame::timestampNs) of the newest frame, 0 before the
   // first: the program loop's stall watch. Not in the JSON.
   uint64_t latestFrameNs = 0;
+  // The capture session behind this stream: an id unique per open (0: the
+  // backend does not report its sessions) and when its stream started in the
+  // planned format (macOS: startRunning and the format re-apply returned). A
+  // session whose start has not returned yet reports the time of the read,
+  // up to kCameraSessionStartBudget after its open
+  // (cameraStartupGraceStart). The stall watch gives every new session its
+  // startup grace from there (camera_startup_grace.h). Not in the JSON.
+  uint64_t sessionId = 0;
+  std::chrono::steady_clock::time_point sessionStartedAt{};
 };
 
 struct VideoFrame {
@@ -178,6 +187,17 @@ class CameraSource {
   // runs, a control call opens them): the program loop's stall watch does not
   // count them meanwhile. Empty on backends without reopen jobs.
   virtual std::vector<std::string> pendingCameraOpens() const { return {}; }
+  // The open camera a warm switch waits for (camera_warm_switch.h): the
+  // program moves to it on its next frame; -1 when no switch is pending
+  // (and on backends without a warm switch).
+  virtual int pendingProgramCameraIndex() const { return -1; }
+  // Gives a pending warm switch up for an explicit program choice that
+  // opens nothing (camera.select or camera.start of the camera on air): the
+  // program stays, and the awaited camera's first frame no longer moves it.
+  // Emits camera_program_switch_cancelled. A start, a set, a re-plan, a
+  // program select, an auto-director cut and a stop end a pending switch in
+  // the backend itself, with the same event. False when none was pending.
+  virtual bool cancelPendingProgramSwitch() { return false; }
 
   // --- Recovery -------------------------------------------------------------
   // Reopen ONE camera by its stable identity after a stall, a runtime error

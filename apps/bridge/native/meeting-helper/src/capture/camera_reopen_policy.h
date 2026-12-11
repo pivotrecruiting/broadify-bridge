@@ -52,6 +52,16 @@ inline constexpr std::array<std::chrono::milliseconds, 4> kCameraReopenBackoffs{
     std::chrono::milliseconds(500), std::chrono::milliseconds(1000),
     std::chrono::milliseconds(2000), std::chrono::milliseconds(5000)};
 
+// How long one reopen attempt waits for the new session's first frame,
+// counted from the session's start (as the startup grace), before it counts
+// as failed and closes that session. A camera may need several seconds after
+// each stream start for its first frame; a shorter wait closed sessions that
+// were about to deliver, and every next attempt started the stream and the
+// wait anew. The attempts of other devices go on meanwhile; a control call
+// on the device (or a camera set) joins the attempt, so it may wait up to
+// this long plus the session start.
+inline constexpr auto kCameraReopenFirstFrameTimeout = std::chrono::seconds(15);
+
 // A pending reopen of one camera device (after a stall, a runtime error or a
 // disconnect).
 struct CameraReopenJob {
@@ -94,11 +104,14 @@ struct CameraControlHold {
 // The backend keeps it under its lock and waits on its own condition. Audit
 // cluster "macOS reopen worker not coordinated with control calls":
 // - At most one job per device; scheduling it again changes nothing.
-// - The worker attempts one job at a time, never one of a device a control
-//   call holds. A control call first holds its devices, then waits for a
-//   running attempt on one of them to end (join), so a device never gets a
-//   second session beside a reopen. A call on another device neither waits
-//   for nor stops an attempt.
+// - At most one attempt per device, never one of a device a control call
+//   holds. The attempts of different devices run side by side: one that
+//   waits for its first frame (up to kCameraReopenFirstFrameTimeout) does
+//   not hold up the reopen of another camera. A control call first holds its
+//   devices, then waits for a running attempt on one of them to end (join),
+//   so a device never gets a second session beside a reopen. A call on
+//   another device neither waits for nor stops an attempt; a camera set or a
+//   re-plan joins every running attempt.
 // - A control call that commits a session for a device ends its job. A
 //   camera set ends the jobs of the present devices it does not ask for; an
 //   absent (unplugged) device keeps its job, since no set can name it. A
@@ -107,7 +120,9 @@ struct CameraControlHold {
 // - A failed attempt always leaves its job with the next backoff, so a camera
 //   under recovery is never left without a pending job.
 // - While a device has a job or a control call opens it, an open of it is
-//   pending: the program loop's stall watch does not count it.
+//   pending: the program loop's stall watch does not count it. An attempt
+//   waits up to kCameraReopenFirstFrameTimeout for its first frame, so the
+//   next attempt never restarts a session that is still starting.
 class CameraReopenJobs {
  public:
   using Clock = std::chrono::steady_clock;
@@ -135,14 +150,14 @@ class CameraReopenJobs {
     return true;
   }
 
-  // The earliest due job of a device no control call holds, now attempting;
-  // nullopt while an attempt runs or when no such job is due.
+  // The earliest due job of a device that no control call holds and that
+  // has no running attempt, now attempting; nullopt when no such job is due.
   std::optional<CameraReopenJob> takeDue(Clock::time_point now) {
     const auto job = earliestFree();
     if (job == jobs_.end() || job->second.nextAt > now) {
       return std::nullopt;
     }
-    attempting_ = job->first;
+    attempting_.push_back(job->first);
     return job->second;
   }
 
@@ -156,16 +171,21 @@ class CameraReopenJobs {
     return job->second.nextAt;
   }
 
-  bool attempting() const { return attempting_.has_value(); }
+  // An attempt runs (on `cameraId`, or on any device).
+  bool attempting() const { return !attempting_.empty(); }
+  bool attempting(const std::string &cameraId) const {
+    return std::find(attempting_.begin(), attempting_.end(), cameraId) != attempting_.end();
+  }
 
-  // The running attempt ended: reopened (or obsolete) ends its job, a failure
-  // keeps it with the next backoff.
-  void finishAttempt(bool reopened, Clock::time_point now) {
-    if (!attempting_) {
+  // The attempt on `cameraId` ended: reopened (or obsolete) ends its job, a
+  // failure keeps it with the next backoff.
+  void finishAttempt(const std::string &cameraId, bool reopened, Clock::time_point now) {
+    const auto running = std::find(attempting_.begin(), attempting_.end(), cameraId);
+    if (running == attempting_.end()) {
       return;
     }
-    const auto job = jobs_.find(*attempting_);
-    attempting_.reset();
+    attempting_.erase(running);
+    const auto job = jobs_.find(cameraId);
     if (job == jobs_.end()) {
       return;  // Ended meanwhile (stop).
     }
@@ -198,11 +218,14 @@ class CameraReopenJobs {
     }
   }
 
-  // An attempt runs on a device the call holds: it waits for that attempt.
+  // An attempt runs on a device the call holds (a camera set or a re-plan:
+  // on any device): it waits for that attempt.
   bool mustJoin(const CameraControlHold &hold) const {
-    return attempting_ &&
-           (hold.wholeSet || std::find(hold.cameraIds.begin(), hold.cameraIds.end(),
-                                       *attempting_) != hold.cameraIds.end());
+    if (hold.wholeSet) {
+      return attempting();
+    }
+    return std::any_of(hold.cameraIds.begin(), hold.cameraIds.end(),
+                       [this](const std::string &cameraId) { return attempting(cameraId); });
   }
 
   // A control call committed a session for the device: its job ends.
@@ -262,20 +285,22 @@ class CameraReopenJobs {
   }
 
   // Every job ends (stop, nothing runs any more); a control call in progress
-  // keeps its hold.
+  // keeps its hold, a running attempt ends with finishAttempt.
   void clear() { jobs_.clear(); }
 
  private:
-  // The job takeDue hands out next: none while an attempt runs or a camera
-  // set holds every device, else the earliest of a device no call holds.
+  // The job takeDue hands out next: none while a camera set holds every
+  // device, else the earliest of a device that no call holds and that has
+  // no running attempt.
   std::map<std::string, CameraReopenJob>::const_iterator earliestFree() const {
     auto earliest = jobs_.end();
-    if (attempting_ || wholeSetHolds_ > 0u) {
+    if (wholeSetHolds_ > 0u) {
       return earliest;
     }
     for (auto job = jobs_.begin(); job != jobs_.end(); ++job) {
       const bool isHeld = std::find(held_.begin(), held_.end(), job->first) != held_.end();
-      if (!isHeld && (earliest == jobs_.end() || job->second.nextAt < earliest->second.nextAt)) {
+      if (!isHeld && !attempting(job->first) &&
+          (earliest == jobs_.end() || job->second.nextAt < earliest->second.nextAt)) {
         earliest = job;
       }
     }
@@ -283,7 +308,8 @@ class CameraReopenJobs {
   }
 
   std::map<std::string, CameraReopenJob> jobs_;
-  std::optional<std::string> attempting_;
+  // The devices with a running attempt.
+  std::vector<std::string> attempting_;
   // Camera sets in progress, and the devices every control call in progress
   // opens (one entry per hold).
   size_t wholeSetHolds_ = 0u;

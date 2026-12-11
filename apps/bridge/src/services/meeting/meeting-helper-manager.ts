@@ -101,7 +101,14 @@ const CAMERA_STATUS_EVENT_TYPES = new Set<string>([
   "camera_interrupted",
   "camera_resumed",
   "camera_program_switched",
+  // A warm switch waits for the first frame of a slowly starting camera; the
+  // program moves on that frame (camera_program_switched), the switch is
+  // given up (camera_first_frame_timeout), or another program choice ends
+  // it (camera_program_switch_cancelled; the program stays where that
+  // choice put it).
+  "camera_program_switch_pending",
   "camera_first_frame_timeout",
+  "camera_program_switch_cancelled",
 ]);
 // Camera health events that also raise one error event (toast) per episode,
 // with the message the webapp shows. camera_stalled keeps its own rule below
@@ -114,6 +121,12 @@ const CAMERA_ERROR_EVENT_MESSAGES: Record<string, string> = {
   camera_first_frame_timeout:
     "The selected camera delivered no picture; the program stays on the current camera.",
 };
+// The camera_stalled error text: with stall recovery on the helper reopens
+// the camera, with it off (the Windows default) it only reports the stall.
+const CAMERA_STALLED_RECOVERING_MESSAGE =
+  "Camera stopped delivering frames; attempting automatic recovery.";
+const CAMERA_STALLED_MESSAGE =
+  "Camera stopped delivering frames; restart the camera if it does not come back.";
 // One-shot camera diagnostics (macOS capture-format selection, Nov 2026):
 // mirrored into the bridge log like meeting_recorder lines so a field log
 // shows which device format/frame rate the helper configured, but no status
@@ -1882,6 +1895,7 @@ export class MeetingHelperManager {
       const parsed = JSON.parse(line) as {
         type?: string;
         event?: string;
+        recovery?: boolean;
         code?: string;
         message?: string;
         reason?: string;
@@ -1957,11 +1971,15 @@ export class MeetingHelperManager {
         this.lastHelperRead = null;
         void this.publishStatus(parsed.type ?? "camera_status", true);
         // A fresh stall (not the periodic reopen re-trigger) also emits one
-        // error event so the webapp can raise a single toast per episode.
+        // error event so the webapp can raise a single toast per episode. It
+        // promises a recovery only when the helper reopens the camera
+        // (`recovery: false` with stall recovery off; older helpers omit it).
         if (parsed.type === "camera_stalled" && parsed.event !== "reopen") {
           publishMeetingErrorEvent(
             "camera_stalled",
-            "Camera stopped delivering frames; attempting automatic recovery.",
+            parsed.recovery === false
+              ? CAMERA_STALLED_MESSAGE
+              : CAMERA_STALLED_RECOVERING_MESSAGE,
           );
         }
         const errorMessage = CAMERA_ERROR_EVENT_MESSAGES[parsed.type ?? ""];

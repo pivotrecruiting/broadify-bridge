@@ -1,9 +1,12 @@
 #pragma once
 
+#include "capture/camera_startup_grace.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +30,19 @@ namespace broadify::meeting {
 //   last rate window does not count toward the reopen.
 // - A tick while an open of the camera is pending (a reopen job waits or runs,
 //   a control call opens it) or while the wake grace runs does not count.
+// - Startup grace (capture/camera_startup_grace.h), for backends that report
+//   their capture sessions (sessionId): a new session (a control call or a
+//   reopen opened the camera) is judged on its own, and no tick counts while
+//   its grace runs: kCameraStallStartupGrace after its start, and at least
+//   kCameraFirstFrameGrace after its first frame, before or after that
+//   frame. A camera may need several seconds after each stream start for its
+//   first frame and may pause for seconds between its first frames; a stall
+//   or a reopen in that time would restart the stream it is waiting for. A
+//   stall reported before the new session stays until a frame comes. After
+//   the grace the usual rules apply: a camera that never delivered is
+//   stalled 1.5 s later and its reopen is due after two windows, with the
+//   backoff it already has. A camera that runs past the grace and then stops
+//   (another app reconfigured it) is stalled after 1.5 s as before.
 
 using CameraStallClock = std::chrono::steady_clock;
 
@@ -39,6 +55,10 @@ inline constexpr double kCameraStallVcamUsableFps = 10.0;
 // After a wake or an unlock of the machine (camera.wake) the watch does not
 // count for this long: a session the system resumes by itself is no stall.
 inline constexpr auto kCameraWakeGrace = std::chrono::milliseconds(3000);
+// After the start of a capture session the watch does not count for this
+// long, and not until kCameraFirstFrameGrace after its first frame (startup
+// grace above).
+inline constexpr auto kCameraStallStartupGrace = kCameraStartupGrace;
 
 // One camera on one program tick.
 struct CameraStallTick {
@@ -50,6 +70,12 @@ struct CameraStallTick {
   bool paused = false;
   // The virtual-camera rule above holds on this tick.
   bool vcamHoldsPicture = false;
+  // The capture session `latestFrameNs` belongs to, unique per open (0: the
+  // backend reports no sessions, no startup grace), and when its stream
+  // started in the planned format (CameraStreamStatus::sessionStartedAt;
+  // the newest value counts).
+  uint64_t sessionId = 0;
+  CameraStallClock::time_point sessionStartedAt{};
 };
 
 // What one tick means for the camera.
@@ -65,9 +91,26 @@ class CameraStallWatch {
  public:
   CameraStallStep tick(const CameraStallTick &tick) {
     CameraStallStep step;
+    if (tick.sessionId != 0u && tick.sessionId != sessionId_) {
+      // A new session: counted on its own once its startup grace is over.
+      // The stall flag and the reopen backoff stay with the camera.
+      sessionId_ = tick.sessionId;
+      sessionFirstFrameAt_.reset();
+      withoutFrame_ = CameraStallClock::duration::zero();
+      windows_ = 0u;
+      windowsTowardReopen_ = 0u;
+    }
+    if (tick.sessionId != 0u) {
+      // A session whose start has not returned yet reports the read time,
+      // up to kCameraSessionStartBudget after its open.
+      sessionStartedAt_ = tick.sessionStartedAt;
+    }
     const bool frameArrived = tick.latestFrameNs != 0u && tick.latestFrameNs != lastFrameNs_;
     if (tick.latestFrameNs != 0u) {
       lastFrameNs_ = tick.latestFrameNs;
+    }
+    if (frameArrived && sessionId_ != 0u && !sessionFirstFrameAt_) {
+      sessionFirstFrameAt_ = tick.at;
     }
     const CameraStallClock::duration sinceLastTick =
         lastTickAt_ == CameraStallClock::time_point{}
@@ -84,7 +127,7 @@ class CameraStallWatch {
       windowsTowardReopen_ = 0u;
       return step;
     }
-    if (tick.paused) {
+    if (tick.paused || starting(tick.at)) {
       return step;
     }
     withoutFrame_ += sinceLastTick;
@@ -115,6 +158,10 @@ class CameraStallWatch {
   // Counted time without a frame.
   CameraStallClock::duration withoutFrame() const { return withoutFrame_; }
   uint32_t reopens() const { return reopens_; }
+  // The startup grace of the current session runs at `at`.
+  bool starting(CameraStallClock::time_point at) const {
+    return sessionId_ != 0u && at < cameraStartupGraceEnd(sessionStartedAt_, sessionFirstFrameAt_);
+  }
 
  private:
   CameraStallClock::time_point lastTickAt_{};
@@ -127,6 +174,11 @@ class CameraStallWatch {
   uint32_t reopens_ = 0u;
   CameraStallClock::time_point lastReopenAt_{};
   CameraStallClock::duration backoff_ = kCameraStallFirstBackoff;
+  // The current session (0: none reported), its start and its first frame
+  // as this watch saw it.
+  uint64_t sessionId_ = 0u;
+  CameraStallClock::time_point sessionStartedAt_{};
+  std::optional<CameraStallClock::time_point> sessionFirstFrameAt_;
 };
 
 enum class CameraStallRole { Program, Pip, Standby };
@@ -149,6 +201,9 @@ struct CameraStallStream {
   int cameraIndex = -1;
   CameraStallRole role = CameraStallRole::Standby;
   uint64_t latestFrameNs = 0;
+  // Its capture session (CameraStallTick); 0 for a backend without sessions.
+  uint64_t sessionId = 0;
+  CameraStallClock::time_point sessionStartedAt{};
 };
 
 // A step of one camera that the loop reports (and acts on).
@@ -196,6 +251,8 @@ class CameraStallWatches {
       CameraStallTick tick;
       tick.at = at;
       tick.latestFrameNs = stream.latestFrameNs;
+      tick.sessionId = stream.sessionId;
+      tick.sessionStartedAt = stream.sessionStartedAt;
       tick.paused = graceActive || pending(stream.stableKey);
       tick.vcamHoldsPicture =
           stream.role == CameraStallRole::Program && vcamHoldsProgramPicture;
@@ -222,8 +279,11 @@ class CameraStallWatches {
       }
     }
     watches_ = std::move(open);
-    programStalled_ = stalledIn(CameraStallRole::Program);
-    pipStalled_ = stalledIn(CameraStallRole::Pip);
+    const auto stalled = [](const CameraStallWatch &watch) { return watch.stalled(); };
+    programStalled_ = holdsIn(CameraStallRole::Program, stalled);
+    pipStalled_ = holdsIn(CameraStallRole::Pip, stalled);
+    programStarting_ = holdsIn(CameraStallRole::Program,
+                               [at](const CameraStallWatch &watch) { return watch.starting(at); });
     return reports;
   }
 
@@ -232,11 +292,16 @@ class CameraStallWatches {
     watches_.clear();
     programStalled_ = false;
     pipStalled_ = false;
+    programStarting_ = false;
   }
 
   // state.get camera_stalled / pip_camera_stalled as of the last tick.
   bool programStalled() const { return programStalled_; }
   bool pipStalled() const { return pipStalled_; }
+  // The program camera's session was in its startup grace on the last tick
+  // (never for a backend without sessions). camera.start does not restart it
+  // meanwhile, even while a stall from before that session is still shown.
+  bool programStarting() const { return programStarting_; }
 
  private:
   struct Watched {
@@ -247,9 +312,11 @@ class CameraStallWatches {
     bool listed = false;
   };
 
-  // The camera in `role` on this tick is stalled. A kept camera stands in for
-  // its last role only while no listed camera has that role.
-  bool stalledIn(CameraStallRole role) const {
+  // `holds` is true of the camera in `role` on this tick (stalled, starting).
+  // A kept camera stands in for its last role only while no listed camera
+  // has that role.
+  template <typename Predicate>
+  bool holdsIn(CameraStallRole role, Predicate holds) const {
     const auto inRole = [role](bool listed) {
       return [role, listed](const auto &entry) {
         return entry.second.listed == listed && entry.second.role == role;
@@ -257,10 +324,10 @@ class CameraStallWatches {
     };
     const auto listed = std::find_if(watches_.begin(), watches_.end(), inRole(true));
     if (listed != watches_.end()) {
-      return listed->second.watch.stalled();
+      return holds(listed->second.watch);
     }
     return std::any_of(watches_.begin(), watches_.end(), [&](const auto &entry) {
-      return inRole(false)(entry) && entry.second.watch.stalled();
+      return inRole(false)(entry) && holds(entry.second.watch);
     });
   }
 
@@ -268,6 +335,7 @@ class CameraStallWatches {
   std::map<std::string, Watched> watches_;
   bool programStalled_ = false;
   bool pipStalled_ = false;
+  bool programStarting_ = false;
 };
 
 }  // namespace broadify::meeting

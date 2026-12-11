@@ -63,6 +63,37 @@ Reopen-Worker oeffnete Geraete ohne Absprache mit den Steuerbefehlen.
 
 Details: `docs/bridge/features/meeting-camera-lifecycle.md`, Abschnitt "Wiederherstellung". Nicht am Geraet gemessen.
 
+## Nachtrag 2026-12-11: Anlauf-Schonfrist und laengeres Warten des Reopens
+Am Geraet zeigte sich: eine USB-Kamera kann nach jedem Start ihres Bildstroms mehrere Sekunden bis zum ersten Bild
+brauchen und in den ersten Sekunden Pausen machen. Die Ueberwachung meldete sie 1,5 s nach dem Oeffnen als haengend
+und oeffnete sie nach 3 s neu; der Reopen wartete 4 s auf das erste Bild und startete den Strom danach von vorn. So
+kam die Kamera nie. Ohne Wiederherstellung lief sie.
+
+- **Anlauf-Schonfrist** (`capture/camera_startup_grace.h`): jede neue Session wird fuer sich beurteilt; bis 15 s nach
+  ihrem Start (der Strom laeuft im geplanten Format, nicht das Oeffnen davor) und mindestens bis 8 s nach ihrem ersten
+  Bild zaehlt die Ueberwachung nicht, und `camera.start` startet sie nicht neu. Danach gelten die Schwellen oben. Ein
+  Start, der nicht zurueckkehrt, haelt die Frist hoechstens 20 s nach dem Oeffnen auf (`kCameraSessionStartBudget`).
+  Nur fuer Backends, die ihre Sessions melden (macOS); Windows bleibt unveraendert.
+- **Reopen wartet 15 s** auf das erste Bild (`kCameraReopenFirstFrameTimeout`), je Geraet: die Versuche anderer Kameras
+  laufen derweil weiter.
+- **Warmer Wechsel mit ausstehendem Umschalten:** der Steuerbefehl wartet weiter hoechstens 4 s, weil er den
+  Steuerkanal haelt. Kommt das erste Bild spaeter, bleibt die neue Session als offene Standby-Kamera bestehen, die
+  Antwort traegt `switch_pending: true`, und das Programm wechselt mit dem ersten Bild bis zum Ende der Schonfrist
+  (mindestens bis zum Ende der 4 s des Befehls) von selbst; sonst wird der Wechsel aufgegeben
+  (`camera_first_frame_timeout`), auch ohne jedes Bild. Eine offene Standby-Kamera, die noch
+  anlaeuft, wird beim Waehlen nicht mehr geschlossen (`SwitchOnFrame`). Vorher schloss der Wechsel die Session nach
+  4 s, und jedes erneute Waehlen startete die Kamera neu. Jede andere ausdrueckliche Programmwahl beendet den
+  ausstehenden Wechsel, auch `camera.select` und `camera.start` der Kamera auf Sendung
+  (`camera_program_switch_cancelled`): Die Web-App waehlt mit `camera.start`, und Abbrechen ist die sichere Richtung.
+  Ein aelterer Web-Stand, der `camera.start` in Verbindungsablaeufen wiederholt, kann einen Wechsel abbrechen; dann
+  bleibt das Programm, und der Bediener waehlt erneut. Bis zum
+  Wechsel bleibt der Erfassungsplan der Kamera auf Sendung der Programmplan; Keying prueft auch den wartenden Plan
+  (4K nur ohne Keying). Der Auto-Director hoert eine Kamera erst, wenn sie ein Bild hat und kein Wechsel auf sie
+  wartet.
+- **Die Wiederherstellung bleibt an.** Sie ist der Weg, eine Kamera zurueckzuholen, die eine andere App umgestellt hat:
+  der Reopen setzt unser Format erneut.
+- **Ehrlicher Fehlertext:** ist die Wiederherstellung aus, verspricht der Fehler zu `camera_stalled` keine mehr.
+
 ## Alternativen
 - `camera.select` bei laufender Kamera ablehnen (`camera_select_not_open`): klar, aber bricht den bestehenden
   Web-Ablauf; verworfen.

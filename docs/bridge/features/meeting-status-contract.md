@@ -505,8 +505,23 @@ Kontrakt:
   antwortet die Bridge `camera_select_failed` mit dem Grund, und die bisherige
   Kamera bleibt auf Sendung.
 - `meeting_camera_start` auf eine andere Kamera wechselt unter macOS warm: die
-  laufende Kamera bleibt bis zum ersten Bild der neuen auf Sendung (hoechstens
-  4 s). Scheitert das, antwortet `camera_start_failed` mit dem Grund,
+  laufende Kamera bleibt bis zum ersten Bild der neuen auf Sendung. Der Befehl
+  wartet darauf hoechstens 4 s. Kommt das Bild spaeter, bleibt die neue Kamera
+  offen, und das Ergebnis traegt zusaetzlich `switch_pending: true` (ebenso bei
+  `meeting_camera_select`): das Programm wechselt mit ihrem ersten Bild
+  bis zum Ende ihrer Anlauf-Schonfrist, mindestens bis 4 s nach dem Befehl,
+  von selbst (Status-Push `camera_program_switched`), sonst bleibt es und ein
+  `meeting_error` `camera_first_frame_timeout` folgt; danach oeffnet ein
+  erneutes Waehlen die Kamera neu. Bis dahin zeigen `camera_index` im
+  Ergebnis und `engine.active_camera_index` die alte Kamera. Jede andere
+  Programmwahl beendet den ausstehenden Wechsel, auch `meeting_camera_select`
+  der Kamera auf Sendung (Status-Push `camera_program_switch_cancelled`, kein
+  `meeting_error`); ein spaeteres Bild der neuen Kamera bewegt das Programm
+  dann nicht mehr. `meeting_camera_start` der Kamera auf Sendung beendet ihn
+  nicht (Verbindungsablaeufe senden es wiederholt), ausser mit `recapture`,
+  wenn es neu plant. Der Auto-Director schneidet nicht auf eine Kamera ohne
+  Bild und nicht auf die Kamera, auf die der Wechsel wartet. Laesst sich die
+  neue Kamera nicht oeffnen, antwortet `camera_start_failed` mit dem Grund,
   `engine.camera_running` bleibt `true` und `engine.active_camera_index` auf
   der alten Kamera. `engine.active_camera_stable_key` und `engine.cameras_open`
   (je offene Kamera `frames`, `last_frame_age_ms`, `pending`) zeigen, welche
@@ -528,6 +543,11 @@ Kontrakt:
   die Kamera wieder ein Bild liefert oder keine Kamera laeuft. Unter Windows
   wird ein Stillstand standardmaessig nur gemeldet, nicht neu geoeffnet
   (`BROADIFY_MEETING_STALL_RECOVERY`, siehe `meeting-camera-lifecycle.md`).
+  Eine frisch geoeffnete Kamera (macOS) setzt die Flaggen in den ersten 15 s
+  nach ihrem Start und bis 8 s nach ihrem ersten Bild nicht
+  (Anlauf-Schonfrist): sie darf so lange fuer ihr erstes Bild brauchen. Eine
+  schon gesetzte Flagge bleibt durch diese Frist, und ein `meeting_camera_start`
+  startet die Kamera darin nicht neu.
 - `engine.helper_events` ist der Transportweg der Helper-Events unter macOS
   (stdout nicht verbunden); die Bridge verarbeitet sie beim Poll und reicht
   sie nicht an Clients weiter. Clients lesen die daraus folgenden
@@ -1079,10 +1099,16 @@ Belegte Forced-/Edge-Reasons:
   `camera_reopen_failure`, `camera_capture_error`, `camera_open_failure`,
   `camera_runtime_error`, `camera_disconnected`, `camera_connected`,
   `camera_interrupted`, `camera_resumed`, `camera_program_switched`,
-  `camera_first_frame_timeout` (ADR-0012; unter macOS ueber
+  `camera_program_switch_pending`, `camera_first_frame_timeout`,
+  `camera_program_switch_cancelled` (ADR-0012;
+  unter macOS ueber
   `engine.helper_events` statt stdout). `camera_runtime_error`,
   `camera_disconnected` und `camera_first_frame_timeout` loesen zusaetzlich je
-  einen `meeting_error` mit demselben Code aus.
+  einen `meeting_error` mit demselben Code aus, `camera_stalled` (ohne
+  `event: "reopen"`) ebenso. Dessen Text verspricht eine Wiederherstellung nur,
+  wenn das Event `recovery: true` traegt (oder das Feld fehlt, aeltere Helper);
+  mit `recovery: false` (Wiederherstellung aus) lautet er "Camera stopped
+  delivering frames; restart the camera if it does not come back.".
 - Kamera-Kommandos: `camera_select`, `camera_start`, `camera_stop`,
   `camera_program_select`, `camera_open_set`, `camera_pip_set`.
 - Kamera-Permission: `camera_permission_preflight`,

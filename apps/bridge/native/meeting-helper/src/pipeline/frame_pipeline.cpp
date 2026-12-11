@@ -864,10 +864,11 @@ std::string determinePipelineMode(const PipelineRuntimeState &runtime,
   return "idle";
 }
 
-// Every open camera as the stall watch sees it on this tick. A backend
+// Every open camera as the stall watch sees it on this tick, with its capture
+// session where the backend reports one (the startup grace). A backend
 // without per-camera status (Windows, stub) gives only the program camera, by
-// the newest frame the loop read from it; so does a program camera whose
-// session a reopen job has closed (macOS).
+// the newest frame the loop read from it and without a session; so does a
+// program camera whose session a reopen job has closed (macOS).
 std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera,
                                                       int pipCameraIndex,
                                                       uint64_t programFrameNs) {
@@ -885,6 +886,8 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
                   : status.cameraIndex == pipCameraIndex ? CameraStallRole::Pip
                                                          : CameraStallRole::Standby;
     stream.latestFrameNs = status.latestFrameNs;
+    stream.sessionId = status.sessionId;
+    stream.sessionStartedAt = status.sessionStartedAt;
     programListed = programListed || stream.role == CameraStallRole::Program;
     streams.push_back(std::move(stream));
   }
@@ -901,7 +904,9 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
 
 // The events of one camera's stall step and, where it is due, its reopen.
 // The program camera keeps the event lines it always had; a PiP or standby
-// camera names its index and role.
+// camera names its index and role. `recovery` says whether the loop will
+// reopen it (the switch --stall-recovery), so the bridge promises a recovery
+// only when one comes.
 void reportCameraStall(const CameraStallReport &report, CameraSource &camera,
                        MeetingState &state, const Options &options) {
   const std::string which =
@@ -914,7 +919,8 @@ void reportCameraStall(const CameraStallReport &report, CameraSource &camera,
   }
   if (report.step.stalled) {
     emitHelperEvent("{\"type\":\"camera_stalled\"" + which + ",\"age_ms\":" +
-                    std::to_string(report.withoutFrameMs) + "}");
+                    std::to_string(report.withoutFrameMs) + ",\"recovery\":" +
+                    (options.stallRecovery ? "true" : "false") + "}");
   }
   if (!report.step.reopenDue) {
     return;
@@ -2095,6 +2101,7 @@ void runFramePipeline(const Options &options,
   CameraStallWatches cameraStallWatches(options.stallRecovery);
   bool cameraStalledShown = false;
   bool pipCameraStalledShown = false;
+  bool programCameraStartingShown = false;
   // Program camera frame rate: the virtual-camera rule of the stall watch.
   RateMeter cameraInputRate;
   AsyncKeyerWorker keyerWorker(options, state, running);
@@ -2123,7 +2130,13 @@ void runFramePipeline(const Options &options,
       state.cameraRunning = camera.isRunning();
       state.cameraWanted =
           state.cameraWanted || (state.cameraRunning && !state.cameraStopping);
+      // The plan a pending warm switch waits with becomes the program plan
+      // once its camera is the program, and goes once the switch ended
+      // otherwise (the pending camera read first, see the helper).
+      const int pendingProgramIndex =
+          state.pendingProgramCameraPlan ? camera.pendingProgramCameraIndex() : -1;
       state.activeCameraIndex = camera.activeCameraIndex();
+      settlePendingProgramCameraPlanLocked(state, state.activeCameraIndex, pendingProgramIndex);
       state.screenCapture.running = screenStatus.running;
       state.screenCapture.pickerPending = screenStatus.pickerPending;
       state.screenCapture.sourceId = screenStatus.sourceId;
@@ -2331,12 +2344,15 @@ void runFramePipeline(const Options &options,
         cameraStallWatches.clear();
       }
       if (cameraStallWatches.programStalled() != cameraStalledShown ||
-          cameraStallWatches.pipStalled() != pipCameraStalledShown) {
+          cameraStallWatches.pipStalled() != pipCameraStalledShown ||
+          cameraStallWatches.programStarting() != programCameraStartingShown) {
         cameraStalledShown = cameraStallWatches.programStalled();
         pipCameraStalledShown = cameraStallWatches.pipStalled();
+        programCameraStartingShown = cameraStallWatches.programStarting();
         std::lock_guard<std::mutex> lock(state.mutex);
         state.cameraStalled = cameraStalledShown;
         state.pipCameraStalled = pipCameraStalledShown;
+        state.programCameraStarting = programCameraStartingShown;
       }
       const bool screenWanted = runtime.screenRunning &&
           snapshot.mediaLayer.enabled && snapshot.mediaLayer.source == "screen";

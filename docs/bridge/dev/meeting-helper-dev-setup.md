@@ -168,10 +168,13 @@ Nur in diesem Modus gibt es den Fehler-Befehl `camera.synthetic.fault`
 {"id":"f1","method":"camera.synthetic.fault","stable_key":"synthetic-camera-2","delivering":false}
 {"id":"f2","method":"camera.synthetic.fault","stable_key":"synthetic-camera-1","open_delay_ms":1500,"open_fails":false}
 {"id":"f3","method":"camera.synthetic.fault","devices":["synthetic-camera-2","synthetic-camera-1","usb-neu"]}
+{"id":"f4","method":"camera.synthetic.fault","stable_key":"synthetic-camera-1","first_frame_delay_ms":8000,"startup_gap_ms":4000}
 ```
 
 - `delivering: false` laesst die Kamera haengen (keine Bilder, kein Fehler).
 - `open_delay_ms` macht jedes Oeffnen langsam, `open_fails: true` laesst es scheitern.
+- `first_frame_delay_ms` laesst jede Session erst so lange nach dem Oeffnen ihr erstes
+  Bild liefern, `startup_gap_ms` danach einmal so lange pausieren (langsamer Anlauf).
 - `devices` setzt die Liste neu: Reihenfolge, abgezogene Kamera (fehlt), neue
   Kamera (neuer Schluessel).
 
