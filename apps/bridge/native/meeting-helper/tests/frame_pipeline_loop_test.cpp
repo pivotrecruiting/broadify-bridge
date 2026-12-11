@@ -111,20 +111,26 @@ bool shows(const PreviewFrameStore &store, const Rgb &expected) {
 // macOS backend reports them (the stall watch's startup grace), the Windows
 // backend does not. Unless a check sets `reportsSessions`, the test camera
 // reports none, so the stall checks of a camera that ran and then stopped
-// follow the rules without a grace and need not wait it out.
+// follow the rules without a grace (as on Windows) and need not wait it out.
+// `sessionAgeMs` reports every session as started that much earlier, so the
+// grace of a session without frames ends sooner (the part after a first
+// frame stays).
 class DeviceLikeCameraSource : public SyntheticCameraSource {
  public:
   using SyntheticCameraSource::SyntheticCameraSource;
   std::function<void()> whileStopping;
   std::atomic<bool> reportsSessions{false};
+  std::atomic<int64_t> sessionAgeMs{0};
 
   std::vector<broadify::meeting::CameraStreamStatus> openCameraStatus() const override {
     std::vector<broadify::meeting::CameraStreamStatus> streams =
         SyntheticCameraSource::openCameraStatus();
-    if (!reportsSessions.load()) {
-      for (auto &stream : streams) {
+    for (auto &stream : streams) {
+      if (!reportsSessions.load()) {
         stream.sessionId = 0u;
         stream.sessionStartedAt = {};
+      } else {
+        stream.sessionStartedAt -= milliseconds(sessionAgeMs.load());
       }
     }
     return streams;
@@ -506,6 +512,79 @@ void checkSlowCameraWarmSwitch() {
   }
 }
 
+// A camera that never delivers, with sessions as on macOS (grace shortened
+// to 4 s per session by sessionAgeMs) and a capture plan that differs from
+// the canvas (portrait program, upright camera with 4K at the program rate:
+// 3840x2160 instead of 64x36). The loop reports it after the grace and
+// reopens it in the size and rate of its plan. The reopened session has a
+// grace of its own: the stall flag stays, camera.start does not restart it
+// meanwhile, and the next reopen comes two windows after that grace, not
+// 5 s (backoff) after the first one.
+void checkStalledCameraWithSessions() {
+  Options options = loopOptions(/*stallRecovery=*/true);
+  options.width = 36u;
+  options.height = 64u;
+  options.cameraUhdPortraitMaxFps = 30u;
+  SyntheticCameraDevice uhd = device("camera-uhd", kCameraAColor);
+  uhd.uhdFps = std::vector<uint32_t>{30u};
+  uhd.hasUhdMode = true;
+  uhd.delivering = false;
+  // Small frames whatever the session size, should one be read.
+  uhd.activeFormat = CameraCaptureFormat{32u, 18u, 30.0};
+  ProgramLoop program(options, {uhd});
+  program.camera.reportsSessions.store(true);
+  program.camera.sessionAgeMs.store(11'000);
+  const auto stalled = [&] {
+    std::lock_guard<std::mutex> lock(program.state.mutex);
+    return program.state.cameraStalled;
+  };
+  const auto reopens = [&] { return program.camera.counters().recoverCalls; };
+  const auto openedAt = steady_clock::now();
+  const auto since = [&] { return steady_clock::now() - openedAt; };
+  const std::string startRequest =
+      "{\"id\":\"sw1\",\"method\":\"camera.start\",\"stable_key\":\"camera-uhd\"}";
+  if (program.rpc(startRequest).find("\"ok\":true") == std::string::npos ||
+      program.camera.counters().lastOpenWidth != 3840u) {
+    failLoop(program, "sessions: the camera was not opened at its 4K plan");
+  }
+  while (since() < milliseconds(4500)) {
+    if (stalled()) {
+      failLoop(program, "sessions: the camera was reported as stalled in its grace");
+    }
+    std::this_thread::sleep_for(milliseconds(20));
+  }
+  if (!waitUntil([&] { return reopens() >= 1; }, milliseconds(4000)) ||
+      since() < milliseconds(6500) || !stalled()) {
+    failLoop(program, "sessions: the camera was not reported and reopened after its grace");
+  }
+  const auto firstReopen = since();
+  const auto counters = program.camera.counters();
+  if (counters.lastOpenWidth != 3840u || counters.lastOpenHeight != 2160u ||
+      counters.lastOpenFps != 30u) {
+    failLoop(program, "sessions: the reopen did not ask for the size and rate of the plan");
+  }
+  // A camera.start while the reopened session starts does not restart it,
+  // although the stall flag of the first session still shows.
+  std::this_thread::sleep_for(milliseconds(1500));
+  const int opensBeforeStart = sessions(program.camera.counters().opens, "camera-uhd");
+  const std::string restart = program.rpc(startRequest);
+  if (restart.find("\"reopened\":false") == std::string::npos ||
+      sessions(program.camera.counters().opens, "camera-uhd") != opensBeforeStart || !stalled()) {
+    failLoop(program, "sessions: camera.start restarted a session in its grace");
+  }
+  // No second reopen at the backoff (5 s after the first); one two windows
+  // after the new session's grace (4 s + 3 s after the first).
+  while (since() < firstReopen + milliseconds(6300)) {
+    if (reopens() != 1 || !stalled()) {
+      failLoop(program, "sessions: the reopened session was judged in its grace");
+    }
+    std::this_thread::sleep_for(milliseconds(20));
+  }
+  if (!waitUntil([&] { return reopens() >= 2; }, milliseconds(2500))) {
+    failLoop(program, "sessions: the reopened session was not reopened after its grace");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +593,7 @@ int main() {
   checkStallRecoveryOff();
   checkSlowStartingCamera();
   checkSlowCameraWarmSwitch();
+  checkStalledCameraWithSessions();
 
   ProgramLoop program(loopOptions(/*stallRecovery=*/true),
                       {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor),
@@ -641,14 +721,8 @@ int main() {
       camera.counters().recoverCalls != before.recoverCalls + 2) {
     fail("not exactly one reopen of program and PiP camera, or a reopen while an open was pending");
   }
-  // The reopen asks for the size and rate the set was opened with: the
-  // planned format is applied again (a device another app switched to
-  // another mode gets ours back).
-  if (camera.counters().lastOpenWidth != before.lastOpenWidth ||
-      camera.counters().lastOpenHeight != before.lastOpenHeight ||
-      camera.counters().lastOpenFps != before.lastOpenFps || before.lastOpenWidth == 0u) {
-    fail("the reopen did not ask for the planned capture size and rate");
-  }
+  // The size a reopen asks for: checkStalledCameraWithSessions (a plan that
+  // differs from the canvas).
   // The open of C ends; from here on C is counted.
   camera.setPendingOpens({});
   const auto pendingEnded = sinceStall();
