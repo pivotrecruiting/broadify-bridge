@@ -348,6 +348,9 @@ void rememberProgramCameraPlan(MeetingState &state, const CameraCapturePlan &pla
   std::lock_guard<std::mutex> lock(state.mutex);
   state.programCameraPlanned = true;
   state.programCameraPlan = plan;
+  // A plan recorded for the program replaces the one a pending switch
+  // waited with (the backend ended that switch).
+  state.pendingProgramCameraPlan.reset();
   if (opened) {
     state.programCameraOpenedAt = std::chrono::steady_clock::now();
   }
@@ -448,7 +451,9 @@ bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
 // camera running, and the state follows the backend instead of declaring the
 // camera stopped. A camera that has not delivered within the switch's wait
 // stays open and the switch is pending (`switch_pending` in the answer): the
-// program moves to it on its first frame (camera_warm_switch.h).
+// program moves to it on its first frame (camera_warm_switch.h). The camera on
+// air keeps the program plan and open time until then; the new camera's plan
+// waits beside it (MeetingState::pendingProgramCameraPlan).
 struct ProgramCameraStart {
   bool started = false;
   bool switchPending = false;
@@ -461,6 +466,14 @@ std::string switchPendingField(bool pending) {
   return pending ? ",\"switch_pending\":true" : "";
 }
 
+// The operator chose the camera on air: a pending switch to another camera
+// ends, and the plan it waited with goes with it.
+void cancelPendingProgramSwitch(CameraSource &camera, MeetingState &state) {
+  camera.cancelPendingProgramSwitch();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.pendingProgramCameraPlan.reset();
+}
+
 ProgramCameraStart openProgramCamera(const std::string &id, const char *failureCode,
                                      MeetingState &state, CameraSource &camera,
                                      const Options &options,
@@ -471,8 +484,14 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   // with 4K at the program rate where the host allows it.
   const CameraCapturePlan plan = planProgramCamera(state, options, cameras, cameraIndex);
   const bool started = camera.start(cameraIndex, plan.width, plan.height, options.fps);
-  if (started) {
+  const bool switchPending = started && camera.pendingProgramCameraIndex() == cameraIndex;
+  if (switchPending) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pendingProgramCameraPlan = MeetingState::PendingProgramCameraPlan{cameraIndex, plan};
+  } else if (started) {
     rememberProgramCameraPlan(state, plan);
+  }
+  if (started) {
     rememberCameraPlanReasons(state, options, cameras, camera.activeCameraSet());
     refreshCameraRotationIndex(state, cameras);
   }
@@ -484,7 +503,7 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   }
   ProgramCameraStart result;
   result.started = started;
-  result.switchPending = started && camera.pendingProgramCameraIndex() == cameraIndex;
+  result.switchPending = switchPending;
   if (!started) {
     const std::string permissionStatus = camera.cameraPermissionStatus();
     const std::string code = permissionStatus == "denied" || permissionStatus == "restricted"
@@ -993,7 +1012,7 @@ std::string handleRpc(const std::string &line,
     if (activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
       // The camera on air is the operator's choice: a pending switch to
       // another camera ends, its first frame no longer moves the program.
-      camera.cancelPendingProgramSwitch();
+      cancelPendingProgramSwitch(camera, state);
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) +
                                 ",\"selection_source\":\"native_helper\",\"opened\":false}");
     }
@@ -1066,7 +1085,7 @@ std::string handleRpc(const std::string &line,
       // `recapture` (e.g. "Restart camera" after keying was turned off) opens
       // it again when the plan asks for another size. Like camera.select of
       // it, the choice ends a pending switch to another camera.
-      camera.cancelPendingProgramSwitch();
+      cancelPendingProgramSwitch(camera, state);
       if (extractBoolField(line, "recapture", false)) {
         const CameraCapturePlan plan =
             planProgramCamera(state, options, listed.get(), cameraIndex);

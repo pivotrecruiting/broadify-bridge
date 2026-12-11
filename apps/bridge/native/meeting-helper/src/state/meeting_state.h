@@ -99,6 +99,17 @@ struct MeetingState {
   // reopen for the size to ask for again.
   bool programCameraPlanned = false;
   CameraCapturePlan programCameraPlan;
+  // The plan of the camera a pending warm switch waits for
+  // (camera_warm_switch.h; macOS and the test camera). programCameraPlan
+  // stays the plan of the camera on air until that camera takes the
+  // program; then the program loop makes this the program plan, and drops
+  // it when the switch ends otherwise (settlePendingProgramCameraPlanLocked).
+  // A control call that records a program plan, or ends the switch, drops it.
+  struct PendingProgramCameraPlan {
+    int cameraIndex = -1;
+    CameraCapturePlan plan;
+  };
+  std::optional<PendingProgramCameraPlan> pendingProgramCameraPlan;
   // The reason each camera of the open set gives on its own plan, by camera
   // index (rememberCameraPlanReasons): state.get names it for the camera in
   // the program; the requested size stays the one the set was opened at.
@@ -232,5 +243,26 @@ struct MeetingState {
   // state.get continuity; lock-free, so `mutex` is not needed for it.
   ContinuityCounters continuity;
 };
+
+// Settles MeetingState::pendingProgramCameraPlan against the backend: once
+// its camera is the program (`programIndex`, CameraSource::activeCameraIndex)
+// its plan becomes the program plan; once no switch waits for that camera
+// (`pendingIndex`, CameraSource::pendingProgramCameraIndex) it is dropped.
+// Read `pendingIndex` before `programIndex`, so a switch made between the
+// two reads still counts as made. Caller holds state.mutex.
+inline void settlePendingProgramCameraPlanLocked(MeetingState &state, int programIndex,
+                                                 int pendingIndex) {
+  if (!state.pendingProgramCameraPlan) {
+    return;
+  }
+  const int cameraIndex = state.pendingProgramCameraPlan->cameraIndex;
+  if (programIndex == cameraIndex) {
+    state.programCameraPlanned = true;
+    state.programCameraPlan = state.pendingProgramCameraPlan->plan;
+    state.pendingProgramCameraPlan.reset();
+  } else if (pendingIndex != cameraIndex) {
+    state.pendingProgramCameraPlan.reset();
+  }
+}
 
 }  // namespace broadify::meeting

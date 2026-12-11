@@ -479,9 +479,20 @@ void checkSlowCameraWarmSwitch() {
   if (!shows(program.store, kCameraAColor)) {
     failLoop(program, "warm switch: the program left camera A before the new camera delivered");
   }
+  const auto pendingPlan = [&program] {
+    std::lock_guard<std::mutex> lock(program.state.mutex);
+    return program.state.pendingProgramCameraPlan.has_value();
+  };
+  if (!pendingPlan()) {
+    failLoop(program, "warm switch: the plan of the starting standby did not wait for the switch");
+  }
   if (!watchUntil([&] { return shows(program.store, kCameraBColor); }, milliseconds(7000)) ||
       steady_clock::now() < openedAt + milliseconds(4500)) {
     failLoop(program, "warm switch: the starting standby did not take the program on its first frame");
+  }
+  // The loop makes the waiting plan the program plan once the switch is made.
+  if (!waitUntil([&] { return !pendingPlan(); }, milliseconds(1000))) {
+    failLoop(program, "warm switch: the loop did not settle the plan of the switch it saw made");
   }
   // A closed camera, opened beside the program camera, which is itself in
   // the pause after its first frame.

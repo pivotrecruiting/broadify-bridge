@@ -1900,6 +1900,84 @@ int main() {
     }
   }
 
+  // A pending warm switch keeps the capture plan of the camera on air (and
+  // its open time): the reopen size, keying, rotation and recapture decide
+  // on it. The plan of the awaited camera becomes the program plan when
+  // that camera takes the program (the program loop settles it each tick),
+  // and goes when the switch is given up or cancelled. Here the plans
+  // differ: portrait program, camera A upright with 4K at the program rate
+  // (3840x2160), camera B without (1920x1080).
+  {
+    std::atomic<int64_t> planMs{4'000'000};
+    SyntheticCameraSource planCamera(
+        {testCamera("camera-a-key", "Camera A", std::vector<uint32_t>{30u}),
+         testCamera("camera-b-key", "Camera B")},
+        [&planMs] {
+          return std::chrono::steady_clock::time_point{} +
+                 std::chrono::milliseconds(planMs.load());
+        });
+    DirectRpc rpc(planCamera, uhdPortraitOptions);
+    const std::string selectA =
+        "{\"id\":\"s29\",\"method\":\"camera.select\",\"stable_key\":\"camera-a-key\"}";
+    const std::string selectB =
+        "{\"id\":\"s30\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}";
+    // What the program loop does on each tick.
+    const auto loopTick = [&rpc, &planCamera] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      const int pendingIndex = planCamera.pendingProgramCameraIndex();
+      broadify::meeting::settlePendingProgramCameraPlanLocked(
+          rpc.state(), planCamera.activeCameraIndex(), pendingIndex);
+    };
+    const auto planWidth = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraPlan.width;
+    };
+    const auto openedAt = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().programCameraOpenedAt;
+    };
+    const auto pendingPlan = [&rpc] {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      return rpc.state().pendingProgramCameraPlan.has_value();
+    };
+    (void)rpc("{\"id\":\"s31\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const auto openedAtA = openedAt();
+    if (planWidth() != 3840u) {
+      fail("the 4K camera was not planned at 3840x2160");
+    }
+    setDelivering(planCamera, "camera-b-key", false);
+    const std::string pending = rpc(selectB);
+    loopTick();
+    if (!contains(pending, "\"switch_pending\":true") || planWidth() != 3840u ||
+        openedAt() != openedAtA || !pendingPlan()) {
+      std::cerr << pending << std::endl;
+      fail("a pending warm switch took the plan or open time of the camera it waits for");
+    }
+    // Given up at the end of B's grace: the plan of A stays.
+    planMs += 16'000;
+    loopTick();
+    if (planCamera.pendingProgramCameraIndex() != -1 || planWidth() != 3840u || pendingPlan()) {
+      fail("a given-up warm switch left the plan of the camera it waited for");
+    }
+    // Cancelled by the choice of A: the plan of A stays, at once.
+    (void)rpc(selectB);
+    (void)rpc(selectA);
+    if (planCamera.pendingProgramCameraIndex() != -1 || planWidth() != 3840u || pendingPlan()) {
+      fail("a cancelled warm switch left the plan of the camera it waited for");
+    }
+    // Made: B's first frame moves the program, and its plan becomes the
+    // program plan.
+    if (!contains(rpc(selectB), "\"switch_pending\":true")) {
+      fail("the second select of B did not leave a pending switch");
+    }
+    setDelivering(planCamera, "camera-b-key", true);
+    planMs += 100;
+    loopTick();
+    if (planCamera.activeCameraIndex() != 1 || planWidth() != 1920u || pendingPlan()) {
+      fail("a warm switch that was made did not take the plan of its camera");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }

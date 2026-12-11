@@ -2130,7 +2130,13 @@ void runFramePipeline(const Options &options,
       state.cameraRunning = camera.isRunning();
       state.cameraWanted =
           state.cameraWanted || (state.cameraRunning && !state.cameraStopping);
+      // The plan a pending warm switch waits with becomes the program plan
+      // once its camera is the program, and goes once the switch ended
+      // otherwise (the pending camera read first, see the helper).
+      const int pendingProgramIndex =
+          state.pendingProgramCameraPlan ? camera.pendingProgramCameraIndex() : -1;
       state.activeCameraIndex = camera.activeCameraIndex();
+      settlePendingProgramCameraPlanLocked(state, state.activeCameraIndex, pendingProgramIndex);
       state.screenCapture.running = screenStatus.running;
       state.screenCapture.pickerPending = screenStatus.pickerPending;
       state.screenCapture.sourceId = screenStatus.sourceId;
