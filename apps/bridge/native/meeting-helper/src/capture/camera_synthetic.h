@@ -75,9 +75,14 @@ struct SyntheticCameraCounters {
 // (planCameraSet/resolveProgramIndexAfterSet), the warm program switch
 // (decideWarmStart), reopen() as a set at the new size, and a failed set
 // that closes the cameras it was asked to drop. Every session has an id and
-// an open time (CameraStreamStatus::sessionId), as on macOS. A warm switch
-// refuses a device whose first frame comes later than the switch waits
-// (kWarmStartFirstFrameTimeout) and closes its session, without the wait.
+// a start time (CameraStreamStatus::sessionId; its stream runs from the
+// open), as on macOS. The warm switch without its wait: a device whose first
+// frame comes within kWarmStartFirstFrameTimeout takes the program at once;
+// a later one stays open as a standby and takes the program on its first
+// frame while its startup grace runs (a pending switch, settled whenever the
+// camera is read), and so does an open standby that is still starting. It
+// emits the macOS events of the pending switch (camera_program_switch_pending,
+// camera_program_switched, camera_first_frame_timeout).
 // What it does not model: asynchronous reopen jobs, their first-frame wait
 // and back-off (recoverCamera reopens at once and commits the session before
 // its first frame), sessions that are still starting (no `pending` stream),
@@ -143,6 +148,7 @@ class SyntheticCameraSource : public CameraSource {
   void setAudioLevelsEnabled(bool enabled) override;
   std::string activeCameraStableKey() const override;
   std::vector<CameraStreamStatus> openCameraStatus() const override;
+  int pendingProgramCameraIndex() const override;
 
  private:
   using TimePoint = std::chrono::steady_clock::time_point;
@@ -156,19 +162,39 @@ class SyntheticCameraSource : public CameraSource {
     uint32_t height = 0;
     uint32_t fps = 0;
     uint64_t frames = 0;
+    std::optional<TimePoint> firstFrameAt;
     TimePoint lastFrameAt{};
     TimePoint nextFrameAt{};
     std::vector<uint8_t> picture;
+  };
+
+  // A warm switch that waits for a frame of one session: the program moves
+  // to `cameraIndex` with the session's next frame after it had
+  // `framesBefore`, if that frame comes by `until` (the end of its startup
+  // grace when the switch was asked for).
+  struct PendingProgram {
+    int cameraIndex = -1;
+    std::string stableKey;
+    uint64_t sessionId = 0;
+    uint64_t framesBefore = 0;
+    TimePoint until{};
   };
 
   TimePoint now() const;
   bool applySet(const std::vector<int> &cameraIndices, uint32_t width,
                 uint32_t height, uint32_t fps);
   // Opens a session of the device at `cameraIndex` beside the running ones
-  // and makes it the program camera; `awaitFirstFrame` refuses a device that
-  // delivers nothing (the macOS first-frame wait, without the wait).
+  // and makes it the program camera. With `awaitFirstFrame` only a device
+  // that delivers within the switch's wait takes the program at once; any
+  // other stays open and the switch waits for its first frame.
   bool openAndTakeProgram(int cameraIndex, uint32_t width, uint32_t height,
                           uint32_t fps, bool awaitFirstFrame);
+  // The program moves to the open `stream` at `cameraIndex` on its next frame
+  // (a pending switch).
+  void awaitProgramLocked(int cameraIndex, const Stream &stream);
+  // Settles a pending switch as of `at`: the program moves on the awaited
+  // frame; a session that went away or no frame by its end gives it up.
+  void settlePendingProgramLocked(TimePoint at) const;
   const SyntheticCameraDevice *listedDeviceLocked(int cameraIndex) const;
   bool deliversLocked(const std::string &stableKey) const;
   // Applies `change` to the script with every stream advanced to now; a
@@ -193,7 +219,9 @@ class SyntheticCameraSource : public CameraSource {
   // Open sessions keyed by the camera index they were opened under (as in
   // both platform backends); advanced on read.
   mutable std::map<int, Stream> streams_;
-  int programIndex_ = 0;
+  // A pending switch moves it when the camera is read.
+  mutable int programIndex_ = 0;
+  mutable std::optional<PendingProgram> pendingProgram_;
   bool running_ = false;
   std::string lastError_;
   std::string stickyError_;

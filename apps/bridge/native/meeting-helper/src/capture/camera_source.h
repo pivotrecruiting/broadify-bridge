@@ -186,6 +186,10 @@ class CameraSource {
   // runs, a control call opens them): the program loop's stall watch does not
   // count them meanwhile. Empty on backends without reopen jobs.
   virtual std::vector<std::string> pendingCameraOpens() const { return {}; }
+  // The open camera a warm switch waits for (camera_warm_switch.h): the
+  // program moves to it on its next frame; -1 when no switch is pending
+  // (and on backends without a warm switch).
+  virtual int pendingProgramCameraIndex() const { return -1; }
 
   // --- Recovery -------------------------------------------------------------
   // Reopen ONE camera by its stable identity after a stall, a runtime error

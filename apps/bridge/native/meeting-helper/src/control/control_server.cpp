@@ -446,11 +446,20 @@ bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
 // On macOS the backend keeps the running program camera on air until the new
 // one delivers (warm switch); a failed switch therefore leaves the previous
 // camera running, and the state follows the backend instead of declaring the
-// camera stopped.
+// camera stopped. A camera that has not delivered within the switch's wait
+// stays open and the switch is pending (`switch_pending` in the answer): the
+// program moves to it on its first frame (camera_warm_switch.h).
 struct ProgramCameraStart {
   bool started = false;
+  bool switchPending = false;
   std::string errorResponse;
 };
+
+// `,"switch_pending":true` for an answer whose switch is pending, else
+// nothing (the answers without a pending switch stay as they were).
+std::string switchPendingField(bool pending) {
+  return pending ? ",\"switch_pending\":true" : "";
+}
 
 ProgramCameraStart openProgramCamera(const std::string &id, const char *failureCode,
                                      MeetingState &state, CameraSource &camera,
@@ -475,6 +484,7 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   }
   ProgramCameraStart result;
   result.started = started;
+  result.switchPending = started && camera.pendingProgramCameraIndex() == cameraIndex;
   if (!started) {
     const std::string permissionStatus = camera.cameraPermissionStatus();
     const std::string code = permissionStatus == "denied" || permissionStatus == "restricted"
@@ -984,13 +994,22 @@ std::string handleRpc(const std::string &line,
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) +
                                 ",\"selection_source\":\"native_helper\",\"opened\":false}");
     }
+    // The camera a pending switch already waits for: it is open and takes
+    // the program on its next frame; opening it again would restart it.
+    if (camera.pendingProgramCameraIndex() == cameraIndex) {
+      return okResponse(id, "{\"ok\":true,\"camera_index\":" +
+                                std::to_string(camera.activeCameraIndex()) +
+                                ",\"selection_source\":\"native_helper\",\"opened\":false" +
+                                switchPendingField(true) + "}");
+    }
     const ProgramCameraStart opened = openProgramCamera(
         id, "camera_select_failed", state, camera, options, listed.get(), cameraIndex);
     if (!opened.started) {
       return opened.errorResponse;
     }
     return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) +
-                              ",\"selection_source\":\"native_helper\",\"opened\":true}");
+                              ",\"selection_source\":\"native_helper\",\"opened\":true" +
+                              switchPendingField(opened.switchPending) + "}");
   }
 
   if (method == "camera.start") {
@@ -1061,12 +1080,20 @@ std::string handleRpc(const std::string &line,
       state.activeCameraIndex = cameraIndex;
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) + ",\"backend\":\"native\",\"reopened\":false}");
     }
+    // The camera a pending switch already waits for (camera.select opened
+    // it): it takes the program on its next frame; no second open.
+    if (camera.pendingProgramCameraIndex() == cameraIndex) {
+      return okResponse(id, "{\"ok\":true,\"camera_index\":" +
+                                std::to_string(camera.activeCameraIndex()) +
+                                ",\"backend\":\"native\",\"reopened\":false" +
+                                switchPendingField(true) + "}");
+    }
     const ProgramCameraStart opened = openProgramCamera(
         id, "camera_start_failed", state, camera, options, listed.get(), cameraIndex);
     if (!opened.started) {
       return opened.errorResponse;
     }
-    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true}");
+    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true" + switchPendingField(opened.switchPending) + "}");
   }
 
   // The machine woke or was unlocked (the desktop app's power hook). No

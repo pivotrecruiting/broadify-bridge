@@ -1,5 +1,7 @@
 #pragma once
 
+#include "capture/camera_startup_grace.h"
+
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -14,14 +16,20 @@ enum class WarmStartAction {
   // The target is open at the requested size and delivering frames: only the
   // program pointer moves (seamless cut, no device work).
   SwitchPointer,
-  // The target is not open (or open at another size while a different
-  // camera is the program): open it beside the running program camera and
+  // The target is not open: open it beside the running program camera and
   // move the pointer on its first frame; the program keeps running meanwhile.
   OpenAndSwap,
-  // The target is the program camera itself and stale (no fresh frames, or
-  // another size): close it and open it again. Two sessions on the same
-  // device with different formats are not safe, so no overlap here.
+  // The target is open but stale after its startup grace, or open at another
+  // size: close it and open it again (a standby then takes the program on
+  // its first frame, like OpenAndSwap; the program camera itself at once).
+  // Two sessions on the same device with different formats are not safe, so
+  // no overlap here.
   CloseAndOpen,
+  // The target is an open standby (not the program) at the requested size
+  // that is still in its startup grace (no frame yet, or a pause of its first
+  // seconds): its session is kept and the pointer moves on its next frame.
+  // Closing it would restart the stream it is waiting for.
+  SwitchOnFrame,
 };
 
 // Facts about the target camera's open stream, if any.
@@ -31,17 +39,23 @@ struct WarmStartTarget {
   bool sameSize = false;
   bool hasFrame = false;
   uint64_t lastFrameNs = 0;
+  // Its session is in its startup grace (camera_startup_grace.h).
+  bool starting = false;
 };
 
 // A stream counts as delivering while its newest frame is younger than this.
 constexpr uint64_t kWarmFrameMaxAgeNs = 2'000'000'000ull;
 
-// How long a camera opened by a warm switch (OpenAndSwap, or CloseAndOpen of
-// a camera that is not the program) may take to deliver its first frame
-// before the switch is given up: its session is closed and the program stays
-// on the old camera. The control call blocks the control channel meanwhile,
-// so this stays short; a reopen after a stall waits longer
-// (kCameraReopenFirstFrameTimeout).
+// How long the control call of a warm switch (OpenAndSwap, SwitchOnFrame, or
+// CloseAndOpen of a camera that is not the program) waits for the frame that
+// moves the program. It blocks the control channel meanwhile, so this stays
+// short. A camera that has not delivered by then keeps its session as an
+// open standby and the switch stays pending: the program moves to it on its
+// next frame while the session's startup grace runs
+// (cameraStartupGraceEnd). A frame after that, or the end of the session (a
+// stall reopen after the grace), gives the switch up
+// (camera_first_frame_timeout) and the program stays. Any later control call
+// that opens cameras or moves the program replaces a pending switch.
 inline constexpr auto kWarmStartFirstFrameTimeout = std::chrono::seconds(4);
 
 inline WarmStartAction decideWarmStart(bool running, const WarmStartTarget &target,
@@ -58,8 +72,13 @@ inline WarmStartAction decideWarmStart(bool running, const WarmStartTarget &targ
   if (target.sameSize && fresh) {
     return WarmStartAction::SwitchPointer;
   }
+  if (target.sameSize && target.starting && !target.isProgram) {
+    return WarmStartAction::SwitchOnFrame;
+  }
   // Open but stale or at another size: the same device must not be opened a
-  // second time while its first session runs.
+  // second time while its first session runs. Whether a stalled program
+  // camera is restarted at all is the control server's call (camera.start
+  // spares one in its startup grace).
   return WarmStartAction::CloseAndOpen;
 }
 

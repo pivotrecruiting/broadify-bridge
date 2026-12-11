@@ -437,34 +437,50 @@ int main() {
     stopServer();
     fail("camera.select of the running program camera opened it again");
   }
-  // A failed warm switch (the new camera never delivers) keeps the program
-  // on the camera that was on air: no camera_running:false, no -1 pointer.
+  // A warm switch to a camera that has not delivered keeps the program on
+  // the camera that was on air: no camera_running:false, no -1 pointer. The
+  // new camera stays open and the switch is pending (the answer says so); a
+  // second select or start of it opens nothing, and its first frame moves
+  // the program.
   setDelivering(camera, "camera-c-key", false);
-  const std::string failedSwitch =
+  const int opensOfCBefore = sessions(camera.counters().opens, "camera-c-key");
+  const std::string pendingSwitch =
       rpc("{\"id\":\"4a3\",\"method\":\"camera.start\","
                           "\"camera_index\":2}");
-  if (!contains(failedSwitch, "camera_start_failed") ||
-      !contains(failedSwitch, "delivered no frame")) {
+  if (!contains(pendingSwitch, "\"ok\":true") ||
+      !contains(pendingSwitch, "\"camera_index\":1") ||
+      !contains(pendingSwitch, "\"switch_pending\":true")) {
     stopServer();
-    fail("failed warm switch did not answer camera_start_failed with the reason");
+    fail("a warm switch to a camera without a frame did not answer a pending switch");
   }
   {
-    const std::string afterFailure = rpc("{\"id\":\"4a4\",\"method\":\"state.get\"}");
-    if (!contains(afterFailure, "\"camera_running\":true") ||
-        !contains(afterFailure, "\"active_camera_index\":1") ||
-        !contains(afterFailure, "\"active_camera_stable_key\":\"camera-b-key\"")) {
+    const std::string pendingState = rpc("{\"id\":\"4a4\",\"method\":\"state.get\"}");
+    if (!contains(pendingState, "\"camera_running\":true") ||
+        !contains(pendingState, "\"active_camera_index\":1") ||
+        !contains(pendingState, "\"active_camera_stable_key\":\"camera-b-key\"")) {
       stopServer();
-      fail("failed warm switch marked the running camera as stopped");
+      fail("a pending warm switch marked the running camera as stopped or moved the program");
     }
   }
-  const std::string failedSelect =
+  const std::string pendingSelect =
       rpc("{\"id\":\"4a5\",\"method\":\"camera.select\","
                           "\"camera_index\":2}");
-  if (!contains(failedSelect, "camera_select_failed") || camera.activeCameraIndex() != 1) {
+  const std::string pendingStart =
+      rpc("{\"id\":\"4a6\",\"method\":\"camera.start\","
+                          "\"camera_index\":2}");
+  if (!contains(pendingSelect, "\"opened\":false") ||
+      !contains(pendingSelect, "\"switch_pending\":true") ||
+      !contains(pendingStart, "\"reopened\":false") ||
+      !contains(pendingStart, "\"switch_pending\":true") || camera.activeCameraIndex() != 1 ||
+      sessions(camera.counters().opens, "camera-c-key") != opensOfCBefore + 1) {
     stopServer();
-    fail("failed opening select did not answer camera_select_failed or moved the pointer");
+    fail("a select or start of the camera a switch waits for opened it again");
   }
   setDelivering(camera, "camera-c-key", true);
+  if (camera.activeCameraIndex() != 2) {
+    stopServer();
+    fail("the first frame of the camera a switch waits for did not move the program");
+  }
 
   // recording.start parses the codec of the recording format (ADR-0010). A
   // name this helper does not know is refused with the stable token before

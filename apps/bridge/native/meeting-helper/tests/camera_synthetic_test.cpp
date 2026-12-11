@@ -123,12 +123,35 @@ int main() {
   CHECK(camera.start(1, 64, 36, 30));
   CHECK(camera.activeCameraIndex() == 1);
   CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
-  // A camera that delivers nothing does not take the program.
+  // A camera that delivers nothing does not take the program: it stays open
+  // as a standby and the switch waits for its frame (pending). Its first
+  // frame moves the program.
   camera.setDeviceOrder({"a", "b", "c"});
   CHECK(camera.updateDevice("c", [](SyntheticCameraDevice &script) { script.delivering = false; }));
-  CHECK(!camera.start(2, 64, 36, 30));
-  CHECK(contains(camera.lastError(), "delivered no frame"));
+  CHECK(camera.start(2, 64, 36, 30));
+  CHECK(camera.activeCameraIndex() == 1 && camera.pendingProgramCameraIndex() == 2);
+  CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+  advance(2000);
   CHECK(camera.activeCameraIndex() == 1);
+  CHECK(camera.updateDevice("c", [](SyntheticCameraDevice &script) { script.delivering = true; }));
+  CHECK(camera.activeCameraIndex() == 2 && camera.pendingProgramCameraIndex() == -1);
+  // Selected again while it stalls in its grace: kept, no new session; the
+  // switch is given up when no frame comes by the end of the grace (15 s
+  // after its open), and the program stays.
+  CHECK(camera.start(1, 64, 36, 30));
+  CHECK(camera.updateDevice("c", [](SyntheticCameraDevice &script) { script.delivering = false; }));
+  advance(3000);
+  {
+    const auto before = camera.counters();
+    CHECK(camera.start(2, 64, 36, 30));
+    CHECK(camera.activeCameraIndex() == 1 && camera.pendingProgramCameraIndex() == 2);
+    CHECK(camera.counters().opens.at("c") == before.opens.at("c"));
+    advance(10'000);
+    CHECK(camera.activeCameraIndex() == 1 && camera.pendingProgramCameraIndex() == -1);
+    CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+    CHECK(camera.counters().closes.count("c") == 0u);
+  }
+  CHECK(camera.startSet({0, 1}, 64, 36, 30));
 
   // Slow open: the set waits for the slowest camera (real time).
   CHECK(camera.updateDevice("c", [](SyntheticCameraDevice &script) {
@@ -220,11 +243,13 @@ int main() {
     CHECK(contains(error, "stable_key is required"));
   }
 
-  // Slow start: every session has its own id and open time; its first frame
-  // comes `firstFrameDelay` after the open, the second `startupGap` after
-  // the first, then one per 1/fps. A reopen is a new session with the same
-  // slow start. A warm switch refuses a camera whose first frame comes later
-  // than the switch waits (4 s) and closes its session.
+  // Slow start: every session has its own id and start time; its first
+  // frame comes `firstFrameDelay` after the open, the second `startupGap`
+  // after the first, then one per 1/fps. A reopen is a new session with the
+  // same slow start. A warm switch to a camera whose first frame comes later
+  // than the switch waits (4 s) keeps its session open and moves the program
+  // on that frame; so does a switch to an open standby that is still
+  // starting. A frame after the session's startup grace comes too late.
   {
     std::atomic<int64_t> slowMs{50'000};
     const auto step = [&slowMs](int64_t ms) { slowMs += ms; };
@@ -257,17 +282,44 @@ int main() {
 
     CHECK(slowCamera.startSet({0}, 64, 36, 30));
     const auto before = slowCamera.counters();
-    CHECK(!slowCamera.start(1, 64, 36, 30));
-    CHECK(contains(slowCamera.lastError(), "delivered no frame"));
-    CHECK(slowCamera.activeCameraIndex() == 0);
+    CHECK(slowCamera.start(1, 64, 36, 30));
+    CHECK(slowCamera.lastError().empty());
+    CHECK(slowCamera.activeCameraIndex() == 0 && slowCamera.pendingProgramCameraIndex() == 1);
     CHECK(slowCamera.counters().opens.at("slow") == before.opens.at("slow") + 1);
-    CHECK(slowCamera.counters().closes.at("slow") == before.closes.at("slow") + 1);
-    // Within the 4 s the switch takes it (without the wait).
+    CHECK(slowCamera.counters().closes.at("slow") == before.closes.at("slow"));
+    step(4999);
+    CHECK(slowCamera.activeCameraIndex() == 0);
+    step(1);
+    CHECK(slowCamera.activeCameraIndex() == 1 && slowCamera.pendingProgramCameraIndex() == -1);
+    // An open standby in the pause after its first frame: kept, and the
+    // program moves on its second frame.
+    CHECK(slowCamera.startSet({0, 1}, 64, 36, 30));
+    CHECK(slowCamera.activeCameraIndex() == 0);
+    step(2500);
+    CHECK(slowCamera.start(1, 64, 36, 30));
+    CHECK(slowCamera.activeCameraIndex() == 0 && slowCamera.pendingProgramCameraIndex() == 1);
+    step(500);
+    CHECK(slowCamera.activeCameraIndex() == 1);
+    CHECK(slowCamera.counters().opens.at("slow") == before.opens.at("slow") + 1);
+    // A first frame after the grace does not move the program; the session
+    // stays open as a standby.
+    CHECK(slowCamera.updateDevice("slow", [](SyntheticCameraDevice &script) {
+      script.firstFrameDelay = milliseconds(20'000);
+    }));
+    CHECK(slowCamera.startSet({0}, 64, 36, 30));
+    CHECK(slowCamera.start(1, 64, 36, 30));
+    step(15'000);
+    CHECK(slowCamera.activeCameraIndex() == 0 && slowCamera.pendingProgramCameraIndex() == -1);
+    step(5'000);
+    CHECK(slowCamera.activeCameraIndex() == 0);
+    CHECK((slowCamera.activeCameraSet() == std::vector<int>{0, 1}));
+    // Within the 4 s the switch takes it at once (without the wait).
     CHECK(slowCamera.updateDevice("slow", [](SyntheticCameraDevice &script) {
       script.firstFrameDelay = milliseconds(3000);
     }));
+    CHECK(slowCamera.startSet({0}, 64, 36, 30));
     CHECK(slowCamera.start(1, 64, 36, 30));
-    CHECK(slowCamera.activeCameraIndex() == 1);
+    CHECK(slowCamera.activeCameraIndex() == 1 && slowCamera.pendingProgramCameraIndex() == -1);
 
     std::string error;
     CHECK(contains(slowCamera.applyFaultRequest(

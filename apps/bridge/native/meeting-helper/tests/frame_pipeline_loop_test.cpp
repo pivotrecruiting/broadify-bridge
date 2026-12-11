@@ -412,6 +412,100 @@ void checkSlowStartingCamera() {
   }
 }
 
+// Events of `type` since `since`.
+int eventsOf(uint64_t since, const char *type) {
+  const std::string needle = std::string("\"type\":\"") + type + "\"";
+  int count = 0;
+  for (const auto &event : broadify::helper::recentHelperEvents(since)) {
+    if (event.line.find(needle) != std::string::npos) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// A warm switch to a camera that needs seconds for its first frame, while
+// another camera is on air (recovery on, sessions as on macOS). Chosen as an
+// open standby that is still starting, it keeps its session and takes the
+// program on its first frame; chosen while closed, it is opened beside the
+// program camera and does the same. The answer says the switch is pending,
+// the old camera stays on air until then, and nothing is reported as
+// stalled, reopened or given up. Before, the switch closed the starting
+// standby, opened it again, waited 4 s and gave up; every new choice
+// restarted the camera.
+void checkSlowCameraWarmSwitch() {
+  SyntheticCameraDevice slowB = device("camera-slow-b", kCameraBColor);
+  slowB.firstFrameDelay = milliseconds(5000);
+  slowB.startupGap = milliseconds(3500);
+  SyntheticCameraDevice slowC = device("camera-slow-c", kCameraCColor);
+  slowC.firstFrameDelay = milliseconds(5000);
+  slowC.startupGap = milliseconds(3500);
+  ProgramLoop program(loopOptions(/*stallRecovery=*/true),
+                      {device("camera-a", kCameraAColor), slowB, slowC});
+  program.camera.reportsSessions.store(true);
+  const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+  bool stalledSeen = false;
+  const auto watchUntil = [&](const std::function<bool()> &done, milliseconds timeout) {
+    return waitUntil(
+        [&] {
+          {
+            std::lock_guard<std::mutex> lock(program.state.mutex);
+            stalledSeen = stalledSeen || program.state.cameraStalled;
+          }
+          return done();
+        },
+        timeout);
+  };
+  const auto openedAt = steady_clock::now();
+  if (program.rpc("{\"id\":\"ws1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
+                  "\"camera_stable_keys\":[\"camera-a\",\"camera-slow-b\"]}")
+              .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return shows(program.store, kCameraAColor); }, milliseconds(3000))) {
+    failLoop(program, "warm switch: camera A did not come on air");
+  }
+  // The open standby, still waiting for its first frame.
+  const std::string selected = program.rpc(
+      "{\"id\":\"ws2\",\"method\":\"camera.select\",\"stable_key\":\"camera-slow-b\"}");
+  if (selected.find("\"ok\":true") == std::string::npos ||
+      selected.find("\"switch_pending\":true") == std::string::npos) {
+    failLoop(program, "warm switch: selecting a starting standby did not leave a pending switch");
+  }
+  if (!shows(program.store, kCameraAColor)) {
+    failLoop(program, "warm switch: the program left camera A before the new camera delivered");
+  }
+  if (!watchUntil([&] { return shows(program.store, kCameraBColor); }, milliseconds(7000)) ||
+      steady_clock::now() < openedAt + milliseconds(4500)) {
+    failLoop(program, "warm switch: the starting standby did not take the program on its first frame");
+  }
+  // A closed camera, opened beside the program camera, which is itself in
+  // the pause after its first frame.
+  const std::string started = program.rpc(
+      "{\"id\":\"ws3\",\"method\":\"camera.start\",\"stable_key\":\"camera-slow-c\"}");
+  const auto startedAt = steady_clock::now();
+  if (started.find("\"ok\":true") == std::string::npos ||
+      started.find("\"switch_pending\":true") == std::string::npos ||
+      !shows(program.store, kCameraBColor)) {
+    failLoop(program, "warm switch: starting a closed slow camera did not leave a pending switch");
+  }
+  if (!watchUntil([&] { return shows(program.store, kCameraCColor); }, milliseconds(7000)) ||
+      steady_clock::now() < startedAt + milliseconds(4500)) {
+    failLoop(program, "warm switch: the opened camera did not take the program on its first frame");
+  }
+  const auto counters = program.camera.counters();
+  if (sessions(counters.opens, "camera-slow-b") != 1 ||
+      sessions(counters.opens, "camera-slow-c") != 1 || counters.recoverCalls != 0) {
+    failLoop(program, "warm switch: a starting camera was opened again");
+  }
+  if (stalledSeen || eventsOf(eventsBefore, "camera_stalled") != 0 ||
+      eventsOf(eventsBefore, "camera_first_frame_timeout") != 0) {
+    failLoop(program, "warm switch: a starting camera was reported as stalled or given up");
+  }
+  if (eventsOf(eventsBefore, "camera_program_switch_pending") != 2 ||
+      eventsOf(eventsBefore, "camera_program_switched") != 2) {
+    failLoop(program, "warm switch: the pending switches were not reported");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -419,6 +513,7 @@ int main() {
   checkFramebusOpenFailureKeepsPicture();
   checkStallRecoveryOff();
   checkSlowStartingCamera();
+  checkSlowCameraWarmSwitch();
 
   ProgramLoop program(loopOptions(/*stallRecovery=*/true),
                       {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor),

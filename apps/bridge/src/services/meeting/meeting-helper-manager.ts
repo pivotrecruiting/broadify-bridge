@@ -101,6 +101,10 @@ const CAMERA_STATUS_EVENT_TYPES = new Set<string>([
   "camera_interrupted",
   "camera_resumed",
   "camera_program_switched",
+  // A warm switch waits for the first frame of a slowly starting camera; the
+  // program moves on that frame (camera_program_switched) or the switch is
+  // given up (camera_first_frame_timeout).
+  "camera_program_switch_pending",
   "camera_first_frame_timeout",
 ]);
 // Camera health events that also raise one error event (toast) per episode,

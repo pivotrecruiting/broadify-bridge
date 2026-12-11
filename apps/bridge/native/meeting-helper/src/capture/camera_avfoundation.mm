@@ -6,6 +6,7 @@
 #include "capture/camera_frame_recycler.h"
 #include "capture/camera_reopen_policy.h"
 #include "capture/camera_set_plan.h"
+#include "capture/camera_startup_grace.h"
 #include "capture/camera_warm_switch.h"
 #include "capture/capture_format_selection.h"
 #include "macos/macos_app.h"
@@ -316,6 +317,7 @@ class AvFoundationCameraSource final : public CameraSource {
       setErrorLocked("Requested camera is not open; start it instead of selecting it.");
       return false;
     }
+    pendingProgramToken_ = 0;
     programIndex_ = camera->cameraIndex;
     if (running_) {
       programCameraId_ = streams_[programIndex_]->cameraId;
@@ -326,9 +328,12 @@ class AvFoundationCameraSource final : public CameraSource {
 
   // Warm program switch (camera_warm_switch.h): a camera that is open and
   // delivering only gets the program pointer; a closed one is opened beside
-  // the running program camera and takes over on its first frame; the
-  // program camera itself, when stale or at another size, is closed and
-  // opened again. Other open cameras stay open as warm standbys.
+  // the running program camera and takes over on its first frame; an open
+  // standby that is still starting is kept and takes over on its next frame;
+  // the program camera itself, when stale or at another size, is closed and
+  // opened again. A camera that has not delivered within
+  // kWarmStartFirstFrameTimeout stays open and the switch stays pending.
+  // Other open cameras stay open as warm standbys.
   bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
     @autoreleasepool {
       int resolvedIndex = cameraIndex;
@@ -352,12 +357,18 @@ class AvFoundationCameraSource final : public CameraSource {
 
       WarmStartTarget target;
       bool running = false;
+      std::shared_ptr<CameraStream> targetStream;
+      uint64_t generation = 0;
       {
         std::lock_guard<std::mutex> lock(mutex_);
+        // A new start replaces a pending warm switch.
+        pendingProgramToken_ = 0;
         running = running_;
+        generation = sessionGeneration_;
         const auto it = streams_.find(resolvedIndex);
         if (it != streams_.end()) {
           const CameraStream &stream = *it->second;
+          targetStream = it->second;
           target.open = true;
           target.isProgram = programIndex_ == resolvedIndex;
           target.sameSize = stream.cameraId == camera->cameraId &&
@@ -366,6 +377,7 @@ class AvFoundationCameraSource final : public CameraSource {
                             stream.requestedFps == fps;
           target.hasFrame = stream.hasFrame;
           target.lastFrameNs = stream.latestFrame.timestampNs;
+          target.starting = startingLocked(stream, std::chrono::steady_clock::now());
         }
       }
       switch (decideWarmStart(running, target, nowNs())) {
@@ -381,6 +393,8 @@ class AvFoundationCameraSource final : public CameraSource {
         }
         case WarmStartAction::OpenAndSwap:
           return openAndTakeProgram(*camera, width, height, fps, /*awaitFirstFrame=*/true);
+        case WarmStartAction::SwitchOnFrame:
+          return awaitProgramSwitch(*camera, targetStream, generation);
         case WarmStartAction::CloseAndOpen: {
           std::shared_ptr<CameraStream> old;
           {
@@ -458,6 +472,8 @@ class AvFoundationCameraSource final : public CameraSource {
           presentIds.push_back(camera.cameraId);
         }
         reopenJobs_.beginCameraSet(call, requestedIds, presentIds, width, height, fps);
+        // A set or a re-plan defines the program: it replaces a pending switch.
+        pendingProgramToken_ = 0;
         for (const auto &entry : streams_) {
           OpenCameraStream open;
           open.cameraId = entry.second->cameraId;
@@ -620,6 +636,7 @@ class AvFoundationCameraSource final : public CameraSource {
         }
         streams_.clear();
         running_ = false;
+        pendingProgramToken_ = 0;
         programCameraId_.clear();
         stickyError_.clear();
         stickyErrorAtMs_ = 0;
@@ -646,6 +663,7 @@ class AvFoundationCameraSource final : public CameraSource {
       return false;
     }
     // Seamless: all cameras are already running; only the program pointer moves.
+    pendingProgramToken_ = 0;
     programIndex_ = cameraIndex;
     programCameraId_ = it->second->cameraId;
     lastError_.clear();
@@ -698,6 +716,15 @@ class AvFoundationCameraSource final : public CameraSource {
   std::vector<std::string> pendingCameraOpens() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return reopenJobs_.pendingOpens();
+  }
+
+  int pendingProgramCameraIndex() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pendingProgramToken_ == 0u) {
+      return -1;
+    }
+    const auto stream = streamsByToken_.find(pendingProgramToken_);
+    return stream == streamsByToken_.end() ? -1 : stream->second->cameraIndex;
   }
 
   bool copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
@@ -909,19 +936,52 @@ class AvFoundationCameraSource final : public CameraSource {
       return;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = streamsByToken_.find(streamToken);
-    if (it == streamsByToken_.end()) {
-      return;  // Stream was torn down between delivery and lock.
+    bool switched = false;
+    bool givenUp = false;
+    int cameraIndex = -1;
+    std::string label;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = streamsByToken_.find(streamToken);
+      if (it == streamsByToken_.end()) {
+        return;  // Stream was torn down between delivery and lock.
+      }
+      CameraStream &stream = *it->second;
+      CameraFrameRecycler::publish(stream.latestFrame, stream.spareRgba, std::move(frame));
+      stream.lastFrameAt = std::chrono::steady_clock::now();
+      ++stream.frames;
+      if (!stream.hasFrame) {
+        stream.hasFrame = true;
+        stream.firstFrameAt = stream.lastFrameAt;
+        // A warm switch or a reopen waits for exactly this.
+        frameCv_.notify_all();
+      }
+      if (pendingProgramToken_ == streamToken) {
+        // The frame a pending warm switch waits for: it moves the program
+        // while the session's startup grace runs; a later one gives the
+        // switch up and the program stays.
+        pendingProgramToken_ = 0;
+        const auto committed = streams_.find(stream.cameraIndex);
+        switched = running_ && committed != streams_.end() &&
+                   committed->second.get() == &stream &&
+                   stream.lastFrameAt <= pendingProgramUntil_;
+        givenUp = !switched;
+        if (switched) {
+          programIndex_ = stream.cameraIndex;
+          programCameraId_ = stream.cameraId;
+          stickyError_.clear();
+          stickyErrorAtMs_ = 0;
+        }
+        cameraIndex = stream.cameraIndex;
+        label = stream.label;
+        frameCv_.notify_all();
+      }
     }
-    CameraStream &stream = *it->second;
-    CameraFrameRecycler::publish(stream.latestFrame, stream.spareRgba, std::move(frame));
-    stream.lastFrameAt = std::chrono::steady_clock::now();
-    ++stream.frames;
-    if (!stream.hasFrame) {
-      stream.hasFrame = true;
-      // A warm switch or a reopen waits for exactly this.
-      frameCv_.notify_all();
+    if (switched) {
+      emitCameraSessionEvent("camera_program_switched", cameraIndex, "first_frame");
+    }
+    if (givenUp) {
+      emitCameraSessionEvent("camera_first_frame_timeout", cameraIndex, label);
     }
   }
 
@@ -1028,6 +1088,9 @@ class AvFoundationCameraSource final : public CameraSource {
     bool hasFrame = false;
     uint64_t frames = 0;
     std::chrono::steady_clock::time_point lastFrameAt{};
+    // Its first frame (the startup grace runs at least kCameraFirstFrameGrace
+    // past it).
+    std::optional<std::chrono::steady_clock::time_point> firstFrameAt;
     // startRunning and the format re-apply returned (set by startStreams;
     // guarded by mutex_), and when: the stream runs in the planned format
     // from then on, and its startup grace counts from there
@@ -1082,6 +1145,15 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   void setErrorLocked(const std::string &error) { lastError_ = error; }
+
+  // The session of `stream` is in its startup grace at `now`
+  // (camera_startup_grace.h); one whose start has not returned is too.
+  // Caller holds mutex_.
+  static bool startingLocked(const CameraStream &stream,
+                             std::chrono::steady_clock::time_point now) {
+    return !stream.sessionStarted ||
+           now < cameraStartupGraceEnd(stream.startedAt, stream.firstFrameAt);
+  }
 
   static const CameraInfo *findCamera(const std::vector<CameraInfo> &cameras, int cameraIndex) {
     const auto it = std::find_if(cameras.begin(), cameras.end(),
@@ -1415,11 +1487,16 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   // Opens `camera` beside whatever runs and makes it the program: at once, or
-  // only when its first frame arrived (the running program camera stays on
-  // air meanwhile; on failure or timeout it simply stays). Other open cameras
-  // stay open as warm standbys.
+  // (`awaitFirstFrame`) as an open standby that takes the program on its
+  // first frame (awaitProgramSwitch); the running program camera stays on
+  // air meanwhile. Other open cameras stay open as warm standbys.
   bool openAndTakeProgram(const CameraInfo &camera, uint32_t width, uint32_t height,
                           uint32_t fps, bool awaitFirstFrame) {
+    uint64_t generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      generation = sessionGeneration_;
+    }
     std::string openError;
     auto stream =
         openStream(camera.cameraIndex, camera.cameraId, width, height, fps, openError);
@@ -1430,39 +1507,95 @@ class AvFoundationCameraSource final : public CameraSource {
       return false;
     }
     startStreams({stream});
-    if (awaitFirstFrame && !waitForFirstFrame(stream, kWarmStartFirstFrameTimeout)) {
-      closeStream(stream);
-      std::ostringstream message;
-      message << "Camera \"" << camera.label << "\" delivered no frame within "
-              << std::chrono::duration_cast<std::chrono::seconds>(kWarmStartFirstFrameTimeout)
-                     .count()
-              << " s; the program stays on the current camera.";
-      emitCameraSessionEvent("camera_first_frame_timeout", camera.cameraIndex, camera.label);
-      std::lock_guard<std::mutex> lock(mutex_);
-      lastError_ = message.str();
-      setStickyErrorLocked(lastError_);
-      return false;
-    }
     std::shared_ptr<CameraStream> replaced;
+    bool stopped = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const auto it = streams_.find(camera.cameraIndex);
-      if (it != streams_.end() && it->second != stream) {
-        replaced = it->second;
+      stopped = sessionGeneration_ != generation;
+      if (!stopped) {
+        // Committed now, also while it waits for its first frame: a session
+        // that is still starting is never closed for being late.
+        const auto it = streams_.find(camera.cameraIndex);
+        if (it != streams_.end() && it->second != stream) {
+          replaced = it->second;
+        }
+        streams_[camera.cameraIndex] = stream;
+        reopenJobs_.end(camera.cameraId);
+        running_ = true;
+        permissionStatus_ = "authorized";
+        if (!awaitFirstFrame) {
+          programIndex_ = camera.cameraIndex;
+          programCameraId_ = camera.cameraId;
+          lastError_.clear();
+          stickyError_.clear();
+          stickyErrorAtMs_ = 0;
+        }
       }
-      streams_[camera.cameraIndex] = stream;
-      reopenJobs_.end(camera.cameraId);
-      programIndex_ = camera.cameraIndex;
-      programCameraId_ = camera.cameraId;
-      running_ = true;
-      permissionStatus_ = "authorized";
-      lastError_.clear();
-      stickyError_.clear();
-      stickyErrorAtMs_ = 0;
+    }
+    if (stopped) {
+      // Stopped meanwhile: the new session goes away too.
+      closeStream(stream);
+      std::lock_guard<std::mutex> lock(mutex_);
+      lastError_ = "The camera was stopped before it delivered a frame.";
+      return false;
     }
     closeStream(replaced);
-    emitCameraSessionEvent("camera_program_switched", camera.cameraIndex,
-                           awaitFirstFrame ? "first_frame" : "reopened");
+    if (!awaitFirstFrame) {
+      emitCameraSessionEvent("camera_program_switched", camera.cameraIndex, "reopened");
+      return true;
+    }
+    return awaitProgramSwitch(camera, stream, generation);
+  }
+
+  // Moves the program to `stream`, an open (committed) standby, on its next
+  // frame: the frame handler moves the pointer (handleSampleBuffer). Waits
+  // kWarmStartFirstFrameTimeout for that frame; without it the switch stays
+  // pending while the session's startup grace runs, and the call answers
+  // true (state: switch pending). False when the session or the source went
+  // away meanwhile.
+  bool awaitProgramSwitch(const CameraInfo &camera,
+                          const std::shared_ptr<CameraStream> &stream, uint64_t generation) {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      const auto committed = streams_.find(camera.cameraIndex);
+      if (!running_ || sessionGeneration_ != generation || committed == streams_.end() ||
+          committed->second != stream) {
+        lastError_ = "The camera was closed before it delivered a frame.";
+        return false;
+      }
+      const uint64_t token = stream->token;
+      pendingProgramToken_ = token;
+      pendingProgramUntil_ =
+          stream->sessionStarted
+              ? cameraStartupGraceEnd(stream->startedAt, stream->firstFrameAt)
+              : std::chrono::steady_clock::now() + kCameraStartupGrace;
+      frameCv_.wait_for(lock, kWarmStartFirstFrameTimeout, [&] {
+        return pendingProgramToken_ != token || sessionGeneration_ != generation;
+      });
+      const auto after = streams_.find(camera.cameraIndex);
+      const bool switched = running_ && sessionGeneration_ == generation &&
+                            programIndex_ == camera.cameraIndex && after != streams_.end() &&
+                            after->second == stream;
+      if (switched) {
+        lastError_.clear();
+        return true;
+      }
+      if (pendingProgramToken_ != token || sessionGeneration_ != generation) {
+        // Given up meanwhile (the session ended, a frame after its grace) or
+        // stopped: the program stays where it was.
+        if (pendingProgramToken_ == token) {
+          pendingProgramToken_ = 0;
+        }
+        std::ostringstream message;
+        message << "Camera \"" << camera.label
+                << "\" delivered no frame; the program stays on the current camera.";
+        lastError_ = message.str();
+        setStickyErrorLocked(lastError_);
+        return false;
+      }
+      lastError_.clear();
+    }
+    emitCameraSessionEvent("camera_program_switch_pending", camera.cameraIndex, "first_frame");
     return true;
   }
 
@@ -1471,12 +1604,24 @@ class AvFoundationCameraSource final : public CameraSource {
     if (stream == nullptr) {
       return;
     }
+    bool givenUp = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       // Counted once: stop() and a reopen job can both close one stream.
       if (streamsByToken_.erase(stream->token) > 0u) {
         noteCameraSessionClosed(stream->cameraId);
       }
+      if (pendingProgramToken_ == stream->token) {
+        // The session ends before the frame a warm switch waits for (a stall
+        // reopen after its grace): the switch is given up. Control calls
+        // replace a pending switch before they close anything.
+        pendingProgramToken_ = 0;
+        givenUp = true;
+        frameCv_.notify_all();
+      }
+    }
+    if (givenUp) {
+      emitCameraSessionEvent("camera_first_frame_timeout", stream->cameraIndex, stream->label);
     }
     for (id token : stream->notificationTokens) {
       [[NSNotificationCenter defaultCenter] removeObserver:token];
@@ -1885,8 +2030,15 @@ class AvFoundationCameraSource final : public CameraSource {
   }
 
   mutable std::mutex mutex_;
-  // Signalled when a stream delivers its first frame (warm switch, reopen).
+  // Signalled when a stream delivers its first frame (warm switch, reopen)
+  // and when a pending warm switch ends.
   std::condition_variable frameCv_;
+  // A pending warm switch (camera_warm_switch.h): the program moves to the
+  // session with this token on its next frame, if that comes by
+  // pendingProgramUntil_ (the end of its startup grace); 0: none. Control
+  // calls that open cameras or move the program replace it.
+  uint64_t pendingProgramToken_ = 0;
+  std::chrono::steady_clock::time_point pendingProgramUntil_{};
   bool running_ = false;
   int programIndex_ = 0;
   // Device id of the program camera: the identity a reopen follows.

@@ -1329,7 +1329,13 @@ describe("meeting-helper-manager", () => {
       );
     });
 
-    it.each(["camera_connected", "camera_interrupted", "camera_resumed", "camera_program_switched"])(
+    it.each([
+      "camera_connected",
+      "camera_interrupted",
+      "camera_resumed",
+      "camera_program_switched",
+      "camera_program_switch_pending",
+    ])(
       "forwards %s as a status publish without an error event",
       (type) => {
         const manager = new MeetingHelperManager();
