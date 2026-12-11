@@ -65,35 +65,72 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
 7. `npm run lint`, `npm run build:bridge`, `npm run test:jest`, `npm run test:release-contracts` and the helper
    ctest pass.
 
+## Plan, round 1 (review findings)
+7. One startup grace for the watch and the warm switch (`capture/camera_startup_grace.h`): 15 s from the session's
+   start (macOS: when `startRunning` and the format re-apply returned) and at least 8 s past its first frame.
+   `CameraStreamStatus::sessionStartedAt` replaces `sessionOpenedAt`; a session still starting reports the read time.
+8. The loop hands the program session's grace to the control server (`MeetingState::programCameraStarting`);
+   `camera.start` restarts a stalled program camera only outside it.
+9. Warm switch: an open standby still in its grace is kept (`SwitchOnFrame`). A new session is committed as a standby
+   at once; the call waits up to 4 s for the frame that moves the program, then answers `switch_pending: true` and the
+   frame handler moves the program on the session's next frame within its grace (else
+   `camera_first_frame_timeout`). Repeated select/start of that camera opens nothing. Test camera models it.
+10. Reopen attempts per device: the worker opens one session at a time, a session that waits for its first frame
+    does so beside other devices' jobs. Whole-set calls still join every attempt.
+11. `camera.select` RPC timeout 11 s (below the 12 s relay timeout of the fast command).
+12. Loop test: a check with sessions (grace shortened by earlier starts), a capture plan that differs from the
+    canvas, and `camera.start` in the reopened session's grace; the main stall sequence runs without sessions.
+
+## Acceptance criteria, round 1
+8. `frame_pipeline_stall_test`: a first frame at 13 s and a 6 s pause are no stall; a stop after a first frame at
+   12 s is stalled at about 21.5 s; a session whose start returns at 6 s is stalled about 16.5 s after that;
+   `programStarting` only for the program role, only with sessions, again after a reopen.
+9. `control_server_test`: `camera.start` does not restart a stalled program camera while `programCameraStarting`;
+   a warm switch to a camera without a frame answers `switch_pending`, keeps the program, a repeated select/start
+   opens nothing, its first frame moves the program.
+10. `camera_warm_switch_test`, `camera_synthetic_test`: `SwitchOnFrame` for a starting standby only; pending switch
+    on first frame, on the next frame after a pause, given up after the grace; within 4 s at once.
+11. `frame_pipeline_loop_test`: the warm switch to a slow standby and to a closed slow camera (pending, the old
+    camera stays, one session each, no stall/timeout events) fails on the old code; the sessions check fails when
+    the reopen ignores the plan and when `camera.start` ignores the grace.
+12. `camera_reopen_policy_test`: another device's job goes on beside a running attempt; fails with the old
+    single-attempt rule. `meeting-helper-timeouts.test.ts`: `camera.select` 11 s, below the relay timeout.
+
 ## Review
-- Round: 0/3
-- Verdict: self-check only; no independent review yet.
+- Round: 1/3
+- Verdict: round 1 findings fixed (1 must_fix, 3 should_fix, 3 nits).
 - Must-fix (open): none known.
+- Fixed in round 1:
+  - must_fix warm switch: pending switch, `SwitchOnFrame`, no restart on repeated choice (plan 9).
+  - should_fix grace start: grace from the stream start and past the first frame (plan 7).
+  - should_fix `camera.start` guard: uses the loop's startup grace (plan 8).
+  - should_fix single reopen worker: attempts per device (plan 10); whole-set calls still join every attempt
+    (documented under limits).
+  - nit reopen size check: now discriminating (plan 12).
+  - nit `camera.select` timeout: 11 s, not 20 s, because the relay times the fast command out at 12 s (plan 11).
+  - nit aged sessions in the loop test: main sequence without sessions, new check with sessions (plan 12).
 - Notes (non-blocking):
-  - Checked on the control path: after its 4 s the warm switch closes the new session and returns an error;
-    the program does not switch later by itself. A later switch only comes from a new `camera.start` or
-    `camera.select`, which opens the camera again. A camera that needs more than 4 s therefore cannot be
-    switched to this way; `camera.open_set` (no first-frame wait) plus the grace brings it up. Changing the warm
-    switch to stay open and switch on the first frame is a separate step with a device test. An open standby
-    without a frame counts as stale for `decideWarmStart` and is closed and reopened when selected.
-  - A control call that joins a running reopen attempt on its device can now wait up to about 15 s plus the
-    session start; `camera.start` after an attempt that never got a frame can pass its 20 s RPC timeout.
-  - A real stall within the first 15 s after an open is reported only after the grace (about 16.5 s) and
-    reopened at about 18 s.
-  - Every macOS open still starts the stream more than once (`startRunning` resets the device to its default,
-    then `verifyAppliedCaptureFormat` applies the format again). Not changed here: it is the open path and
-    needs a device test.
-  - The camera lab's first-frame limit (10 s) is shorter than the slowest first frames seen on devices.
-- Handoff to human (if any): device test of the slowly starting camera on macOS (open, standby, reopen after
-  another app reconfigured it), only after the owner's go.
+  - A pending warm switch is not in `state.get`; only the answer and the events show it.
+  - A camera set or a re-plan waits for every running reopen attempt, now up to 15 s for a first frame;
+    `camera.start`/`camera.select` of the same camera likewise; their RPC timeouts (20 s / 11 s) can pass.
+  - A real stall within the grace is reported after it (16.5 s, up to 8 s later after a late first frame).
+  - Every macOS open still starts the stream more than once (`verifyAppliedCaptureFormat`); not changed here.
+  - `CloseAndOpen` of a standby whose device then fails to open loses that standby, as before.
+- Handoff to human (if any): device test of the slowly starting camera on macOS (open, standby, warm switch to
+  it, reopen after another app reconfigured it, a second camera's reopen while the slow one waits), only after
+  the owner's go.
 
 ## Verification
-- [x] Tests pass: helper ctest 84 of 84 (serial, 98.8 s; `frame_pipeline_loop_test` 26.5 s);
-      `npm run test:jest` 250 suites, 3468 tests; `npm run test:release-contracts` 143 of 143.
+- [x] Tests pass: helper ctest 84 of 84 via `npm run test:meeting-helper-native` (126.4 s;
+      `frame_pipeline_loop_test` 50.5 s); `npm run test:jest` 250 suites, 3470 tests;
+      `npm run test:release-contracts` 143 of 143.
 - [x] Lint / type-check pass: `npm run lint` (exit 0), `npm run build:bridge` (exit 0).
 - [ ] Browser-verified (if UI-affecting): not applicable.
-- [x] Bug reproduced before the fix, gone after: the new loop check with the stall watch and loop of the base
-      commit (test camera of this branch) fails with "slow start: the starting camera was reopened"; with the
-      fix it passes. The new pure tests fail with the grace set to 0.
-- [x] Each commit builds and its six camera tests pass on its own.
+- [x] Bug reproduced before the fix, gone after: round 0 as recorded before. Round 1: the new loop warm-switch
+      check fails on the old warm switch ("selecting a starting standby did not leave a pending switch"); the
+      sessions check fails with a reopen that ignores the plan and with the old `camera.start` guard; the new
+      stall tests fail without the first-frame part and with a start stamped once; the control guard test fails
+      without the grace; the per-device policy test fails with the single-attempt rule.
+- [x] Each round-1 commit was built in the working tree and its touched tests run before it was committed (no
+      separate checkout per commit).
 - [ ] Device test: none. `camera_avfoundation.mm` is only built; nothing ran against a camera.
