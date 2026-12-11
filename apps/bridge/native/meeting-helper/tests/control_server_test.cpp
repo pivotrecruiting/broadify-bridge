@@ -1498,7 +1498,8 @@ int main() {
     }
     if (!contains(syntheticRpc(stall),
                   "{\"stable_key\":\"camera-b-key\",\"camera_index\":1,\"delivering\":false,"
-                  "\"open_delay_ms\":0,\"open_fails\":false,\"opens\":0,\"closes\":0}")) {
+                  "\"open_delay_ms\":0,\"open_fails\":false,\"first_frame_delay_ms\":0,"
+                  "\"startup_gap_ms\":0,\"opens\":0,\"closes\":0}")) {
       fail("camera.synthetic.fault did not stall camera B");
     }
     if (!contains(syntheticRpc("{\"id\":\"x3\",\"method\":\"camera.synthetic.fault\","

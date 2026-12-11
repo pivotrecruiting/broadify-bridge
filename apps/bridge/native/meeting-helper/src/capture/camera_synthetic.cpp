@@ -123,7 +123,9 @@ std::string SyntheticCameraSource::applyFaultRequest(const std::string &request,
   const std::string stableKey = extractStringField(request, "stable_key");
   const bool changesScript = hasField(request, "delivering") ||
                              hasField(request, "open_delay_ms") ||
-                             hasField(request, "open_fails");
+                             hasField(request, "open_fails") ||
+                             hasField(request, "first_frame_delay_ms") ||
+                             hasField(request, "startup_gap_ms");
   if (changesScript && stableKey.empty()) {
     error = "stable_key is required to change a device script.";
     return "";
@@ -138,6 +140,12 @@ std::string SyntheticCameraSource::applyFaultRequest(const std::string &request,
             0, extractIntField(request, "open_delay_ms",
                                static_cast<int>(device.openDelay.count()))));
         device.openFails = extractBoolField(request, "open_fails", device.openFails);
+        device.firstFrameDelay = std::chrono::milliseconds(std::max(
+            0, extractIntField(request, "first_frame_delay_ms",
+                               static_cast<int>(device.firstFrameDelay.count()))));
+        device.startupGap = std::chrono::milliseconds(std::max(
+            0, extractIntField(request, "startup_gap_ms",
+                               static_cast<int>(device.startupGap.count()))));
       })) {
     error = "Unknown synthetic camera: " + stableKey;
     return "";
@@ -424,6 +432,8 @@ std::vector<CameraStreamStatus> SyntheticCameraSource::openCameraStatus() const 
                                        at - stream.lastFrameAt)
                                        .count());
     status.latestFrameNs = stream.frames == 0u ? 0u : timePointNs(stream.lastFrameAt);
+    status.sessionId = stream.sessionId;
+    status.sessionOpenedAt = stream.openedAt;
     result.push_back(std::move(status));
   }
   return result;
@@ -554,7 +564,8 @@ bool SyntheticCameraSource::openAndTakeProgram(int cameraIndex, uint32_t width,
     setStickyErrorLocked();
     return false;
   }
-  if (awaitFirstFrame && !deliversLocked(device->stableKey)) {
+  if (awaitFirstFrame && (!deliversLocked(device->stableKey) ||
+                          device->firstFrameDelay > kWarmStartFirstFrameTimeout)) {
     closeStreamLocked(*stream);
     lastError_ = "Camera \"" + device->label +
                  "\" delivered no frame; the program stays on the current camera.";
@@ -598,16 +609,31 @@ void SyntheticCameraSource::changeScriptLocked(const std::function<void()> &chan
     // Colour or active format may have changed: the picture is rebuilt.
     entry.second.picture.clear();
     if (!deliveredBefore[entry.first] && deliversLocked(entry.second.stableKey)) {
-      entry.second.nextFrameAt = at;
+      // A session without a frame still waits for its slow first frame.
+      entry.second.nextFrameAt =
+          entry.second.frames == 0u
+              ? std::max(at, entry.second.openedAt +
+                                 devices_.at(entry.second.stableKey).firstFrameDelay)
+              : at;
     }
   }
 }
 
 // Frames arrive every 1/fps from the session's first frame on while the device
-// delivers; a reader that comes late finds the newest one.
+// delivers; a reader that comes late finds the newest one. A slow start
+// (firstFrameDelay, startupGap) delays the first frame and the second.
 void SyntheticCameraSource::advanceLocked(Stream &stream, TimePoint at) const {
   if (!deliversLocked(stream.stableKey) || at < stream.nextFrameAt) {
     return;
+  }
+  const std::chrono::milliseconds startupGap = devices_.at(stream.stableKey).startupGap;
+  if (stream.frames == 0u && startupGap.count() > 0) {
+    stream.frames = 1u;
+    stream.lastFrameAt = stream.nextFrameAt;
+    stream.nextFrameAt = stream.lastFrameAt + startupGap;
+    if (at < stream.nextFrameAt) {
+      return;
+    }
   }
   const steady_clock::duration interval = frameInterval(stream.fps);
   const auto missed = (at - stream.nextFrameAt) / interval;
@@ -634,10 +660,12 @@ std::optional<SyntheticCameraSource::Stream> SyntheticCameraSource::openStreamLo
   }
   Stream stream;
   stream.stableKey = stableKey;
+  stream.sessionId = ++nextSessionId_;
+  stream.openedAt = at;
   stream.width = width;
   stream.height = height;
   stream.fps = fps;
-  stream.nextFrameAt = at;
+  stream.nextFrameAt = at + device.firstFrameDelay;
   noteCameraSessionOpened(stableKey);
   return stream;
 }
@@ -716,6 +744,8 @@ std::string SyntheticCameraSource::devicesJsonLocked() const {
         << ",\"delivering\":" << (device.delivering ? "true" : "false")
         << ",\"open_delay_ms\":" << device.openDelay.count()
         << ",\"open_fails\":" << (device.openFails ? "true" : "false")
+        << ",\"first_frame_delay_ms\":" << device.firstFrameDelay.count()
+        << ",\"startup_gap_ms\":" << device.startupGap.count()
         << ",\"opens\":" << counts.opens << ",\"closes\":" << counts.closes << "}";
     first = false;
   }

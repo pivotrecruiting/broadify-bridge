@@ -80,6 +80,12 @@ struct CameraStreamStatus {
   // Capture time (VideoFrame::timestampNs) of the newest frame, 0 before the
   // first: the program loop's stall watch. Not in the JSON.
   uint64_t latestFrameNs = 0;
+  // The capture session behind this stream: an id unique per open (0: the
+  // backend does not report its sessions) and when it was opened. The stall
+  // watch gives every new session its startup grace from there. Not in the
+  // JSON.
+  uint64_t sessionId = 0;
+  std::chrono::steady_clock::time_point sessionOpenedAt{};
 };
 
 struct VideoFrame {

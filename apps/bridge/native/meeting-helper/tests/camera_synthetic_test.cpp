@@ -1,7 +1,7 @@
 // The scriptable test camera on a manual clock: frames per session at the
 // requested rate, stall, a mode change, slow and failed open, list reorder
-// and hot-plug, per-session frame age, counted sessions and the fault RPC
-// body.
+// and hot-plug, per-session frame age, counted sessions, a slow start with
+// session ids and the fault RPC body.
 #include "capture/camera_synthetic.h"
 
 #include <atomic>
@@ -218,6 +218,66 @@ int main() {
     error.clear();
     (void)camera.applyFaultRequest("{\"delivering\":true}", error);
     CHECK(contains(error, "stable_key is required"));
+  }
+
+  // Slow start: every session has its own id and open time; its first frame
+  // comes `firstFrameDelay` after the open, the second `startupGap` after
+  // the first, then one per 1/fps. A reopen is a new session with the same
+  // slow start. A warm switch refuses a camera whose first frame comes later
+  // than the switch waits (4 s) and closes its session.
+  {
+    std::atomic<int64_t> slowMs{50'000};
+    const auto step = [&slowMs](int64_t ms) { slowMs += ms; };
+    SyntheticCameraDevice slow = device("slow", 60);
+    slow.firstFrameDelay = milliseconds(5000);
+    slow.startupGap = milliseconds(3000);
+    SyntheticCameraSource slowCamera({device("quick", 30), slow}, [&slowMs] {
+      return steady_clock::time_point{} + milliseconds(slowMs.load());
+    });
+    CHECK(slowCamera.startSet({1}, 64, 36, 30));
+    const auto openedAt = steady_clock::time_point{} + milliseconds(50'000);
+    const auto status = [&slowCamera] { return slowCamera.openCameraStatus().at(0); };
+    CHECK(status().sessionId != 0u && status().sessionOpenedAt == openedAt);
+    const uint64_t firstSession = status().sessionId;
+    step(4999);
+    CHECK(status().frames == 0u && status().latestFrameNs == 0u);
+    step(1);
+    CHECK(status().frames == 1u);
+    step(2999);
+    CHECK(status().frames == 1u);
+    step(1);
+    CHECK(status().frames == 2u);
+    step(100);
+    CHECK(status().frames == 5u && status().sessionId == firstSession);
+    CHECK(slowCamera.recoverCamera(1, 64, 36, 30));
+    CHECK(status().sessionId != firstSession && status().frames == 0u);
+    CHECK(status().sessionOpenedAt == openedAt + milliseconds(8100));
+    step(5000);
+    CHECK(status().frames == 1u);
+
+    CHECK(slowCamera.startSet({0}, 64, 36, 30));
+    const auto before = slowCamera.counters();
+    CHECK(!slowCamera.start(1, 64, 36, 30));
+    CHECK(contains(slowCamera.lastError(), "delivered no frame"));
+    CHECK(slowCamera.activeCameraIndex() == 0);
+    CHECK(slowCamera.counters().opens.at("slow") == before.opens.at("slow") + 1);
+    CHECK(slowCamera.counters().closes.at("slow") == before.closes.at("slow") + 1);
+    // Within the 4 s the switch takes it (without the wait).
+    CHECK(slowCamera.updateDevice("slow", [](SyntheticCameraDevice &script) {
+      script.firstFrameDelay = milliseconds(3000);
+    }));
+    CHECK(slowCamera.start(1, 64, 36, 30));
+    CHECK(slowCamera.activeCameraIndex() == 1);
+
+    std::string error;
+    CHECK(contains(slowCamera.applyFaultRequest(
+                       "{\"stable_key\":\"quick\",\"first_frame_delay_ms\":9000,"
+                       "\"startup_gap_ms\":4000}",
+                       error),
+                   "{\"stable_key\":\"quick\",\"camera_index\":0,\"delivering\":true,"
+                   "\"open_delay_ms\":0,\"open_fails\":false,\"first_frame_delay_ms\":9000,"
+                   "\"startup_gap_ms\":4000,"));
+    CHECK(error.empty());
   }
 
   std::cout << "camera_synthetic_test passed\n";

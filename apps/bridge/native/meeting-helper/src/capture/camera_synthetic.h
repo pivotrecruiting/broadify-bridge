@@ -34,6 +34,12 @@ struct SyntheticCameraDevice {
   bool delivering = true;
   // Every open of this device takes this long (slow open).
   std::chrono::milliseconds openDelay{0};
+  // Slow start: every session of this device delivers its first frame this
+  // long after its open (a camera that needs seconds after each stream
+  // start), then pauses once for `startupGap` before frames come at the
+  // requested rate (a camera whose first seconds are irregular).
+  std::chrono::milliseconds firstFrameDelay{0};
+  std::chrono::milliseconds startupGap{0};
   // Failed open: every open fails, or only the opens at one of these widths
   // (a mode the device refuses).
   bool openFails = false;
@@ -68,10 +74,14 @@ struct SyntheticCameraCounters {
 // the camera index they were opened under, the additive set
 // (planCameraSet/resolveProgramIndexAfterSet), the warm program switch
 // (decideWarmStart), reopen() as a set at the new size, and a failed set
-// that closes the cameras it was asked to drop. What it does not model:
-// asynchronous reopen jobs and back-off (recoverCamera reopens at once),
-// sessions that are still starting (no `pending` stream), the 20 s start
-// timeout, microphones, and every Media Foundation rule.
+// that closes the cameras it was asked to drop. Every session has an id and
+// an open time (CameraStreamStatus::sessionId), as on macOS. A warm switch
+// refuses a device whose first frame comes later than the switch waits
+// (kWarmStartFirstFrameTimeout) and closes its session, without the wait.
+// What it does not model: asynchronous reopen jobs, their first-frame wait
+// and back-off (recoverCamera reopens at once and commits the session before
+// its first frame), sessions that are still starting (no `pending` stream),
+// the 20 s start timeout, microphones, and every Media Foundation rule.
 class SyntheticCameraSource : public CameraSource {
  public:
   using Clock = std::function<std::chrono::steady_clock::time_point()>;
@@ -100,8 +110,9 @@ class SyntheticCameraSource : public CameraSource {
 
   // camera.synthetic.fault: optional `devices` (the new list order, see
   // setDeviceOrder) and, for `stable_key`, any of `delivering`,
-  // `open_delay_ms` and `open_fails`. Returns the result object (every known
-  // device with its script and open/close counts), or sets `error`.
+  // `open_delay_ms`, `open_fails`, `first_frame_delay_ms` and
+  // `startup_gap_ms`. Returns the result object (every known device with its
+  // script and open/close counts), or sets `error`.
   std::string applyFaultRequest(const std::string &request, std::string &error);
 
   // --- CameraSource ----------------------------------------------------------
@@ -139,6 +150,8 @@ class SyntheticCameraSource : public CameraSource {
   // One open session: the device it holds and what it delivered.
   struct Stream {
     std::string stableKey;
+    uint64_t sessionId = 0;
+    TimePoint openedAt{};
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 0;
@@ -187,6 +200,7 @@ class SyntheticCameraSource : public CameraSource {
   uint64_t stickyErrorAtMs_ = 0;
   std::string microphoneStatus_ = "authorized";
   bool audioLevelsEnabled_ = false;
+  uint64_t nextSessionId_ = 0;
   SyntheticCameraCounters counters_;
 };
 

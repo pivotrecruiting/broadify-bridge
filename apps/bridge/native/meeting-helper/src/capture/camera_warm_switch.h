@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 
@@ -34,6 +35,14 @@ struct WarmStartTarget {
 
 // A stream counts as delivering while its newest frame is younger than this.
 constexpr uint64_t kWarmFrameMaxAgeNs = 2'000'000'000ull;
+
+// How long a camera opened by a warm switch (OpenAndSwap, or CloseAndOpen of
+// a camera that is not the program) may take to deliver its first frame
+// before the switch is given up: its session is closed and the program stays
+// on the old camera. The control call blocks the control channel meanwhile,
+// so this stays short; a reopen after a stall waits longer
+// (kCameraReopenFirstFrameTimeout).
+inline constexpr auto kWarmStartFirstFrameTimeout = std::chrono::seconds(4);
 
 inline WarmStartAction decideWarmStart(bool running, const WarmStartTarget &target,
                                        uint64_t nowNs,
