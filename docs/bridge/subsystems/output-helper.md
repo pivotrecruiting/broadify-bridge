@@ -146,7 +146,9 @@ dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
 wartenden Reopen). PiP- und Standby-Kameras melden sich mit `role:"pip"` bzw.
 `role:"standby"` (`pip_camera_stalled`). `camera.open_set` ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
 Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung; jede andere
-Programmwahl beendet einen ausstehenden Wechsel, `camera_program_switch_cancelled`); Details in
+Programmwahl beendet einen ausstehenden Wechsel, `camera_program_switch_cancelled`, nicht
+aber ein `camera.start` der Kamera auf Sendung; der Auto-Director hoert nur Kameras mit
+Bild); Details in
 `docs/bridge/features/meeting-camera-lifecycle.md`.
 
 ## Security‑Hinweise

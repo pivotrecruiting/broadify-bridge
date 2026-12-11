@@ -78,12 +78,16 @@ kam die Kamera nie. Ohne Wiederherstellung lief sie.
   laufen derweil weiter.
 - **Warmer Wechsel mit ausstehendem Umschalten:** der Steuerbefehl wartet weiter hoechstens 4 s, weil er den
   Steuerkanal haelt. Kommt das erste Bild spaeter, bleibt die neue Session als offene Standby-Kamera bestehen, die
-  Antwort traegt `switch_pending: true`, und das Programm wechselt mit dem ersten Bild innerhalb der Schonfrist von
-  selbst; sonst wird der Wechsel aufgegeben (`camera_first_frame_timeout`). Eine offene Standby-Kamera, die noch
+  Antwort traegt `switch_pending: true`, und das Programm wechselt mit dem ersten Bild bis zum Ende der Schonfrist
+  (mindestens bis zum Ende der 4 s des Befehls) von selbst; sonst wird der Wechsel aufgegeben
+  (`camera_first_frame_timeout`), auch ohne jedes Bild. Eine offene Standby-Kamera, die noch
   anlaeuft, wird beim Waehlen nicht mehr geschlossen (`SwitchOnFrame`). Vorher schloss der Wechsel die Session nach
   4 s, und jedes erneute Waehlen startete die Kamera neu. Jede andere ausdrueckliche Programmwahl beendet den
-  ausstehenden Wechsel, auch die Wahl der Kamera auf Sendung (`camera_program_switch_cancelled`). Bis zum Wechsel
-  bleibt der Erfassungsplan der Kamera auf Sendung der Programmplan.
+  ausstehenden Wechsel, auch `camera.select` der Kamera auf Sendung (`camera_program_switch_cancelled`); ein
+  `camera.start` der Kamera auf Sendung nicht, weil Verbindungsablaeufe anderer Clients es wiederholen. Bis zum
+  Wechsel bleibt der Erfassungsplan der Kamera auf Sendung der Programmplan; Keying prueft auch den wartenden Plan
+  (4K nur ohne Keying). Der Auto-Director hoert eine Kamera erst, wenn sie ein Bild hat und kein Wechsel auf sie
+  wartet.
 - **Die Wiederherstellung bleibt an.** Sie ist der Weg, eine Kamera zurueckzuholen, die eine andere App umgestellt hat:
   der Reopen setzt unser Format erneut.
 - **Ehrlicher Fehlertext:** ist die Wiederherstellung aus, verspricht der Fehler zu `camera_stalled` keine mehr.

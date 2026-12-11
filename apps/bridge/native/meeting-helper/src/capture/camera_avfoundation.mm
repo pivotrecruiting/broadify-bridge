@@ -358,7 +358,9 @@ class AvFoundationCameraSource final : public CameraSource {
         return false;
       }
       // Holds this device only: a reopen attempt of another camera neither
-      // delays this call nor is stopped by it.
+      // delays this call nor is stopped by it. (The end of this device's own
+      // attempt, once its session delivered, waits while the one reopen
+      // worker opens another camera; this call waits for that end.)
       const ControlOpen control(*this, {{camera->cameraId}, /*wholeSet=*/false});
 
       WarmStartTarget target;

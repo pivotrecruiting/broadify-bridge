@@ -509,14 +509,18 @@ Kontrakt:
   wartet darauf hoechstens 4 s. Kommt das Bild spaeter, bleibt die neue Kamera
   offen, und das Ergebnis traegt zusaetzlich `switch_pending: true` (ebenso bei
   `meeting_camera_select`): das Programm wechselt mit ihrem ersten Bild
-  innerhalb ihrer Anlauf-Schonfrist von selbst (Status-Push
-  `camera_program_switched`), sonst bleibt es und ein `meeting_error`
-  `camera_first_frame_timeout` folgt. Bis dahin zeigen `camera_index` im
+  bis zum Ende ihrer Anlauf-Schonfrist, mindestens bis 4 s nach dem Befehl,
+  von selbst (Status-Push `camera_program_switched`), sonst bleibt es und ein
+  `meeting_error` `camera_first_frame_timeout` folgt; danach oeffnet ein
+  erneutes Waehlen die Kamera neu. Bis dahin zeigen `camera_index` im
   Ergebnis und `engine.active_camera_index` die alte Kamera. Jede andere
   Programmwahl beendet den ausstehenden Wechsel, auch `meeting_camera_select`
-  oder `meeting_camera_start` der Kamera auf Sendung (Status-Push
-  `camera_program_switch_cancelled`, kein `meeting_error`); ein spaeteres Bild
-  der neuen Kamera bewegt das Programm dann nicht mehr. Laesst sich die
+  der Kamera auf Sendung (Status-Push `camera_program_switch_cancelled`, kein
+  `meeting_error`); ein spaeteres Bild der neuen Kamera bewegt das Programm
+  dann nicht mehr. `meeting_camera_start` der Kamera auf Sendung beendet ihn
+  nicht (Verbindungsablaeufe senden es wiederholt), ausser mit `recapture`,
+  wenn es neu plant. Der Auto-Director schneidet nicht auf eine Kamera ohne
+  Bild und nicht auf die Kamera, auf die der Wechsel wartet. Laesst sich die
   neue Kamera nicht oeffnen, antwortet `camera_start_failed` mit dem Grund,
   `engine.camera_running` bleibt `true` und `engine.active_camera_index` auf
   der alten Kamera. `engine.active_camera_stable_key` und `engine.cameras_open`
