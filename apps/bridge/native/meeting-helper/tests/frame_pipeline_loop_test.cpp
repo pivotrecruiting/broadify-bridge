@@ -528,6 +528,14 @@ int main() {
       camera.counters().recoverCalls != before.recoverCalls + 2) {
     fail("not exactly one reopen of program and PiP camera, or a reopen while an open was pending");
   }
+  // The reopen asks for the size and rate the set was opened with: the
+  // planned format is applied again (a device another app switched to
+  // another mode gets ours back).
+  if (camera.counters().lastOpenWidth != before.lastOpenWidth ||
+      camera.counters().lastOpenHeight != before.lastOpenHeight ||
+      camera.counters().lastOpenFps != before.lastOpenFps || before.lastOpenWidth == 0u) {
+    fail("the reopen did not ask for the planned capture size and rate");
+  }
   // The open of C ends; from here on C is counted.
   camera.setPendingOpens({});
   const auto pendingEnded = sinceStall();
