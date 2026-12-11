@@ -141,6 +141,9 @@ export class EngineAdapterService {
   private startupAutoConnectTimer: TimerT | null = null;
   /** Counts opened sessions; an open that was overtaken by a newer one stops. */
   private sessionSeq = 0;
+  /** The operator's last choice as it is on disk, once it was read or written. */
+  private persistedChoice: EngineConnectConfig | null = null;
+  private readonly connectionListeners = new Set<() => void>();
 
   constructor(deps: EngineAdapterServiceDepsT = defaultDeps) {
     this.deps = { ...defaultDeps, ...deps };
@@ -151,7 +154,10 @@ export class EngineAdapterService {
         close: () => this.closeSession({ resetState: true }),
         release: () => this.closeSession(),
       },
-      onChange: () => this.syncStatusFromSupervisor(),
+      onChange: () => {
+        this.syncStatusFromSupervisor();
+        this.notifyConnectionChange();
+      },
       onEvent: (event) => this.logConnectionEvent(event),
       keepTryingAfterManualFailure: (config) =>
         this.keepTryingAfterManualFailure(config),
@@ -200,6 +206,42 @@ export class EngineAdapterService {
    */
   getConnectionSnapshot(): EngineConnectionSnapshotT {
     return this.supervisor.getSnapshot();
+  }
+
+  /**
+   * The operator's last choice, connected or not, as far as it is known in
+   * memory; null before `loadPersistedChoice` ran and when there is none.
+   */
+  getPersistedChoice(): EngineConnectConfig | null {
+    return this.persistedChoice;
+  }
+
+  /** Read the operator's last choice from disk. */
+  async loadPersistedChoice(): Promise<EngineConnectConfig | null> {
+    const choice = (await this.deps.loadPersistedChoice?.()) ?? null;
+    if (!isSameChoice(choice, this.persistedChoice)) {
+      this.persistedChoice = choice;
+      this.notifyConnectionChange();
+    }
+    return choice;
+  }
+
+  /**
+   * Turn the persisted choice on again: it becomes the engine to restore
+   * and is connected like a restore, which keeps trying and does not reject
+   * when the engine is not reachable right now.
+   */
+  async connectPersistedChoice(choice: EngineConnectConfig): Promise<void> {
+    await this.persistConnection(choice);
+    await this.connect(choice, "startup");
+  }
+
+  /** Called whenever what `getConnectionSnapshot` or the choice says changed. */
+  onConnectionChange(listener: () => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
   }
 
   /**
@@ -785,7 +827,7 @@ export class EngineAdapterService {
   private async keepTryingAfterManualFailure(
     config: EngineConnectConfig
   ): Promise<boolean> {
-    const known = await this.deps.loadPersistedChoice?.();
+    const known = await this.loadPersistedChoice();
     if (!known || !isSameEngineConnectConfig(known, config)) {
       return false;
     }
@@ -813,7 +855,17 @@ export class EngineAdapterService {
     this.startupAutoConnectTimer = null;
   }
 
+  private notifyConnectionChange(): void {
+    for (const listener of this.connectionListeners) {
+      listener();
+    }
+  }
+
   private async persistConnection(config: EngineConnectConfig): Promise<void> {
+    if (!isSameChoice(config, this.persistedChoice)) {
+      this.persistedChoice = config;
+      this.notifyConnectionChange();
+    }
     try {
       await this.deps.persistConnection?.(config);
     } catch (error: unknown) {
@@ -850,6 +902,13 @@ export class EngineAdapterService {
  * Singleton instance
  */
 export const engineAdapter = new EngineAdapterService();
+
+function isSameChoice(
+  a: EngineConnectConfig | null,
+  b: EngineConnectConfig | null
+): boolean {
+  return a === b || (a !== null && b !== null && isSameEngineConnectConfig(a, b));
+}
 
 /** The reason an adapter gave for a session that is no longer connected. */
 function toSessionError(state: EngineStateT): Error | undefined {

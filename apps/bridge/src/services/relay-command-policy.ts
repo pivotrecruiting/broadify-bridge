@@ -98,6 +98,13 @@ const RELAY_COMMAND_POLICY: Record<RelayCommand, RelayCommandPolicyT> = {
   // reconnect re-runs no-ops, hence after_state_check. Own lane so it never
   // queues behind an operator's manual engine_connect.
   mode_activate: sideEffect("mode_activate", "engine_connect", 18_000, 17_000, "mode", ["engine.status", "graphics", "outputs"], "after_state_check"),
+  // The connection list reads from memory and one small file per connection.
+  connections_get: readOnly("connections_get", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["connections"]),
+  // Turning a connection on starts its first attempt and answers when it is
+  // desired, not when it is connected; turning it off closes the session.
+  // Idempotent, so a replay after a reconnect is safe. The engine lane, so it
+  // never overlaps an engine_connect or engine_disconnect.
+  connection_set_desired: sideEffect("connection_set_desired", "engine_connect", 18_000, 17_000, "engine", ["connections", "engine.status"], "after_state_check"),
   engine_connect: sideEffect("engine_connect", "engine_connect", 18_000, 17_000, "engine", ["engine.status"], "after_state_check"),
   engine_disconnect: sideEffect("engine_disconnect", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "engine", ["engine.status"], "after_state_check"),
   engine_get_status: readOnly("engine_get_status", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["engine.status"]),

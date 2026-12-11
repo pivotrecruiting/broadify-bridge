@@ -1149,6 +1149,8 @@ export class RelayClient {
     }> = [
       { command: "get_status", event: "bridge_status_snapshot" },
       { command: "engine_get_status", event: "engine_status_snapshot" },
+      // The connection list (ADR-0014): what should be connected and what is.
+      { command: "connections_get", event: "connections_status_snapshot" },
       { command: "list_outputs", event: "outputs_snapshot" },
       { command: "graphics_list", event: "graphics_snapshot" },
       // The studio graphics_list only covers the studio plane. The meeting

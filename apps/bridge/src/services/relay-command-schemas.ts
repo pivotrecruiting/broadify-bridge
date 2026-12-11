@@ -33,6 +33,15 @@ export const ModeActivateSchema = z
   })
   .strict();
 
+// Turn a connection of the bridge's connection list on or off by its id
+// (ADR-0014). Strict: the target is not part of this command.
+export const ConnectionSetDesiredSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    desired: z.boolean(),
+  })
+  .strict();
+
 export const MacroIdSchema = z
   .object({
     macroId: z.number().int(),

@@ -836,6 +836,74 @@ describe("EngineAdapterService", () => {
       expect(service.getState().error).toBeUndefined();
     });
 
+    it("knows the persisted choice once it was loaded, and tells its listeners", async () => {
+      const { service } = createServiceWithAdapters([], {
+        loadPersistedChoice: jest.fn().mockResolvedValue({ ...ATEM_NETWORK }),
+      });
+      const listener = jest.fn();
+      service.onConnectionChange(listener);
+      expect(service.getPersistedChoice()).toBeNull();
+
+      await expect(service.loadPersistedChoice()).resolves.toEqual({ ...ATEM_NETWORK });
+      await service.loadPersistedChoice();
+
+      expect(service.getPersistedChoice()).toEqual({ ...ATEM_NETWORK });
+      // Once: the second read found the same choice.
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("takes a successful manual connect as the new persisted choice", async () => {
+      const { service } = createServiceWithAdapters([createConnectingAdapter()]);
+
+      await service.connect({ ...ATEM_NETWORK });
+
+      expect(service.getPersistedChoice()).toEqual({ ...ATEM_NETWORK });
+    });
+
+    it("turns the persisted choice on again without rejecting while the engine is off", async () => {
+      const { service, persistConnection } = createServiceWithAdapters(
+        [...createFailingRestoreAdapters(1), createConnectingAdapter()],
+        { random: () => 0.5 },
+      );
+
+      await expect(service.connectPersistedChoice({ ...ATEM_NETWORK })).resolves.toBeUndefined();
+
+      expect(persistConnection).toHaveBeenCalledWith({ ...ATEM_NETWORK });
+      expect(service.getConnectionSnapshot()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 1,
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(service.getConnectionSnapshot()).toMatchObject({ phase: "connected" });
+    });
+
+    it("tells its listeners every change of the connection", async () => {
+      const { service } = createServiceWithAdapters([createConnectingAdapter()]);
+      const phases: string[] = [];
+      service.onConnectionChange(() => phases.push(service.getConnectionSnapshot().phase));
+
+      await service.connect({ ...ATEM_NETWORK });
+      await service.disconnect();
+
+      expect(phases).toContain("connecting");
+      expect(phases).toContain("connected");
+      expect(phases.at(-1)).toBe("off");
+    });
+
+    it("stops telling a listener that unsubscribed", async () => {
+      const { service } = createServiceWithAdapters([createConnectingAdapter()]);
+      const listener = jest.fn();
+      const unsubscribe = service.onConnectionChange(listener);
+
+      unsubscribe();
+      await service.connect({ ...ATEM_NETWORK });
+
+      expect(listener).not.toHaveBeenCalled();
+    });
+
     it("remembers a disconnect by the operator", async () => {
       const persistDisconnect = jest.fn().mockResolvedValue(undefined);
       const { service } = createServiceWithAdapters([createConnectingAdapter()], {

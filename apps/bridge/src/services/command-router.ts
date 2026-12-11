@@ -1,8 +1,11 @@
+import type { ConnectionsCapabilitiesT } from "@broadify/protocol";
 import { engineAdapter } from "./engine-adapter.js";
+import { connectionRegistry } from "./connections/bridge-connections.js";
 import { deviceCache } from "./device-cache.js";
 import { runtimeConfig } from "./runtime-config.js";
 import { graphicsManager } from "./graphics/graphics-manager.js";
 import {
+  ConnectionSetDesiredSchema,
   EmptyPayloadSchema,
   CanonXCDeviceIdSchema,
   CanonXCDeviceSchema,
@@ -84,6 +87,15 @@ export interface RelayCommandResult {
  * Central command processing logic used by both HTTP routes and Relay Client.
  * Uses direct function calls to services (no HTTP calls to self).
  */
+
+/**
+ * `get_status.capabilities.connections`. `connects_on_start` is false: the
+ * bridge still restores on `mode_activate`, not at its own start.
+ */
+const CONNECTIONS_CAPABILITIES: ConnectionsCapabilitiesT = {
+  state_model: 1,
+  connects_on_start: false,
+};
 export class CommandRouter {
   /**
    * Handle relay command.
@@ -161,6 +173,9 @@ export class CommandRouter {
                 // The web app sends mode_activate only when this is present;
                 // older bridges restored Studio state at startup on their own.
                 mode_activation: true,
+                // The connection list and its state model (ADR-0014). Absent
+                // on older bridges: the web app then reads the engine status.
+                connections: CONNECTIONS_CAPABILITIES,
               },
             },
           };
@@ -244,6 +259,33 @@ export class CommandRouter {
           return {
             success: true,
             data: result,
+          };
+        }
+
+        case "connections_get": {
+          parseRelayPayload(
+            EmptyPayloadSchema,
+            payload ?? {},
+            "Invalid payload for connections_get",
+          );
+
+          return {
+            success: true,
+            data: await connectionRegistry.loadStatus(),
+          };
+        }
+
+        case "connection_set_desired": {
+          const { id, desired } = parseRelayPayload(
+            ConnectionSetDesiredSchema,
+            payload ?? {},
+            "Invalid payload for connection_set_desired",
+          );
+          const connection = await connectionRegistry.setDesired(id, desired);
+
+          return {
+            success: true,
+            data: { connection },
           };
         }
 

@@ -1,72 +1,65 @@
-# Task: One supervisor for every connection; the engine runs on it (`feature/connection-supervisor`)
+# Task: The connection list: one state, one event, on and off (`feature/connection-registry`)
 
 ## Raw request
-ADR-0014, stage 2. The engine had its own supervisor, the graphics output another, the program source a
-third mechanism, each with its own rules. Stage 1 of the audit made the engine one never give up, but had to
-bend the reported status ("disconnected while it keeps probing") because desired and actual were one field.
+ADR-0014, stage 3. The supervisor knows what a connection should be and is; nothing outside the engine
+service can read it yet. The web app is to become display and remote control, so it needs one place that
+lists the connections, one event when something changes, and a way to turn a set-up connection on or off
+without sending its target again.
 
 Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `feature/connection-supervisor`, stacked on
-  `feature/connection-state-model`
+- Worktree / branch: worktree `connection-stats`, `feature/connection-registry`, stacked on
+  `feature/connection-supervisor`
 - Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: `apps/bridge/src/services/connections` (new), `apps/bridge/src/services/engine-adapter.ts`,
-  removal of `apps/bridge/src/services/engine/engine-connection-supervisor.ts`, docs.
-- Not touched: adapters, native helpers, SDKs, the relay, the web app, the output and program source paths.
+- Zones touched: `apps/bridge/src/services/connections`, `apps/bridge/src/services/engine`
+  (`engine-connection.ts`), `engine-adapter.ts`, command router, allowlist, policy, schemas, relay client
+  (resync list), docs.
+- Not touched: adapters, native helpers, SDKs, the relay server, the web app.
 
 ## Plan
-1. `ConnectionSupervisor<TConfig>`: desired config, phase (`connected`, `connecting`, `waiting`, `off`),
-   attempt count, next attempt, last error, counters. One backoff (1 s doubling to 30 s, 20 % jitter), without
-   an end. The connection kind provides a driver (`open`, `close`, `release`) and reports `sessionLost`,
-   `sessionImpaired` (it recovers by itself; optional grace) and `sessionRestored`. A cheap check before an
-   attempt (`canAttempt`) and `wake()` for the kinds that have hot-plug.
-2. `EngineAdapterService` uses it. The adapter's state after the session came up is translated into the three
-   session reports; what an adapter says while an attempt connects is ignored.
-3. The older engine status is derived from the supervisor's snapshot in one function (`statusFields`), with
-   the "disconnected after five failed attempts" rule kept for web apps that read only that status.
-4. The counters live in the supervisor.
-5. An open that a newer open overtook before it created its adapter creates none.
-6. Tests of the general supervisor; the engine service tests stay the safety net.
+1. `ConnectionRegistry`: register connections, `getStatus()`, `loadStatus()` (after each connection read what
+   it keeps on disk), `setDesired(id, desired)`, and one `connections_status` event per turn of the event loop
+   in which something changed.
+2. `createEngineConnection`: the engine as an entry. State from the supervisor's snapshot; the target of an
+   engine that is off is the persisted choice. On: connect the persisted choice like a restore. Off: the
+   operator's disconnect.
+3. Engine service: keeps the persisted choice in memory once read or written, `connectPersistedChoice`,
+   `onConnectionChange`.
+4. Commands `connections_get` and `connection_set_desired` (allowlist, policy, strict schema, router),
+   capability `connections`, resync snapshot `connections_status_snapshot`.
+5. Docs: `connection-list.md`, relay protocol, ADR stage table.
 
 ## Acceptance criteria
-1. The supervisor never gives up while a config is desired, for a restore, a lost session and a manual failure
-   to a known target; a manual failure to an unknown target ends the desire and keeps the reason.
-2. `phase` and `desired` are reported separately; `waiting` carries the time of the next attempt.
-3. A session that recovers by itself is left alone for the grace time and counts one drop, whether it comes
-   back, times out or reports the loss itself.
-4. `canAttempt` false skips attempts without ending the wait; a throwing check does not stop the supervisor.
-5. `wake()` attempts at once only while waiting.
-6. A late failure of an attempt that a newer connect or a disconnect replaced changes nothing.
-7. The engine service behaves as before for everything its 58 tests pin; three of them change (see notes).
-8. All bridge tests pass.
+1. `connections_get` returns the engine entry with desired, phase, target, attempt, next attempt, last error
+   and counters in snake_case; an engine that is off shows the persisted choice as its target.
+2. Every change of the engine connection publishes `connections_status` with the whole list; several changes
+   in one turn publish once.
+3. `connection_set_desired {id:"engine", desired:true}` connects the persisted choice and succeeds even when
+   the engine is off right now; without a set-up engine it fails with `connection_not_configured`; an unknown
+   id fails with `connection_unknown`; a payload with a target or another key is rejected.
+4. `connection_set_desired {desired:false}` behaves as `engine_disconnect`, including being remembered.
+5. `get_status.capabilities.connections` is `{ state_model: 1, connects_on_start: false }`.
+6. After `bridge_auth_ok` the bridge publishes `connections_status_snapshot`.
+7. All bridge tests pass.
 
 ## Review
 - Round: 1/3
 - Verdict: PASS
 - Must-fix (open): none
 - Notes (non-blocking):
-  - Found on the way: two opens could race. A startup attempt that a manual connect overtook before it created
-    its adapter went on and left an adapter connecting beside the manual one, never closed. Fixed with a
-    session counter; one new test, and the existing test of a superseded attempt now lets the attempt reach
-    its adapter first.
-  - `reconnect.attempt` in the older status is now the number of the attempt that waits or runs (failed
-    attempts + 1), the same for a restore and for a lost session. Two expectations changed by one.
-  - A manual failure to the known engine no longer shows `error` for a moment and publishes no `engine_error`:
-    the connection stays desired and waits. The command still returns its error.
-  - The cadence is one backoff now (1, 2, 4, 8, 16, 30, 30 … s). The older status turns to `disconnected`
-    after five failed attempts, one scheduled retry earlier than in stage 1 for a restore.
-  - `canAttempt` and `wake()` have no user yet; the program source and the graphics output follow.
+  - The relay server has its own timeout table; the two new commands are not in it and get its default
+    budget, like `mode_activate` today. Part of the relay stage.
+  - While a connection waits, one event per attempt goes out. At the 30 s cadence that is one small event
+    every 30 s per waiting connection.
+  - `connects_on_start` is false until the next stage.
 - Handoff to human (if any): none
 
 ## Verification
-- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 207 suites, 3049 tests passed (28 new for the
-  supervisor, 59 for the engine service)
-- [x] Lint / type-check pass: `npx eslint` on the changed files: clean; `npx tsc -p tsconfig.build.json
-  --noEmit` in `apps/bridge`: no errors
+- [x] Tests pass: `npx jest apps/bridge/src --runInBand`: 209 suites, 3079 tests passed
+- [x] Lint / type-check pass: `npx eslint` on the changed and new files: clean; `npx tsc -p
+  tsconfig.build.json --noEmit` in `apps/bridge`: no errors
 - [ ] Browser-verified (if UI-affecting): not UI-affecting
-- [x] Bug reproduced before the fix, gone after: for the race, the existing test of a superseded attempt failed
-  with the new supervisor (the overtaken attempt's adapter was never closed) and passes with the session
-  counter
-- Not run: no bridge started, no device opened.
+- [ ] Bug reproduced before the fix, gone after: not a bug fix
+- Not run: no bridge started, no device opened; the event was not observed on a relay or in a web app.

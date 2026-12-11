@@ -17,6 +17,15 @@ jest.mock("./engine/engine-connection-store.js", () => ({
   },
 }));
 
+const mockConnectionsLoadStatus = jest.fn();
+const mockConnectionsSetDesired = jest.fn();
+jest.mock("./connections/bridge-connections.js", () => ({
+  connectionRegistry: {
+    loadStatus: (...args: unknown[]) => mockConnectionsLoadStatus(...args),
+    setDesired: (...args: unknown[]) => mockConnectionsSetDesired(...args),
+  },
+}));
+
 jest.mock("./engine-adapter.js", () => ({
   engineAdapter: {
     getState: jest.fn(() => ({ status: "disconnected", macros: [] })),
@@ -405,6 +414,79 @@ describe("command-router", () => {
         expect((await pending).success).toBe(true);
         expect(getState).toHaveBeenCalledTimes(1);
       });
+    });
+
+    it("get_status advertises the connection state model", async () => {
+      const result = await commandRouter.handleCommand("get_status", {});
+
+      expect(result.data).toMatchObject({
+        capabilities: expect.objectContaining({
+          connections: { state_model: 1, connects_on_start: false },
+        }),
+      });
+    });
+
+    it("connections_get returns the connection list after it was loaded", async () => {
+      const status = {
+        connections: [{ id: "engine", kind: "engine", desired: false, phase: "off" }],
+        at: 42,
+      };
+      mockConnectionsLoadStatus.mockResolvedValue(status);
+
+      const result = await commandRouter.handleCommand("connections_get", {});
+
+      expect(result).toEqual({ success: true, data: status });
+    });
+
+    it("connections_get rejects a payload", async () => {
+      const result = await commandRouter.handleCommand("connections_get", { id: "engine" });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("Invalid payload for connections_get");
+    });
+
+    it("connection_set_desired turns a connection on or off and returns its state", async () => {
+      const connection = { id: "engine", kind: "engine", desired: true, phase: "connecting" };
+      mockConnectionsSetDesired.mockResolvedValue(connection);
+
+      const result = await commandRouter.handleCommand("connection_set_desired", {
+        id: "engine",
+        desired: true,
+      });
+
+      expect(mockConnectionsSetDesired).toHaveBeenCalledWith("engine", true);
+      expect(result).toEqual({ success: true, data: { connection } });
+    });
+
+    it("connection_set_desired returns the registry's error code", async () => {
+      mockConnectionsSetDesired.mockRejectedValue(
+        Object.assign(new Error("No engine is set up on this bridge"), {
+          code: "connection_not_configured",
+        }),
+      );
+
+      const result = await commandRouter.handleCommand("connection_set_desired", {
+        id: "engine",
+        desired: true,
+      });
+
+      expect(result).toMatchObject({
+        success: false,
+        error: "No engine is set up on this bridge",
+        errorCode: "connection_not_configured",
+      });
+    });
+
+    it("connection_set_desired rejects a target or an unknown key", async () => {
+      const result = await commandRouter.handleCommand("connection_set_desired", {
+        id: "engine",
+        desired: true,
+        ip: "10.0.0.1",
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("Invalid payload for connection_set_desired");
+      expect(mockConnectionsSetDesired).not.toHaveBeenCalled();
     });
 
     it("mode_activate dispatches a valid mode to the mode activation service", async () => {

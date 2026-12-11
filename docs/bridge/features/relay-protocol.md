@@ -462,6 +462,9 @@ Wichtige Bridge-Events:
   auf `engine_status` mit `status: connecting` und dem Grund in `error` /
   `reconnect.lastError`.
 - `engine_status_snapshot`: Snapshot beim Resync nach `bridge_auth_ok`.
+- `connections_status`: die Verbindungsliste der Bridge (ADR-0014): je Verbindung Soll (`desired`), Ist (`phase`),
+  nächster Versuch und letzter Fehler. Immer die ganze Liste. Siehe [Connection list](./connection-list.md).
+- `connections_status_snapshot`: dieselbe Liste beim Resync nach `bridge_auth_ok`.
 - `meeting_status`: autoritativer Meeting-Live-Zustand; Envelope und Status-Form siehe [Meeting Status Contract](./meeting-status-contract.md).
 - `meeting_error`: Meeting-/Helper-Fehler mit stabilem Fehlercode.
 - `graphics_status`: Graphics-Live-Zustand inklusive `source` (`studio`, `meeting-back`, `meeting-front`).
