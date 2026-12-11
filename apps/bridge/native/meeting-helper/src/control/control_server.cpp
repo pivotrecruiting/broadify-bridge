@@ -1023,14 +1023,20 @@ std::string handleRpc(const std::string &line,
     }
     // A stalled program camera (the program loop's flag, set until it
     // delivers a frame again) is opened again: camera.start is the restart.
-    // A camera opened less than one stall window ago is not judged yet: a
-    // restart answers before the new session's first frame, and a repeated
-    // camera.start (other clients' connection flows) must not restart it.
+    // Not while its session is starting: a restart answers before the new
+    // session's first frame, the flag of a stall before that session stays
+    // until a frame comes, and a repeated camera.start (other clients'
+    // connection flows) must not restart the session it waits for. Starting
+    // means within one stall window of a control call's open (before the
+    // loop has seen the new session) and, where the backend reports its
+    // sessions (macOS), while the loop reports the session's startup grace,
+    // also for a session a reopen opened.
     bool cameraStalled = false;
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       const auto openedFor = std::chrono::steady_clock::now() - state.programCameraOpenedAt;
-      cameraStalled = state.cameraStalled && openedFor >= kCameraStallWindow;
+      cameraStalled = state.cameraStalled && !state.programCameraStarting &&
+                      openedFor >= kCameraStallWindow;
     }
     if (!cameraStalled && activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
       // Same camera again: no reopen (connection flows of other clients

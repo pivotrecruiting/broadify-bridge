@@ -278,8 +278,11 @@ class CameraStallWatches {
       }
     }
     watches_ = std::move(open);
-    programStalled_ = stalledIn(CameraStallRole::Program);
-    pipStalled_ = stalledIn(CameraStallRole::Pip);
+    const auto stalled = [](const CameraStallWatch &watch) { return watch.stalled(); };
+    programStalled_ = holdsIn(CameraStallRole::Program, stalled);
+    pipStalled_ = holdsIn(CameraStallRole::Pip, stalled);
+    programStarting_ = holdsIn(CameraStallRole::Program,
+                               [at](const CameraStallWatch &watch) { return watch.starting(at); });
     return reports;
   }
 
@@ -288,11 +291,16 @@ class CameraStallWatches {
     watches_.clear();
     programStalled_ = false;
     pipStalled_ = false;
+    programStarting_ = false;
   }
 
   // state.get camera_stalled / pip_camera_stalled as of the last tick.
   bool programStalled() const { return programStalled_; }
   bool pipStalled() const { return pipStalled_; }
+  // The program camera's session was in its startup grace on the last tick
+  // (never for a backend without sessions). camera.start does not restart it
+  // meanwhile, even while a stall from before that session is still shown.
+  bool programStarting() const { return programStarting_; }
 
  private:
   struct Watched {
@@ -303,9 +311,11 @@ class CameraStallWatches {
     bool listed = false;
   };
 
-  // The camera in `role` on this tick is stalled. A kept camera stands in for
-  // its last role only while no listed camera has that role.
-  bool stalledIn(CameraStallRole role) const {
+  // `holds` is true of the camera in `role` on this tick (stalled, starting).
+  // A kept camera stands in for its last role only while no listed camera
+  // has that role.
+  template <typename Predicate>
+  bool holdsIn(CameraStallRole role, Predicate holds) const {
     const auto inRole = [role](bool listed) {
       return [role, listed](const auto &entry) {
         return entry.second.listed == listed && entry.second.role == role;
@@ -313,10 +323,10 @@ class CameraStallWatches {
     };
     const auto listed = std::find_if(watches_.begin(), watches_.end(), inRole(true));
     if (listed != watches_.end()) {
-      return listed->second.watch.stalled();
+      return holds(listed->second.watch);
     }
     return std::any_of(watches_.begin(), watches_.end(), [&](const auto &entry) {
-      return inRole(false)(entry) && entry.second.watch.stalled();
+      return inRole(false)(entry) && holds(entry.second.watch);
     });
   }
 
@@ -324,6 +334,7 @@ class CameraStallWatches {
   std::map<std::string, Watched> watches_;
   bool programStalled_ = false;
   bool pipStalled_ = false;
+  bool programStarting_ = false;
 };
 
 }  // namespace broadify::meeting

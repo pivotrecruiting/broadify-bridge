@@ -2101,6 +2101,7 @@ void runFramePipeline(const Options &options,
   CameraStallWatches cameraStallWatches(options.stallRecovery);
   bool cameraStalledShown = false;
   bool pipCameraStalledShown = false;
+  bool programCameraStartingShown = false;
   // Program camera frame rate: the virtual-camera rule of the stall watch.
   RateMeter cameraInputRate;
   AsyncKeyerWorker keyerWorker(options, state, running);
@@ -2337,12 +2338,15 @@ void runFramePipeline(const Options &options,
         cameraStallWatches.clear();
       }
       if (cameraStallWatches.programStalled() != cameraStalledShown ||
-          cameraStallWatches.pipStalled() != pipCameraStalledShown) {
+          cameraStallWatches.pipStalled() != pipCameraStalledShown ||
+          cameraStallWatches.programStarting() != programCameraStartingShown) {
         cameraStalledShown = cameraStallWatches.programStalled();
         pipCameraStalledShown = cameraStallWatches.pipStalled();
+        programCameraStartingShown = cameraStallWatches.programStarting();
         std::lock_guard<std::mutex> lock(state.mutex);
         state.cameraStalled = cameraStalledShown;
         state.pipCameraStalled = pipCameraStalledShown;
+        state.programCameraStarting = programCameraStartingShown;
       }
       const bool screenWanted = runtime.screenRunning &&
           snapshot.mediaLayer.enabled && snapshot.mediaLayer.source == "screen";

@@ -119,6 +119,11 @@ struct MeetingState {
   // When a control call last opened the program camera: camera.start judges
   // its stall only from kCameraStallWindow on.
   std::chrono::steady_clock::time_point programCameraOpenedAt{};
+  // The program camera's capture session is in its startup grace
+  // (camera_stall_watch.h; backends that report sessions, macOS): written by
+  // the program loop only. camera.start does not restart the camera
+  // meanwhile, although camera_stalled from before that session still shows.
+  bool programCameraStarting = false;
   int activeCameraIndex = -1;
   // Conference: a second open camera drawn as picture-in-picture (-1 = off).
   int pipCameraIndex = -1;

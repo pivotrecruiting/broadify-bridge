@@ -682,6 +682,42 @@ void testStartupGraceForEveryRole() {
   }
 }
 
+// The program camera's startup grace as the loop hands it to camera.start
+// (programStarting): only for the program role, only with sessions, and for
+// a reopened session again, while the stall of the first one still shows.
+void testProgramStarting() {
+  const auto tick = tickOf(30u);
+  CameraStallWatches watches(/*recoveryEnabled=*/true);
+  const std::vector<CameraStallClock::duration> samples{seconds(5), seconds(17), seconds(25)};
+  std::vector<bool> starting;
+  bool stalledWhileStartingAgain = false;
+  for (CameraStallClock::duration since{}; since <= seconds(40); since += tick) {
+    CameraStallStream program = sessionStream("program", 0, CameraStallRole::Program, 0u);
+    if (since >= seconds(20)) {
+      program.sessionId = 9u;  // reopened at 20 s, no frame yet
+      program.sessionStartedAt = kBase + seconds(20);
+    }
+    const CameraStallStream pip = sessionStream(
+        "pip", 1, CameraStallRole::Pip,
+        newestFrameNs(since, {}, CameraStallClock::duration::zero(), kNever));
+    (void)watches.tick(kBase + since, {program, pip}, {}, false, false);
+    if (starting.size() < samples.size() && since >= samples[starting.size()]) {
+      starting.push_back(watches.programStarting());
+      stalledWhileStartingAgain = watches.programStalled();
+    }
+  }
+  expect((starting == std::vector<bool>{true, false, true}),
+         "the program camera starts in its grace, not after it, and again after a reopen");
+  expect(stalledWhileStartingAgain, "the stall of the first session still shows meanwhile");
+
+  CameraStallWatches withoutSessions(/*recoveryEnabled=*/true);
+  (void)withoutSessions.tick(kBase, {stream("program", 0, CameraStallRole::Program, 1u)}, {},
+                             false, false);
+  expect(!withoutSessions.programStarting(), "a backend without sessions never starts");
+  withoutSessions.clear();
+  expect(!withoutSessions.programStarting(), "no camera, nothing starts");
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +737,7 @@ int main() {
   testLateFirstFrame();
   testGraceCountsFromTheStart();
   testStartupGraceForEveryRole();
+  testProgramStarting();
   std::cout << "frame_pipeline_stall_test passed" << std::endl;
   return 0;
 }

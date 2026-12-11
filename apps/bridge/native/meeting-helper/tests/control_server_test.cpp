@@ -1749,7 +1749,8 @@ int main() {
   // camera.start restarts a stalled program camera (the program loop's
   // flag, kept until a frame comes). A camera.start right after that
   // restart, before the new session's first frame, does not restart it
-  // again; one stall window later it does.
+  // again, nor does one while the loop reports the session's startup grace;
+  // one stall window later, without the grace, it does.
   {
     SyntheticCameraSource stallCamera(twoCameras());
     DirectRpc rpc(stallCamera, landscapeOptions);
@@ -1774,6 +1775,21 @@ int main() {
         opensOfA() != opensBefore + 1) {
       std::cerr << restarted << "\n" << repeated << std::endl;
       fail("a camera.start right after the restart of a stalled camera restarted it again");
+    }
+    // While the loop reports the program session's startup grace (macOS; also
+    // a session a reopen opened, which stamps no control open), the flag of
+    // the stall before it does not restart it either.
+    stalledSince(std::chrono::milliseconds(20000));
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().programCameraStarting = true;
+    }
+    if (!contains(rpc(start), "\"reopened\":false") || opensOfA() != opensBefore + 1) {
+      fail("a camera.start restarted a stalled program camera in its startup grace");
+    }
+    {
+      std::lock_guard<std::mutex> lock(rpc.state().mutex);
+      rpc.state().programCameraStarting = false;
     }
     stalledSince(std::chrono::milliseconds(1500));
     if (!contains(rpc(start), "\"reopened\":true") || opensOfA() != opensBefore + 2) {
