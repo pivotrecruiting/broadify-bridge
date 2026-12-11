@@ -728,7 +728,7 @@ describe("GraphicsManager", () => {
       });
     });
 
-    it("restores nothing at start for a saved stub or without a saved output", async () => {
+    it("restores nothing at start without a saved output", async () => {
       const applyPersistedOutput = jest.fn();
       const outputSupervisor = createOutputSupervisor();
       const manager = new GraphicsManager({
@@ -740,13 +740,36 @@ describe("GraphicsManager", () => {
         outputSupervisor: outputSupervisor as never,
       });
       presence(manager, true);
-
       mockOutputStoreGetConfig.mockReturnValue(null);
-      await manager.restoreOutputOnStart();
-      mockOutputStoreGetConfig.mockReturnValue(createValidConfig());
+
       await manager.restoreOutputOnStart();
 
       expect(applyPersistedOutput).not.toHaveBeenCalled();
+      expect(outputSupervisor.start).not.toHaveBeenCalled();
+    });
+
+    it("applies a saved stub at start: it needs no device", async () => {
+      const persistedConfig = createValidConfig();
+      mockOutputStoreGetConfig.mockReturnValue(persistedConfig);
+      const applyPersistedOutput = jest.fn(async () => ({
+        persistedApplyFailed: false,
+        persistedConfig,
+      }));
+      const outputSupervisor = createOutputSupervisor();
+      const manager = new GraphicsManager({
+        createRenderer,
+        runtimeInitService: {
+          initialize: jest.fn(async () => undefined),
+          applyPersistedOutput,
+        },
+        outputSupervisor: outputSupervisor as never,
+      });
+      // No device anywhere: a stub does not ask for one.
+      presence(manager, false);
+
+      await manager.restoreOutputOnStart();
+
+      expect(applyPersistedOutput).toHaveBeenCalledTimes(1);
       expect(outputSupervisor.start).not.toHaveBeenCalled();
     });
 

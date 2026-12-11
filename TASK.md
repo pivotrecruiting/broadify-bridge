@@ -35,7 +35,8 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
 3. Manager: the supervisor's apply is quiet (no `configuring`, no `graphics_error`; the reason as one status
    when it changes). A manual configure of an output on a device is adopted. `restoreOutputOnStart()`: the
    same apply as on `mode_activate` when the device is there; without the device no attempt, no event, and
-   the supervisor waits for it.
+   the supervisor waits for it. A saved stub needs no device and is applied right away, so the bridge needs
+   `mode_activate` for nothing any more.
 4. `createGraphicsOutputConnection`: the output in the connection list (read-only).
 5. `startServer()` restores the output; the capability lists `graphics_output`.
 

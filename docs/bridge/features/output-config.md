@@ -113,7 +113,8 @@ sequenceDiagram
   (alle Ziel-Ports im Geräte-Cache), ist das derselbe Apply wie bei `mode_activate`. Ist es nicht angeschlossen, wird
   nichts versucht und nichts veröffentlicht: `outputStatus` wird `error` mit `output_device_not_found`, und der
   Supervisor wartet auf das Gerät. Eine Bridge, deren Anwender im Meeting sitzt und deren Studio-Gerät im Schrank
-  liegt, bleibt still. Eine gespeicherte Stub-Config wird weiterhin erst bei `mode_activate` angewendet.
+  liegt, bleibt still. Eine gespeicherte Stub-Config braucht kein Gerät und wird sofort angewendet. Damit braucht die
+  Bridge `mode_activate` für nichts mehr.
 - **Der Ausgang wird gehalten (`GraphicsOutputSupervisor` auf dem allgemeinen `ConnectionSupervisor`).**
   Ein Ausgang auf einem Gerät, den der Anwender eingerichtet hat, ist von da an gewünscht (`adopt`); ein Stub ist
   kein Ausgang. Fällt sein Helper weg (`helper_exit`) oder konnte er beim Start nicht wiederhergestellt werden

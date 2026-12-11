@@ -394,7 +394,7 @@ export class GraphicsManager {
    * published: the output is handed to the supervisor, which brings it up as
    * soon as the device appears. A bridge that starts while its operator is in
    * a meeting and the Studio device is in a drawer stays quiet. A saved stub
-   * config is left to `mode_activate`, as before.
+   * config needs no device and is applied right away.
    *
    * @returns Promise resolved when the restore was started or skipped.
    */
@@ -405,14 +405,17 @@ export class GraphicsManager {
     }
     const persisted = outputConfigStore.getConfig();
     if (
-      !isRealOutput(persisted) ||
+      !persisted ||
       this.outputConfig ||
       this.applyPersistedOutputPromise ||
       this.outputSupervisor.getState().active
     ) {
       return;
     }
-    if (await this.isOutputTargetPresent(persisted)) {
+    if (
+      !isRealOutput(persisted) ||
+      (await this.isOutputTargetPresent(persisted))
+    ) {
       await this.applyPersistedOutput();
       return;
     }
