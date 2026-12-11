@@ -991,6 +991,9 @@ std::string handleRpc(const std::string &line,
     // (ADR-0012), so a closed one is opened on demand - warm on macOS (the
     // running camera stays on air until the new one delivers its first frame).
     if (activeCameraMatches(camera, listed, stableKey, cameraIndex)) {
+      // The camera on air is the operator's choice: a pending switch to
+      // another camera ends, its first frame no longer moves the program.
+      camera.cancelPendingProgramSwitch();
       return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(cameraIndex) +
                                 ",\"selection_source\":\"native_helper\",\"opened\":false}");
     }
@@ -1061,7 +1064,9 @@ std::string handleRpc(const std::string &line,
       // Same camera again: no reopen (connection flows of other clients
       // start it repeatedly), and no enumeration for the plan either.
       // `recapture` (e.g. "Restart camera" after keying was turned off) opens
-      // it again when the plan asks for another size.
+      // it again when the plan asks for another size. Like camera.select of
+      // it, the choice ends a pending switch to another camera.
+      camera.cancelPendingProgramSwitch();
       if (extractBoolField(line, "recapture", false)) {
         const CameraCapturePlan plan =
             planProgramCamera(state, options, listed.get(), cameraIndex);

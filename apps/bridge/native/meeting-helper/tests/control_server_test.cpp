@@ -1854,6 +1854,52 @@ int main() {
     }
   }
 
+  // The operator backs out of a pending warm switch by choosing the camera
+  // still on air: camera.select or camera.start of it opens nothing and ends
+  // the switch (camera_program_switch_cancelled), so the slow camera's first
+  // frame later does not cut the program to it.
+  for (const char *backOut :
+       {"{\"id\":\"s24\",\"method\":\"camera.select\",\"stable_key\":\"camera-a-key\"}",
+        "{\"id\":\"s25\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}"}) {
+    std::atomic<int64_t> switchMs{3'000'000};
+    SyntheticCameraSource switchCamera(twoCameras(), [&switchMs] {
+      return std::chrono::steady_clock::time_point{} +
+             std::chrono::milliseconds(switchMs.load());
+    });
+    DirectRpc rpc(switchCamera, landscapeOptions);
+    (void)rpc("{\"id\":\"s26\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    setDelivering(switchCamera, "camera-b-key", false);
+    const std::string pending =
+        rpc("{\"id\":\"s27\",\"method\":\"camera.select\",\"stable_key\":\"camera-b-key\"}");
+    if (!contains(pending, "\"switch_pending\":true") ||
+        switchCamera.pendingProgramCameraIndex() != 1) {
+      std::cerr << pending << std::endl;
+      fail("a select of a camera without a frame did not leave a pending switch");
+    }
+    const uint64_t eventsBefore = broadify::helper::latestHelperEventSeq();
+    const auto startsBefore = switchCamera.counters().startCalls;
+    const std::string backedOut = rpc(backOut);
+    int cancelEvents = 0;
+    for (const auto &event : broadify::helper::recentHelperEvents(eventsBefore)) {
+      cancelEvents += contains(event.line, "\"type\":\"camera_program_switch_cancelled\"") ? 1 : 0;
+    }
+    if (!contains(backedOut, "\"ok\":true") || contains(backedOut, "switch_pending") ||
+        switchCamera.counters().startCalls != startsBefore ||
+        switchCamera.pendingProgramCameraIndex() != -1 || cancelEvents != 1) {
+      std::cerr << backOut << "\n" << backedOut << std::endl;
+      fail("choosing the camera on air did not end the pending switch");
+    }
+    switchMs += 1000;
+    setDelivering(switchCamera, "camera-b-key", true);
+    switchMs += 100;
+    const std::string after = rpc("{\"id\":\"s28\",\"method\":\"state.get\"}");
+    if (switchCamera.activeCameraIndex() != 0 ||
+        !contains(after, "\"active_camera_stable_key\":\"camera-a-key\"")) {
+      std::cerr << backOut << std::endl;
+      fail("the first frame of a camera the operator backed out of moved the program");
+    }
+  }
+
   std::cout << "control_server_test passed" << std::endl;
   return 0;
 }

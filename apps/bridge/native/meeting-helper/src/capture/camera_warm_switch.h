@@ -54,8 +54,10 @@ constexpr uint64_t kWarmFrameMaxAgeNs = 2'000'000'000ull;
 // next frame while the session's startup grace runs
 // (cameraStartupGraceEnd). A frame after that, or the end of the session (a
 // stall reopen after the grace), gives the switch up
-// (camera_first_frame_timeout) and the program stays. Any later control call
-// that opens cameras or moves the program replaces a pending switch.
+// (camera_first_frame_timeout) and the program stays. Every later explicit
+// program choice ends a pending switch (camera_program_switch_cancelled): a
+// select or start of any camera, also of the one on air, a set, a re-plan,
+// a program select, an auto-director cut, a stop.
 inline constexpr auto kWarmStartFirstFrameTimeout = std::chrono::seconds(4);
 
 inline WarmStartAction decideWarmStart(bool running, const WarmStartTarget &target,

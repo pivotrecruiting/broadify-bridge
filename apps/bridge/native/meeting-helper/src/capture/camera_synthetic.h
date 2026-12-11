@@ -80,9 +80,12 @@ struct SyntheticCameraCounters {
 // frame comes within kWarmStartFirstFrameTimeout takes the program at once;
 // a later one stays open as a standby and takes the program on its first
 // frame while its startup grace runs (a pending switch, settled whenever the
-// camera is read), and so does an open standby that is still starting. It
-// emits the macOS events of the pending switch (camera_program_switch_pending,
-// camera_program_switched, camera_first_frame_timeout).
+// camera is read), and so does an open standby that is still starting. Every
+// explicit program choice ends a pending switch (a start, a set, a select, a
+// program select, a stop, cancelPendingProgramSwitch). It emits the macOS
+// events of the pending switch (camera_program_switch_pending,
+// camera_program_switched, camera_first_frame_timeout,
+// camera_program_switch_cancelled).
 // What it does not model: asynchronous reopen jobs, their first-frame wait
 // and back-off (recoverCamera reopens at once and commits the session before
 // its first frame), sessions that are still starting (no `pending` stream),
@@ -149,6 +152,7 @@ class SyntheticCameraSource : public CameraSource {
   std::string activeCameraStableKey() const override;
   std::vector<CameraStreamStatus> openCameraStatus() const override;
   int pendingProgramCameraIndex() const override;
+  bool cancelPendingProgramSwitch() override;
 
  private:
   using TimePoint = std::chrono::steady_clock::time_point;
@@ -195,6 +199,9 @@ class SyntheticCameraSource : public CameraSource {
   // Settles a pending switch as of `at`: the program moves on the awaited
   // frame; a session that went away or no frame by its end gives it up.
   void settlePendingProgramLocked(TimePoint at) const;
+  // Ends a pending switch for an explicit program choice
+  // (camera_program_switch_cancelled); nothing when none is pending.
+  void cancelPendingProgramLocked();
   const SyntheticCameraDevice *listedDeviceLocked(int cameraIndex) const;
   bool deliversLocked(const std::string &stableKey) const;
   // Applies `change` to the script with every stream advanced to now; a

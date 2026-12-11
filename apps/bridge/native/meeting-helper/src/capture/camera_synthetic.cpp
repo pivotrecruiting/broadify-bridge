@@ -206,7 +206,7 @@ bool SyntheticCameraSource::selectCamera(int cameraIndex) {
     lastError_ = "Requested camera is not open; start it instead of selecting it.";
     return false;
   }
-  pendingProgram_.reset();
+  cancelPendingProgramLocked();
   programIndex_ = cameraIndex;
   lastError_.clear();
   return true;
@@ -232,7 +232,7 @@ bool SyntheticCameraSource::start(int cameraIndex, uint32_t width, uint32_t heig
     const TimePoint at = now();
     // A new start replaces a pending switch.
     settlePendingProgramLocked(at);
-    pendingProgram_.reset();
+    cancelPendingProgramLocked();
     const auto open = streams_.find(resolvedIndex);
     if (open != streams_.end()) {
       Stream &stream = open->second;
@@ -332,7 +332,7 @@ bool SyntheticCameraSource::recoverCamera(int cameraIndex, uint32_t width, uint3
 
 void SyntheticCameraSource::stop() {
   std::lock_guard<std::mutex> lock(mutex_);
-  pendingProgram_.reset();
+  cancelPendingProgramLocked();
   for (const auto &entry : streams_) {
     closeStreamLocked(entry.second);
   }
@@ -371,7 +371,7 @@ bool SyntheticCameraSource::setProgramCamera(int cameraIndex) {
     lastError_ = "Requested program camera is not open.";
     return false;
   }
-  pendingProgram_.reset();
+  cancelPendingProgramLocked();
   programIndex_ = cameraIndex;
   lastError_.clear();
   return true;
@@ -483,6 +483,15 @@ int SyntheticCameraSource::pendingProgramCameraIndex() const {
   return pendingProgram_ ? pendingProgram_->cameraIndex : -1;
 }
 
+bool SyntheticCameraSource::cancelPendingProgramSwitch() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // A frame that already came has moved the program.
+  settlePendingProgramLocked(now());
+  const bool pending = pendingProgram_.has_value();
+  cancelPendingProgramLocked();
+  return pending;
+}
+
 // --- Internals ----------------------------------------------------------------
 
 SyntheticCameraSource::TimePoint SyntheticCameraSource::now() const {
@@ -505,7 +514,7 @@ bool SyntheticCameraSource::applySet(const std::vector<int> &cameraIndices, uint
     std::lock_guard<std::mutex> lock(mutex_);
     // A set (or a re-plan) defines the program: it replaces a pending switch.
     settlePendingProgramLocked(now());
-    pendingProgram_.reset();
+    cancelPendingProgramLocked();
     if (cameraIndices.empty()) {
       lastError_ = "No cameras requested.";
       return false;
@@ -642,6 +651,15 @@ void SyntheticCameraSource::awaitProgramLocked(int cameraIndex, const Stream &st
   pending.until = cameraStartupGraceEnd(stream.openedAt, stream.firstFrameAt);
   pendingProgram_ = pending;
   emitCameraSessionEvent("camera_program_switch_pending", cameraIndex, "first_frame");
+}
+
+void SyntheticCameraSource::cancelPendingProgramLocked() {
+  if (!pendingProgram_) {
+    return;
+  }
+  const int cameraIndex = pendingProgram_->cameraIndex;
+  pendingProgram_.reset();
+  emitCameraSessionEvent("camera_program_switch_cancelled", cameraIndex, "replaced");
 }
 
 void SyntheticCameraSource::settlePendingProgramLocked(TimePoint at) const {

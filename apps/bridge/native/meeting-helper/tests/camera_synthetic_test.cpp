@@ -3,10 +3,12 @@
 // and hot-plug, per-session frame age, counted sessions, a slow start with
 // session ids and the fault RPC body.
 #include "capture/camera_synthetic.h"
+#include "helper_common/helper_event_log.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -330,6 +332,82 @@ int main() {
                    "\"open_delay_ms\":0,\"open_fails\":false,\"first_frame_delay_ms\":9000,"
                    "\"startup_gap_ms\":4000,"));
     CHECK(error.empty());
+  }
+
+  // Every explicit program choice ends a pending switch, once, with
+  // camera_program_switch_cancelled: the program stays where the choice put
+  // it, and the awaited camera's frame no longer moves it. The choice of
+  // the camera on air opens nothing, so the control server ends the switch
+  // (cancelPendingProgramSwitch); a start of another camera, a program
+  // select, a select, a set and a stop end it by themselves.
+  {
+    std::atomic<int64_t> nowMs{90'000};
+    SyntheticCameraDevice dark = device("dark", 60);
+    dark.delivering = false;
+    SyntheticCameraSource cancelCamera({device("on-air", 30), dark, device("third", 90)},
+                                       [&nowMs] {
+                                         return steady_clock::time_point{} +
+                                                milliseconds(nowMs.load());
+                                       });
+    const auto cancelledSince = [](uint64_t since) {
+      int count = 0;
+      for (const auto &event : broadify::helper::recentHelperEvents(since)) {
+        count += contains(event.line, "\"type\":\"camera_program_switch_cancelled\"") &&
+                         contains(event.line, "\"camera_index\":1")
+                     ? 1
+                     : 0;
+      }
+      return count;
+    };
+    const auto switchToDark = [&cancelCamera] {
+      CHECK(cancelCamera.start(1, 64, 36, 30));
+      CHECK(cancelCamera.pendingProgramCameraIndex() == 1);
+    };
+    CHECK(!cancelCamera.cancelPendingProgramSwitch());
+    CHECK(cancelCamera.startSet({0}, 64, 36, 30));
+    uint64_t since = broadify::helper::latestHelperEventSeq();
+    switchToDark();
+    CHECK(cancelCamera.activeCameraIndex() == 0);
+    CHECK(cancelCamera.cancelPendingProgramSwitch());
+    CHECK(!cancelCamera.cancelPendingProgramSwitch());
+    CHECK(cancelCamera.activeCameraIndex() == 0 && cancelCamera.pendingProgramCameraIndex() == -1);
+    CHECK(cancelledSince(since) == 1);
+    nowMs += 1000;
+    CHECK(cancelCamera.updateDevice("dark", [](SyntheticCameraDevice &script) {
+      script.delivering = true;
+    }));
+    nowMs += 100;
+    CHECK(cancelCamera.activeCameraIndex() == 0);
+    CHECK(cancelCamera.updateDevice("dark", [](SyntheticCameraDevice &script) {
+      script.delivering = false;
+    }));
+
+    const auto endsTheSwitch = [&](const std::function<bool()> &choice, int programAfter) {
+      CHECK(cancelCamera.startSet({0}, 64, 36, 30));
+      const uint64_t before = broadify::helper::latestHelperEventSeq();
+      switchToDark();
+      CHECK(choice());
+      CHECK(cancelCamera.pendingProgramCameraIndex() == -1);
+      CHECK(cancelledSince(before) == 1);
+      CHECK(cancelCamera.updateDevice("dark", [](SyntheticCameraDevice &script) {
+        script.delivering = true;
+      }));
+      nowMs += 100;
+      CHECK(cancelCamera.activeCameraIndex() == programAfter);
+      CHECK(cancelCamera.updateDevice("dark", [](SyntheticCameraDevice &script) {
+        script.delivering = false;
+      }));
+    };
+    endsTheSwitch([&] { return cancelCamera.start(2, 64, 36, 30); }, 2);
+    endsTheSwitch([&] { return cancelCamera.setProgramCamera(0); }, 0);
+    endsTheSwitch([&] { return cancelCamera.selectCamera(0); }, 0);
+    endsTheSwitch([&] { return cancelCamera.startSet({0, 1}, 64, 36, 30); }, 0);
+    endsTheSwitch(
+        [&] {
+          cancelCamera.stop();
+          return true;
+        },
+        -1);
   }
 
   std::cout << "camera_synthetic_test passed\n";
