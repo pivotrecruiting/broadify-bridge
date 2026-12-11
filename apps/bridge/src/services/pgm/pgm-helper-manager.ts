@@ -55,6 +55,13 @@ const getLogger = (): LoggerT => {
 /** How often the bridge-side session map is checked against the helper's live viewers. */
 const SESSION_RECONCILE_MS = 10_000;
 
+/**
+ * After the input list changed, the helper gets this long to bring a replugged
+ * source back by itself before the bridge selects it again. It also folds a
+ * burst of changes into one check.
+ */
+const SOURCE_REACQUIRE_DELAY_MS = 1500;
+
 /** PeerConnection states after which the helper drops the viewer (see WebRtcPublisher::reapDead). */
 export function isDeadViewerState(state: string): boolean {
   return state === "closed" || state === "failed";
@@ -157,6 +164,8 @@ export class PgmHelperManager {
   private eventLogOffset = 0;
   private eventLogTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
+  private reacquireTimer: NodeJS.Timeout | null = null;
+  private reacquiring = false;
   private readonly sessions: PgmSessionManager;
   /** Resolved lazily: the singleton is created at import time, before the bridge context (userDataDir) exists. */
   private store: PgmSourceStore | null = null;
@@ -327,8 +336,74 @@ export class PgmHelperManager {
     }
   }
 
+  /**
+   * Selects the persisted source again when it has no picture and is listed
+   * again: it was unplugged and is back, or it was missing when the bridge
+   * started. A source that delivers, or that was just selected and has not
+   * reported its signal yet, is left alone, as is everything while the
+   * source is still missing.
+   *
+   * @returns True when the source was selected again.
+   */
+  async reacquireSource(): Promise<boolean> {
+    const wanted = this.getSource().input;
+    const client = this.client;
+    if (!wanted || !client || this.state !== "running" || this.shutdownRequested || this.reacquiring || !this.sourceNeedsReacquire()) {
+      return false;
+    }
+    this.reacquiring = true;
+    try {
+      const { inputs } = await client.inputsList();
+      const listed = inputs.some((input) => input.kind === wanted.kind && input.stable_key === wanted.stable_key && input.available);
+      // The operator may have chosen or cleared a source while the list was read.
+      const current = this.getSource();
+      const stillWanted = current.input?.kind === wanted.kind && current.input.stable_key === wanted.stable_key;
+      if (!listed || !stillWanted || this.shutdownRequested || !this.sourceNeedsReacquire()) {
+        return false;
+      }
+      await this.selectSource(`${wanted.kind}:${wanted.stable_key}`, current.profile);
+      getLogger().info("[PGM] The program source is back; selected it again");
+      return true;
+    } catch (error: unknown) {
+      getLogger().warn(`[PGM] Selecting the returned program source failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    } finally {
+      this.reacquiring = false;
+    }
+  }
+
+  /** True when the persisted source is not the one running, or runs without a signal. */
+  private sourceNeedsReacquire(): boolean {
+    const wanted = this.getSource().input;
+    if (!wanted) {
+      return false;
+    }
+    const { input, signal } = this.status;
+    const selected = input?.kind === wanted.kind && input.stable_key === wanted.stable_key;
+    return !selected || signal?.no_signal === true;
+  }
+
+  private scheduleSourceReacquire(): void {
+    if (this.reacquireTimer || this.shutdownRequested) {
+      return;
+    }
+    this.reacquireTimer = setTimeout(() => {
+      this.reacquireTimer = null;
+      void this.reacquireSource();
+    }, SOURCE_REACQUIRE_DELAY_MS);
+    this.reacquireTimer.unref?.();
+  }
+
+  private clearReacquireTimer(): void {
+    if (this.reacquireTimer) {
+      clearTimeout(this.reacquireTimer);
+      this.reacquireTimer = null;
+    }
+  }
+
   async stop(): Promise<void> {
     this.clearRestartTimer();
+    this.clearReacquireTimer();
     this.stopEventLogTail();
     this.stopSessionReconcile();
     const client = this.client;
@@ -345,6 +420,7 @@ export class PgmHelperManager {
   beginShutdown(): void {
     this.shutdownRequested = true;
     this.clearRestartTimer();
+    this.clearReacquireTimer();
   }
 
   private rethrow(error: unknown): never {
@@ -467,6 +543,9 @@ export class PgmHelperManager {
     } else if (applied.kind === "pgm_inputs_changed") {
       const publish = getBridgeContext().publishBridgeEvent;
       publish?.({ event: "pgm_inputs_changed", data: { at: Date.now() } });
+      // The selected source may just have come back (or arrived for the
+      // first time after a start without it).
+      this.scheduleSourceReacquire();
     } else if (applied.kind === "pgm_perf") {
       getLogger().debug?.(`[PGM] perf ${line}`);
     }

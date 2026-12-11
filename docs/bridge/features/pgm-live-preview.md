@@ -83,6 +83,14 @@ für Windows ADR-0009.
 - Quelle: `<userData>/pgm/pgm-source.json` wird beim Wählen/Entfernen geschrieben und beim Bridge-Start wieder
   gewählt (`restoreOnBoot`). Der Store entsteht erst beim ersten Zugriff, weil der Manager-Singleton vor dem
   Bridge-Kontext (userDataDir) importiert wird.
+- Quelle kommt zurück: Meldet der Helper `pgm_inputs_changed`, prüft die Bridge 1,5 s später
+  (`reacquireSource`), ob die gespeicherte Quelle kein Bild hat (sie ist nicht die laufende, oder sie läuft mit
+  `no_signal`). Ist sie dann wieder gelistet und verfügbar, wählt die Bridge sie erneut. Das deckt das Ab- und
+  Wiederanstecken ab und eine Quelle, die beim Bridge-Start noch fehlte. Eine Quelle, die Bild liefert oder
+  gerade erst gewählt wurde und noch kein Signal gemeldet hat, bleibt unberührt; ebenso alles, solange die
+  Quelle fehlt. Hat der Anwender inzwischen eine andere Quelle gewählt oder sie entfernt, passiert nichts.
+  Die 1,5 s lassen dem Helper Zeit, eine wiederangesteckte Quelle selbst zurückzubringen, und fassen mehrere
+  Meldungen zusammen. Nicht abgedeckt: ein Helper, der beim Bridge-Start gar nicht startet.
 - Web: Das schwebende Fenster (`components/live-program/live-program-dock.tsx`, im App-Layout) ist der einzige
   Viewer: standardmäßig sichtbar, sobald der Nutzer das Live-Programm sehen darf und eine Bridge konfiguriert ist,
   per Navbar-Knopf ein-/ausblendbar, frei verschiebbar, Position je Browser gemerkt; Bridge-Probleme erscheinen als

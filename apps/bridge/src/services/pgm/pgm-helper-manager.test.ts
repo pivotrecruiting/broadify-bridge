@@ -146,6 +146,192 @@ describe("viewer session cleanup", () => {
   });
 });
 
+describe("program source that comes back", () => {
+  const env = { BRIDGE_PGM_PREVIEW: "1" } as NodeJS.ProcessEnv;
+  const wanted = { kind: "uvc", stable_key: "cam-1", display_name: "Camera" } as const;
+  const descriptor = (stableKey: string, available = true) => ({
+    id: `uvc:${stableKey}`,
+    kind: "uvc",
+    display_name: "Camera",
+    device_id: stableKey,
+    stable_key: stableKey,
+    available,
+    in_use: false,
+  });
+  const signal = (noSignal: boolean) => ({
+    width: 1920,
+    height: 1080,
+    fps_num: 50,
+    fps_den: 1,
+    scan: "progressive",
+    pixel_format: "nv12",
+    no_signal: noSignal,
+  });
+
+  async function runningManager(options: {
+    status: Record<string, unknown>;
+    listed: Array<ReturnType<typeof descriptor>>;
+  }) {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "pgm-reacquire-"));
+    const selected = { ...idlePgmStatus(true), state: "streaming", input: descriptor("cam-1"), signal: signal(false) };
+    const client = {
+      inputsList: jest.fn(async () => ({ inputs: options.listed, camera_permission: "granted" })),
+      sourceSelect: jest.fn(async () => selected),
+    };
+    const manager = new PgmHelperManager({ env, platform: "darwin", userDataDir: () => dir, createClient: () => client as never });
+    Object.assign(manager as unknown as Record<string, unknown>, {
+      client,
+      state: "running",
+      sourceLoaded: true,
+      source: { version: 1, input: { ...wanted }, profile: "lan" },
+      status: { ...idlePgmStatus(true), ...options.status },
+    });
+    const emit = (event: Record<string, unknown>) =>
+      (manager as unknown as { handleHelperLine: (line: string) => void }).handleHelperLine(JSON.stringify(event));
+    return { manager, client, emit };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("selects the source again when it was unplugged and is listed again", async () => {
+    const { manager, client, emit } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(true) },
+      listed: [descriptor("cam-1")],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+    expect(client.sourceSelect).toHaveBeenCalledWith("uvc:cam-1", "lan");
+    expect(manager.isRunning()).toBe(true);
+  });
+
+  it("takes over the status of the selected source and keeps it persisted", async () => {
+    // Real timers: selecting persists the source to disk.
+    jest.useRealTimers();
+    const { manager } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(true) },
+      listed: [descriptor("cam-1")],
+    });
+
+    await expect(manager.reacquireSource()).resolves.toBe(true);
+
+    expect(manager.getStatus().signal).toMatchObject({ no_signal: false });
+    expect(manager.getSource()).toEqual({
+      version: 1,
+      input: { kind: "uvc", stable_key: "cam-1", display_name: "Camera" },
+      profile: "lan",
+    });
+    // Nothing left to do now.
+    await expect(manager.reacquireSource()).resolves.toBe(false);
+  });
+
+  it("selects a source that was missing when the bridge started once it is plugged in", async () => {
+    const { client, emit } = await runningManager({
+      status: { state: "idle", input: null, signal: null },
+      listed: [descriptor("cam-1")],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.sourceSelect).toHaveBeenCalledWith("uvc:cam-1", "lan");
+  });
+
+  it("leaves a source alone that delivers a picture", async () => {
+    const { client, emit } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(false) },
+      listed: [descriptor("cam-1"), descriptor("cam-2")],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.inputsList).not.toHaveBeenCalled();
+    expect(client.sourceSelect).not.toHaveBeenCalled();
+  });
+
+  it("leaves a source alone that is selected and has not reported its signal yet", async () => {
+    const { client, emit } = await runningManager({
+      status: { state: "starting", input: descriptor("cam-1"), signal: null },
+      listed: [descriptor("cam-1")],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.sourceSelect).not.toHaveBeenCalled();
+  });
+
+  it("waits while the source is still missing or not available", async () => {
+    const { client, emit } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(true) },
+      listed: [descriptor("cam-2"), descriptor("cam-1", false)],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.inputsList).toHaveBeenCalledTimes(1);
+    expect(client.sourceSelect).not.toHaveBeenCalled();
+  });
+
+  it("selects once for a burst of input changes", async () => {
+    const { client, emit } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(true) },
+      listed: [descriptor("cam-1")],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    emit({ type: "pgm_inputs_changed" });
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("selects nothing when the operator cleared the source meanwhile", async () => {
+    const { manager, client, emit } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(true) },
+      listed: [descriptor("cam-1")],
+    });
+
+    emit({ type: "pgm_inputs_changed" });
+    Object.assign(manager as unknown as Record<string, unknown>, {
+      source: { version: 1, input: null, profile: "lan" },
+    });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.sourceSelect).not.toHaveBeenCalled();
+  });
+
+  it("keeps running when selecting the returned source fails", async () => {
+    const { manager, client, emit } = await runningManager({
+      status: { state: "streaming", input: descriptor("cam-1"), signal: signal(true) },
+      listed: [descriptor("cam-1")],
+    });
+    client.sourceSelect.mockRejectedValueOnce(new Error("device busy"));
+
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+    emit({ type: "pgm_inputs_changed" });
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(client.sourceSelect).toHaveBeenCalledTimes(2);
+    expect(manager.isRunning()).toBe(true);
+  });
+});
+
 describe("program source persistence", () => {
   it("resolves the store lazily (singleton exists before the bridge context) and reloads the source", async () => {
     const { mkdtempSync, existsSync } = await import("node:fs");
