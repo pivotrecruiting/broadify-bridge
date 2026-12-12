@@ -524,6 +524,30 @@ sequenceDiagram
 - Heartbeat (15 s, zwei verpasste Antworten) und Leerlauf‑Waechter (90 s) erkennen tote Verbindungen im Betrieb.
 - Reconnect nur wenn nicht shutting down
 
+## Antworten ueber einen Abbruch hinweg
+Ein Befehl laeuft in der Bridge zu Ende, auch wenn die Verbindung zum Relay waehrenddessen abbricht. Seine Antwort
+(`command_result`, `operation_accepted`, `operation_result`) ging frueher verloren; Relay und Web‑App liefen in einen
+Zeitablauf, obwohl der Befehl gelaufen war, und ein verlorenes `operation_result` hielt die Sperre der Operation im
+Relay bis zu deren Zeitablauf. Die Bridge hebt solche Antworten jetzt auf (`RelayResultOutbox`):
+
+- Antwort liess sich nicht schreiben (keine Verbindung): Sie wartet auf die naechste Verbindung.
+- Antwort wurde geschrieben, danach kam vom Relay kein Lebenszeichen mehr, und die Verbindung endete: Sie steckt
+  moeglicherweise im Puffer eines toten Sockets und wird ebenfalls aufgehoben. Das gilt nur fuer `command_result` und
+  `operation_accepted`; eine zweite Kopie davon verwirft das Relay (Anfrage unbekannt, nur eine Protokollzeile). Ein
+  `operation_result` wuerde das Relay ein zweites Mal verkuenden, es wird deshalb nie auf Verdacht wiederholt.
+- Nach `bridge_auth_ok` der naechsten Verbindung gehen die aufgehobenen Antworten in ihrer Reihenfolge hinaus, vor den
+  Status‑Snapshots. Das Relay haelt eine offene Anfrage ueber einen Abbruch hinweg (Resume‑Fenster 30 s, hoechstens
+  bis zum Zeitbudget des Befehls) und nimmt die Antwort von der neu angemeldeten Bridge an. Kommt sie nach dem
+  Zeitablauf, verwirft das Relay sie und fordert die Web‑App zum Abgleich auf (`bridge_resync_required`,
+  `late_command_result`).
+- Schickt das Relay denselben Befehl auf der neuen Verbindung noch einmal (Replay), wird er wie bisher aus dem
+  Ergebnis‑Cache beantwortet; die Antwort geht dabei genau einmal hinaus.
+- Grenzen: hoechstens 100 Antworten, hoechstens 5 Minuten. Ein Relay ohne Bridge‑Auth (Rollout‑Rueckfall, kein
+  `bridge_auth_ok`) bekommt nichts nachgeliefert; das Verhalten ist dort wie zuvor.
+- Meldet sich die Bridge nach dem Abbruch an einer anderen Relay‑Maschine an, kennt diese die offene Anfrage nicht
+  und verwirft die Antwort. Der Nutzen besteht also dort, wo Anfrage und neue Verbindung auf derselben Maschine
+  liegen (Dev: immer).
+
 ## Security
 - Payloads sind untrusted → Zod-Validierung im `CommandRouter`
   (`relay-command-schemas.ts`) und im `GraphicsManager`

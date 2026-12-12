@@ -24,6 +24,7 @@ import { networkInterfaces } from "node:os";
 import { getRuntimeAppVersion } from "./runtime-app-version.js";
 import { describeRelaySocketError } from "./relay-socket-error.js";
 import { ReconnectScheduler } from "./shared/backoff.js";
+import { RelayResultOutbox } from "./relay-result-outbox.js";
 import {
   getNetworkFingerprint,
   type NetworkInterfacesT,
@@ -67,6 +68,12 @@ const RELAY_STABLE_LINK_MS = 30_000;
 const RELAY_LINK_WATCH_INTERVAL_MS = 5000;
 const RELAY_PAUSE_GAP_MS = 15_000;
 const RELAY_LINK_PROBE_TIMEOUT_MS = 5000;
+// Answers to commands that the link could not carry wait for the next link
+// (see RelayResultOutbox). The relay keeps a command open for at most its
+// execution budget (the longest is about two minutes) and an operation until
+// its own timeout; after five minutes nobody waits any more.
+const RELAY_RESULT_OUTBOX_MAX_ENTRIES = 100;
+const RELAY_RESULT_OUTBOX_MAX_AGE_MS = 5 * 60_000;
 const RELAY_READ_ONLY_COMMAND_CONCURRENCY =
   Number(process.env.BRIDGE_RELAY_READ_ONLY_COMMAND_CONCURRENCY) || 4;
 // Backstop against unbounded pileups behind a stuck command; commands beyond
@@ -432,6 +439,12 @@ type RelayClientDepsT = {
   readOnlyCommandConcurrency?: number;
 };
 
+/** What the bridge answers a relay command with. */
+type RelayAnswerMessageT =
+  | CommandResultMessage
+  | OperationAcceptedMessage
+  | OperationResultMessage;
+
 type CommandResultCacheEntry = {
   expiresAt: number;
   sequence?: number;
@@ -597,6 +610,13 @@ export class RelayClient {
     }
   >();
   private readonly reconnectScheduler: ReconnectScheduler;
+  private readonly resultOutbox = new RelayResultOutbox<RelayAnswerMessageT>({
+    maxEntries: RELAY_RESULT_OUTBOX_MAX_ENTRIES,
+    maxAgeMs: RELAY_RESULT_OUTBOX_MAX_AGE_MS,
+    // The relay drops a second `command_result` or `operation_accepted` (it
+    // knows the request no more), but announces an `operation_result` again.
+    isSafeToRepeat: (message) => message.type !== "operation_result",
+  });
   private connectTimer: NodeJS.Timeout | null = null;
   /** When the current link opened; null while there is none. */
   private linkOpenedAt: number | null = null;
@@ -758,6 +778,7 @@ export class RelayClient {
     this.lastSeen = (this.deps.now ?? (() => new Date()))();
     this.relayMissedHeartbeats = 0;
     this.relayActivitySeq += 1;
+    this.resultOutbox.relayAnswered();
     this.resetRelayLivenessWatchdog();
     this.logger.debug?.(`[RelayClient] Relay activity: ${source}`);
   }
@@ -1144,7 +1165,7 @@ export class RelayClient {
           code: result.errorCode,
           invalidates: policy.invalidates,
         };
-        this.send(message);
+        this.deliverAnswer(message);
       })
       .catch((error: unknown) => {
         const errorMessage =
@@ -1159,7 +1180,7 @@ export class RelayClient {
           error: errorMessage,
           invalidates: policy.invalidates,
         };
-        this.send(message);
+        this.deliverAnswer(message);
       })
       .finally(() => {
         const current = this.activeOperationsByConcurrencyKey.get(
@@ -1533,6 +1554,7 @@ export class RelayClient {
       } else if (message.type === "bridge_auth_ok") {
         this.logger.info("Relay bridge auth successful");
         this.startRelayKeepalive();
+        this.redeliverHeldAnswers();
         void this.publishResyncSnapshots("bridge_auth_ok");
       } else if (message.type === "bridge_auth_error") {
         this.logger.warn(`Relay bridge auth failed: ${message.error}`);
@@ -1671,10 +1693,12 @@ export class RelayClient {
         bridgeId: this.bridgeId,
         sequence,
       });
-      this.send(cachedResult.result);
-      this.logger.debug?.(
-        `Replayed cached command_result for duplicate requestId: ${message.requestId}`,
-      );
+      if (this.resultOutbox.claimForReplay(cachedResult.result)) {
+        this.deliverAnswer(cachedResult.result);
+        this.logger.debug?.(
+          `Replayed cached command_result for duplicate requestId: ${message.requestId}`,
+        );
+      }
       return;
     }
 
@@ -1693,7 +1717,7 @@ export class RelayClient {
         bridgeId: this.bridgeId,
         sequence,
       });
-      this.send(await inFlight.resultPromise);
+      this.deliverAnswer(await inFlight.resultPromise);
       return;
     }
 
@@ -1721,24 +1745,57 @@ export class RelayClient {
       sequence,
     };
     this.send(receivedMessage);
-    this.send(await resultPromise);
+    this.deliverAnswer(await resultPromise);
+  }
+
+  /**
+   * Write the answer to a command. The command ran whether or not the link
+   * holds, so an answer that cannot be written waits for the next link.
+   */
+  private deliverAnswer(message: RelayAnswerMessageT): void {
+    if (this.send(message)) {
+      this.resultOutbox.written(message);
+      return;
+    }
+    this.resultOutbox.hold(message);
+    this.logger.info(
+      `[RelayClient] Keeping ${message.type} for the next relay link (requestId: ${message.requestId})`,
+    );
+  }
+
+  /** The relay accepted the bridge on a new link: hand in what the last one could not carry. */
+  private redeliverHeldAnswers(): void {
+    const held = this.resultOutbox.takeAll();
+    if (held.length === 0) {
+      return;
+    }
+    this.logger.info(
+      `[RelayClient] Delivering ${held.length} answer(s) the last relay link could not carry`,
+    );
+    for (const message of held) {
+      this.deliverAnswer(message);
+    }
   }
 
   /**
    * Send message to relay
+   *
+   * @returns Whether the message was written into an open link.
    */
-  private send(message: unknown): void {
+  private send(message: unknown): boolean {
     if (!this.isConnected() || !this.ws) {
       this.logger.warn("Cannot send message: not connected to relay");
-      return;
+      return false;
     }
 
     try {
       this.ws.send(JSON.stringify(message));
+      return true;
     } catch (error: unknown) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       this.logger.error(`Error sending message: ${errorMessage}`);
+      return false;
     }
   }
 
@@ -1779,6 +1836,7 @@ export class RelayClient {
     this.clearRelayHeartbeat();
     this.clearRelayLivenessWatchdog();
     this.rejectPendingCiRequests("Relay disconnected");
+    this.resultOutbox.linkLost();
     this.ws = null;
     this.isConnecting = false;
     this.lastSeen = null;
