@@ -20,9 +20,14 @@ import {
 } from "./relay-bridge-identity.js";
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { networkInterfaces } from "node:os";
 import { getRuntimeAppVersion } from "./runtime-app-version.js";
 import { describeRelaySocketError } from "./relay-socket-error.js";
 import { ReconnectScheduler } from "./shared/backoff.js";
+import {
+  getNetworkFingerprint,
+  type NetworkInterfacesT,
+} from "./shared/network-fingerprint.js";
 
 const MAX_RELAY_MESSAGE_BYTES = 2 * 1024 * 1024;
 const RELAY_COMMAND_TTL_SECONDS = 30;
@@ -54,12 +59,14 @@ const RELAY_RECONNECT_JITTER_RATIO = 0.2;
 // long. A relay that rejects the bridge right after every connect (an auth
 // error) is then tried with a growing wait instead of every second.
 const RELAY_STABLE_LINK_MS = 30_000;
-// A timer that fires this much later than planned means the process did not
-// run: the computer slept, or the event loop stood still. The link is then
-// checked at once instead of at the next heartbeat (up to 45 s later).
-const RELAY_PAUSE_CHECK_INTERVAL_MS = 5000;
+// The link watch looks every 5 s for the two things that kill a link without
+// the socket noticing: the process did not run (the computer slept, the event
+// loop stood still - a tick that fires 15 s or more late), and the machine
+// changed its network (Wi-Fi to cable, another Wi-Fi, a hotspot). The link is
+// then checked at once instead of at the next heartbeat (up to 45 s later).
+const RELAY_LINK_WATCH_INTERVAL_MS = 5000;
 const RELAY_PAUSE_GAP_MS = 15_000;
-const RELAY_PAUSE_PROBE_TIMEOUT_MS = 5000;
+const RELAY_LINK_PROBE_TIMEOUT_MS = 5000;
 const RELAY_READ_ONLY_COMMAND_CONCURRENCY =
   Number(process.env.BRIDGE_RELAY_READ_ONLY_COMMAND_CONCURRENCY) || 4;
 // Backstop against unbounded pileups behind a stuck command; commands beyond
@@ -414,6 +421,8 @@ type RelayClientDepsT = {
   relayConnectTimeoutMs?: number;
   /** Jitter of the waits between connect attempts; fixed in tests. */
   random?: () => number;
+  /** The machine's network interfaces (`os.networkInterfaces`). */
+  networkInterfacesFn?: () => NetworkInterfacesT;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
   setIntervalFn?: typeof setInterval;
@@ -591,9 +600,11 @@ export class RelayClient {
   private connectTimer: NodeJS.Timeout | null = null;
   /** When the current link opened; null while there is none. */
   private linkOpenedAt: number | null = null;
-  private pauseWatchTimer: NodeJS.Timeout | null = null;
-  private lastPauseTickAt = 0;
-  private pauseProbeTimer: NodeJS.Timeout | null = null;
+  private linkWatchTimer: NodeJS.Timeout | null = null;
+  private lastLinkWatchTickAt = 0;
+  /** The networks the machine was on at the last tick; null when unknown. */
+  private lastNetworkFingerprint: string | null = null;
+  private linkProbeTimer: NodeJS.Timeout | null = null;
   /** Counts everything received from the relay; a probe compares against it. */
   private relayActivitySeq = 0;
   private relayHeartbeatTimer: NodeJS.Timeout | null = null;
@@ -1380,7 +1391,7 @@ export class RelayClient {
         this.relayUrl,
       );
       this.ws = ws;
-      this.startPauseWatch();
+      this.startLinkWatch();
       this.armConnectTimeout(ws);
 
       ws.on("open", () => {
@@ -1764,7 +1775,7 @@ export class RelayClient {
       return;
     }
     this.clearConnectTimer();
-    this.clearPauseProbe();
+    this.clearLinkProbe();
     this.clearRelayHeartbeat();
     this.clearRelayLivenessWatchdog();
     this.rejectPendingCiRequests("Relay disconnected");
@@ -1838,33 +1849,57 @@ export class RelayClient {
   }
 
   /**
-   * Notice that the process did not run for a while (the computer slept).
-   * The relay has dropped the bridge by then, but the socket still looks
-   * open here until the heartbeat misses twice.
+   * Notice what ends a link without the socket noticing: the process did not
+   * run for a while (the computer slept), or the machine changed its network.
+   * The socket still looks open here until the heartbeat misses twice.
    */
-  private startPauseWatch(): void {
-    if (this.pauseWatchTimer) {
+  private startLinkWatch(): void {
+    if (this.linkWatchTimer) {
       return;
     }
     const setIntervalFn = this.deps.setIntervalFn ?? setInterval;
-    this.lastPauseTickAt = Date.now();
-    this.pauseWatchTimer = setIntervalFn(() => {
+    this.lastLinkWatchTickAt = Date.now();
+    this.lastNetworkFingerprint = this.readNetworkFingerprint();
+    this.linkWatchTimer = setIntervalFn(() => {
       const now = Date.now();
-      const gapMs = now - this.lastPauseTickAt;
-      this.lastPauseTickAt = now;
+      const gapMs = now - this.lastLinkWatchTickAt;
+      this.lastLinkWatchTickAt = now;
+
+      const fingerprint = this.readNetworkFingerprint();
+      const networkChanged =
+        fingerprint !== null &&
+        this.lastNetworkFingerprint !== null &&
+        fingerprint !== this.lastNetworkFingerprint;
+      if (fingerprint !== null) {
+        this.lastNetworkFingerprint = fingerprint;
+      }
+
       if (gapMs >= RELAY_PAUSE_GAP_MS) {
         this.handlePause(gapMs);
+      } else if (networkChanged) {
+        this.handleNetworkChange(fingerprint !== "");
       }
-    }, RELAY_PAUSE_CHECK_INTERVAL_MS);
-    this.pauseWatchTimer.unref?.();
+    }, RELAY_LINK_WATCH_INTERVAL_MS);
+    this.linkWatchTimer.unref?.();
   }
 
-  private stopPauseWatch(): void {
-    if (this.pauseWatchTimer) {
-      (this.deps.clearIntervalFn ?? clearInterval)(this.pauseWatchTimer);
-      this.pauseWatchTimer = null;
+  /** The networks the machine is on; null when the system cannot tell. */
+  private readNetworkFingerprint(): string | null {
+    try {
+      return getNetworkFingerprint(
+        (this.deps.networkInterfacesFn ?? networkInterfaces)(),
+      );
+    } catch {
+      return null;
     }
-    this.clearPauseProbe();
+  }
+
+  private stopLinkWatch(): void {
+    if (this.linkWatchTimer) {
+      (this.deps.clearIntervalFn ?? clearInterval)(this.linkWatchTimer);
+      this.linkWatchTimer = null;
+    }
+    this.clearLinkProbe();
   }
 
   private handlePause(gapMs: number): void {
@@ -1874,6 +1909,26 @@ export class RelayClient {
     this.logger.info(
       `[RelayClient] The process did not run for ${Math.round(gapMs / 1000)} s (sleep?): checking the relay link`
     );
+    this.checkRelayLinkNow(true);
+  }
+
+  /**
+   * @param hasNetwork False when the last network went away: there is no way
+   *   to the relay then, and a waiting bridge keeps its wait.
+   */
+  private handleNetworkChange(hasNetwork: boolean): void {
+    if (this.isShuttingDown) {
+      return;
+    }
+    this.logger.info("[RelayClient] The network changed: checking the relay link");
+    this.checkRelayLinkNow(hasNetwork);
+  }
+
+  /**
+   * Something happened that may have ended the link unnoticed: probe an open
+   * link, and let a bridge that waits for its next attempt try at once.
+   */
+  private checkRelayLinkNow(tryAtOnce: boolean): void {
     const ws = this.ws;
     if (ws && ws.readyState === WebSocket.OPEN) {
       this.probeRelayLink(ws);
@@ -1883,7 +1938,7 @@ export class RelayClient {
       // A connect is under way; its timeout watches it.
       return;
     }
-    if (this.reconnectScheduler.isArmed()) {
+    if (tryAtOnce && this.reconnectScheduler.isArmed()) {
       // The network is probably back: do not wait out a long wait.
       this.reconnectScheduler.reset();
       void this.connect();
@@ -1892,7 +1947,7 @@ export class RelayClient {
 
   /** Ask the relay for a sign of life now and end the link when none comes. */
   private probeRelayLink(ws: RelaySocketLikeT): void {
-    if (!ws.ping || this.pauseProbeTimer) {
+    if (!ws.ping || this.linkProbeTimer) {
       return;
     }
     const activityAtProbe = this.relayActivitySeq;
@@ -1902,8 +1957,8 @@ export class RelayClient {
       // A socket that cannot send is found dead below.
     }
     const setTimeoutFn = this.deps.setTimeoutFn ?? setTimeout;
-    this.pauseProbeTimer = setTimeoutFn(() => {
-      this.pauseProbeTimer = null;
+    this.linkProbeTimer = setTimeoutFn(() => {
+      this.linkProbeTimer = null;
       // After a stall this timer can be due before answers that already
       // arrived were read: let the socket be read first.
       setImmediate(() => {
@@ -1915,7 +1970,7 @@ export class RelayClient {
           return;
         }
         this.logger.warn(
-          "Relay did not answer the check after a pause, terminating socket"
+          "Relay did not answer the link check, terminating socket"
         );
         try {
           ws.terminate();
@@ -1923,14 +1978,14 @@ export class RelayClient {
           // Ignore terminate errors; close handler will drive reconnect.
         }
       });
-    }, RELAY_PAUSE_PROBE_TIMEOUT_MS);
-    this.pauseProbeTimer.unref?.();
+    }, RELAY_LINK_PROBE_TIMEOUT_MS);
+    this.linkProbeTimer.unref?.();
   }
 
-  private clearPauseProbe(): void {
-    if (this.pauseProbeTimer) {
-      (this.deps.clearTimeoutFn ?? clearTimeout)(this.pauseProbeTimer);
-      this.pauseProbeTimer = null;
+  private clearLinkProbe(): void {
+    if (this.linkProbeTimer) {
+      (this.deps.clearTimeoutFn ?? clearTimeout)(this.linkProbeTimer);
+      this.linkProbeTimer = null;
     }
   }
 
@@ -1941,7 +1996,7 @@ export class RelayClient {
     this.isShuttingDown = true;
     this.clearRelayHeartbeat();
     this.clearRelayLivenessWatchdog();
-    this.stopPauseWatch();
+    this.stopLinkWatch();
     this.clearConnectTimer();
     this.reconnectScheduler.cancel();
 

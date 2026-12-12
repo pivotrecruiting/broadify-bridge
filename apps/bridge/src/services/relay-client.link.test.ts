@@ -73,6 +73,8 @@ const createClient = (deps: Record<string, unknown> = {}) => {
     },
     // The middle of the jitter: every wait is exactly its nominal length.
     random: () => 0.5,
+    // No network of the test machine: a real change must not reach a test.
+    networkInterfacesFn: () => ({}),
     ...deps,
   } as never);
   const last = () => sockets[sockets.length - 1];
@@ -255,7 +257,7 @@ describe("RelayClient: the link to the relay", () => {
       await jest.advanceTimersByTimeAsync(5000 + 100);
       expect(sockets[0].terminateCalls).toBe(1);
       expect(logger.warn).toHaveBeenCalledWith(
-        "Relay did not answer the check after a pause, terminating socket",
+        "Relay did not answer the link check, terminating socket",
       );
 
       await jest.advanceTimersByTimeAsync(1000);
@@ -312,6 +314,170 @@ describe("RelayClient: the link to the relay", () => {
 
       expect(sockets).toHaveLength(1);
       expect(sockets[0].terminateCalls).toBe(0);
+    });
+  });
+
+  describe("when the network changes", () => {
+    const address = (value: string) => ({ address: value, family: "IPv4", internal: false });
+    const wifi = { en0: [address("192.168.1.20")] };
+    const hotspot = { en0: [address("172.20.10.4")] };
+
+    /** A client whose network the test switches. */
+    const createClientOnNetwork = (deps: Record<string, unknown> = {}) => {
+      const network = { current: wifi as Record<string, unknown[]> };
+      const context = createClient({
+        networkInterfacesFn: () => network.current,
+        ...deps,
+      });
+      return { ...context, network };
+    };
+
+    it("checks a link that looks open within 5 s and ends it when the relay does not answer", async () => {
+      const { client, sockets, logger, network } = createClientOnNetwork();
+      await client.connect();
+      sockets[0].open();
+      await flushAsync();
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(sockets[0].pingCalls).toBe(0);
+
+      network.current = hotspot;
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(sockets[0].pingCalls).toBe(1);
+      expect(logger.info).toHaveBeenCalledWith(
+        "[RelayClient] The network changed: checking the relay link",
+      );
+
+      await jest.advanceTimersByTimeAsync(5000 + 100);
+      expect(sockets[0].terminateCalls).toBe(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        "Relay did not answer the link check, terminating socket",
+      );
+
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(sockets).toHaveLength(2);
+    });
+
+    it("keeps a link whose relay answers the check", async () => {
+      const { client, sockets, network } = createClientOnNetwork();
+      await client.connect();
+      sockets[0].open();
+      await flushAsync();
+
+      // A cable is plugged in next to the Wi-Fi: the link over Wi-Fi lives on.
+      network.current = { ...wifi, en7: [address("10.0.0.5")] };
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(sockets[0].pingCalls).toBe(1);
+      sockets[0].emit("pong");
+      await jest.advanceTimersByTimeAsync(9000);
+
+      expect(sockets[0].terminateCalls).toBe(0);
+      expect(client.isConnected()).toBe(true);
+    });
+
+    it("checks once per change, not on every tick", async () => {
+      const { client, sockets, network } = createClientOnNetwork();
+      await client.connect();
+      sockets[0].open();
+      await flushAsync();
+
+      network.current = hotspot;
+      await jest.advanceTimersByTimeAsync(5000);
+      sockets[0].emit("pong");
+      await jest.advanceTimersByTimeAsync(5000);
+
+      expect(sockets[0].pingCalls).toBe(1);
+    });
+
+    it("leaves the link alone while the network stays the same", async () => {
+      const { client, sockets, network } = createClientOnNetwork();
+      await client.connect();
+      sockets[0].open();
+      await flushAsync();
+
+      // Addresses that come and go without a network change.
+      network.current = {
+        ...wifi,
+        awdl0: [{ address: "fe80::a4b3:c2ff:fed1:e0f9", family: "IPv6", internal: false }],
+      };
+      await jest.advanceTimersByTimeAsync(10_000);
+
+      expect(sockets[0].pingCalls).toBe(0);
+    });
+
+    it("tries at once instead of waiting out a long wait", async () => {
+      const { client, sockets, network } = createClientOnNetwork();
+      network.current = {};
+      await client.connect();
+      // Six failed links in a row: the next attempt is 60 s away.
+      for (let round = 0; round < 6; round += 1) {
+        sockets[sockets.length - 1].open();
+        await flushAsync();
+        const before = sockets.length;
+        sockets[before - 1].close(1011, "gone");
+        while (sockets.length === before) {
+          await jest.advanceTimersByTimeAsync(100);
+        }
+      }
+      sockets[sockets.length - 1].close(1011, "gone");
+      const before = sockets.length;
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(sockets).toHaveLength(before);
+
+      network.current = wifi;
+      await jest.advanceTimersByTimeAsync(5000);
+
+      expect(sockets).toHaveLength(before + 1);
+    });
+
+    it("does not try at once when the last network went away", async () => {
+      const { client, sockets, network } = createClientOnNetwork();
+      await client.connect();
+      for (let round = 0; round < 6; round += 1) {
+        sockets[sockets.length - 1].open();
+        await flushAsync();
+        const before = sockets.length;
+        sockets[before - 1].close(1011, "gone");
+        while (sockets.length === before) {
+          await jest.advanceTimersByTimeAsync(100);
+        }
+      }
+      sockets[sockets.length - 1].close(1011, "gone");
+      const before = sockets.length;
+
+      network.current = {};
+      await jest.advanceTimersByTimeAsync(10_000);
+
+      expect(sockets).toHaveLength(before);
+    });
+
+    it("survives a system that cannot list its interfaces", async () => {
+      const { client, sockets } = createClient({
+        networkInterfacesFn: () => {
+          throw new Error("uv_interface_addresses failed");
+        },
+      });
+      await client.connect();
+      sockets[0].open();
+      await flushAsync();
+
+      await jest.advanceTimersByTimeAsync(20_000);
+
+      expect(client.isConnected()).toBe(true);
+      expect(sockets[0].terminateCalls).toBe(0);
+    });
+
+    it("does nothing after a disconnect", async () => {
+      const { client, sockets, network } = createClientOnNetwork();
+      await client.connect();
+      sockets[0].open();
+      await flushAsync();
+      await client.disconnect();
+
+      network.current = hotspot;
+      await jest.advanceTimersByTimeAsync(60_000);
+
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0].pingCalls).toBe(0);
     });
   });
 });

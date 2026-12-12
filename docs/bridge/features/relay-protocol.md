@@ -516,6 +516,11 @@ sequenceDiagram
   die Bridge die Verbindung sofort statt erst beim naechsten Heartbeat (bis zu 45 s): Ping, 5 s Zeit fuer ein
   Lebenszeichen, sonst Socket beenden und neu verbinden. Wartet sie gerade auf den naechsten Versuch, versucht sie es
   sofort.
+- Netzwechsel erkannt (WLAN zu Kabel, anderes WLAN, Hotspot): Derselbe 5‑s‑Takt vergleicht die Netze des Rechners
+  (`os.networkInterfaces()`: alle routbaren Adressen samt Schnittstelle; Loopback und Link‑Local zaehlen nicht, sie
+  kommen und gehen ohne Netzwechsel). Aendert sich etwas, prueft die Bridge die Verbindung wie nach einer Pause.
+  Wartet sie auf den naechsten Versuch, versucht sie es sofort, ausser das letzte Netz ist gerade weggefallen.
+  Ein Netz, das dazukommt, kostet einen Ping; die bestehende Verbindung bleibt.
 - Heartbeat (15 s, zwei verpasste Antworten) und Leerlauf‑Waechter (90 s) erkennen tote Verbindungen im Betrieb.
 - Reconnect nur wenn nicht shutting down
 
