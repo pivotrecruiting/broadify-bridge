@@ -164,6 +164,12 @@ const STALE_HELPER_PORT_RELEASE_TIMEOUT_MS = 1000;
 // (shared with the PGM helper manager); the numbers are unchanged.
 const HELPER_RESTART_POLICY = DEFAULT_HELPER_RESTART_POLICY;
 const HELPER_RESTART_MAX_ATTEMPTS = HELPER_RESTART_POLICY.maxAttempts;
+// After the quick attempts the bridge does not give up (ADR-0014: a
+// connection that should be there is tried without an end): it keeps trying
+// at this distance until the helper runs again or the operator stops the
+// engine. Slow enough that a helper that dies on every start does not keep
+// the machine busy.
+const HELPER_SLOW_RESTART_DELAY_MS = 60_000;
 const MEETING_HELPER_FORWARDED_ENV_KEYS = [
   "BROADIFY_MEETING_AUTO_DEGRADE",
   "BROADIFY_MEETING_CAMERA_MAX_HEIGHT",
@@ -923,6 +929,13 @@ export class MeetingHelperManager {
   private lastStartOptions: MeetingHelperStartOptionsT = {};
   private restartAttempts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
+  /** When the armed restart is due (ms since epoch); null without one. */
+  private restartDueAt: number | null = null;
+  /**
+   * The operator was told that the quick restart attempts did not help; told
+   * once per series of failures, not on every slow attempt.
+   */
+  private restartExhaustionAnnounced = false;
   private consecutiveControlFailures = 0;
   /**
    * Helper sections of the last good status read, for `engine_stale`. Tied to
@@ -1276,6 +1289,7 @@ export class MeetingHelperManager {
     // A user-initiated start supersedes any crash-recovery in flight.
     this.clearRestartTimer();
     this.restartAttempts = 0;
+    this.restartExhaustionAnnounced = false;
     if (this.state === "running") {
       return this.getStatus();
     }
@@ -1309,6 +1323,7 @@ export class MeetingHelperManager {
     this.stopping = true;
     this.clearRestartTimer();
     this.restartAttempts = 0;
+    this.restartExhaustionAnnounced = false;
     this.restorableCameraCalls.clear();
     this.shouldRestoreVirtualCamera = false;
     this.keyerRestoreConfig = null;
@@ -2313,14 +2328,18 @@ export class MeetingHelperManager {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    this.restartDueAt = null;
   }
 
   /**
-   * Bounded crash recovery: up to HELPER_RESTART_MAX_ATTEMPTS respawns with
-   * exponential backoff. The webapp observes the resulting engine_restarted
-   * status event and re-pushes its program/keyer configuration (its full push
-   * fires on the engine-running transition). A user-initiated start() or
-   * stop() cancels any pending attempt.
+   * Crash recovery: up to HELPER_RESTART_MAX_ATTEMPTS quick respawns with
+   * exponential backoff, then one every HELPER_SLOW_RESTART_DELAY_MS without
+   * an end. The operator is told once when the quick attempts did not help
+   * (`helper_restart_exhausted`); the bridge keeps trying after that. The
+   * webapp observes the resulting engine_restarted status event and re-pushes
+   * its program/keyer configuration (its full push fires on the
+   * engine-running transition). A user-initiated start() or stop() cancels
+   * any pending attempt.
    */
   private scheduleRestart(): void {
     if (this.restartTimer || this.shutdownRequested) {
@@ -2330,20 +2349,33 @@ export class MeetingHelperManager {
       { attempts: this.restartAttempts },
       HELPER_RESTART_POLICY,
     );
+    let delayMs: number;
     if (decision.action === "give_up") {
-      const message = `Meeting helper crashed and did not recover after ${HELPER_RESTART_MAX_ATTEMPTS} restart attempts.`;
-      this.lastError = message;
-      getLogger().error(`[Meeting] ${message}`);
-      publishMeetingErrorEvent("helper_restart_exhausted", message);
-      return;
+      if (!this.restartExhaustionAnnounced) {
+        this.restartExhaustionAnnounced = true;
+        const message = `Meeting helper crashed and did not recover after ${HELPER_RESTART_MAX_ATTEMPTS} restart attempts.`;
+        this.lastError = message;
+        getLogger().error(
+          `[Meeting] ${message} The bridge keeps trying every ${HELPER_SLOW_RESTART_DELAY_MS / 1000} s.`,
+        );
+        publishMeetingErrorEvent("helper_restart_exhausted", message);
+      }
+      this.restartAttempts += 1;
+      delayMs = HELPER_SLOW_RESTART_DELAY_MS;
+      getLogger().warn(
+        `[Meeting] Helper still down; restart attempt ${this.restartAttempts} in ${delayMs}ms`,
+      );
+    } else {
+      this.restartAttempts = restartState.attempts;
+      delayMs = decision.delayMs;
+      getLogger().warn(
+        `[Meeting] Helper crashed; restart attempt ${this.restartAttempts}/${HELPER_RESTART_MAX_ATTEMPTS} in ${delayMs}ms`,
+      );
     }
-    this.restartAttempts = restartState.attempts;
-    const delayMs = decision.delayMs;
-    getLogger().warn(
-      `[Meeting] Helper crashed; restart attempt ${this.restartAttempts}/${HELPER_RESTART_MAX_ATTEMPTS} in ${delayMs}ms`,
-    );
+    this.restartDueAt = Date.now() + delayMs;
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
+      this.restartDueAt = null;
       if (
         this.state !== "error" ||
         this.startPromise ||
@@ -2358,6 +2390,7 @@ export class MeetingHelperManager {
             getLogger().info(
               `[Meeting] Helper restarted after crash (attempt ${this.restartAttempts})`,
             );
+            this.restartExhaustionAnnounced = false;
             await this.restoreRuntimeConfig();
             await this.publishStatus("engine_restarted", true);
           } else {

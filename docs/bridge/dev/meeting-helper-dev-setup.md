@@ -535,7 +535,7 @@ Fehlercodes des Control-Kanals:
 | Code | Bedeutung | Massnahme |
 | --- | --- | --- |
 | `helper_not_reachable` | Socket/Pipe konnte nicht verbunden werden (Systemcode in der Message, z. B. `ENOENT`). Einzelner RPC, evtl. nach Retries. | Bei Haeufung Helper-Event-Log pruefen (`control_pipe_retry`, `control_pipe_failed`); Engine neu starten. |
-| `helper_control_channel_lost` | 5 Polls in Folge `helper_not_reachable` bei lebendem Prozess; Bridge startet den Helper automatisch neu. | Tail des Helper-Event-Logs im Bridge-Log lesen; bei `helper_restart_exhausted` Bridge neu starten, Windows-Ereignisanzeige/AV-Software auf Pipe-Blocker pruefen. |
+| `helper_control_channel_lost` | 5 Polls in Folge `helper_not_reachable` bei lebendem Prozess; Bridge startet den Helper automatisch neu. | Tail des Helper-Event-Logs im Bridge-Log lesen; `helper_restart_exhausted` meldet, dass die drei schnellen Neustarts nicht geholfen haben; die Bridge versucht es danach jede Minute weiter, bis der Helper laeuft oder die Engine gestoppt wird. Bleibt er aus: Windows-Ereignisanzeige/AV-Software auf Pipe-Blocker pruefen. |
 | `helper_ping_failed` | `ready` kam, aber 15 Pings (100 ms) blieben ohne `pong`; letzter Ping-Fehler steht im Debug-Log. | Debug-Log lesen (`control.ping failed ... last error`). |
 | `control_pipe_failed` / `control_socket_failed` / `control_bind_failed` | Helper konnte den Kanal nicht anlegen; kein `ready`. | `win32_error` bzw. errno auswerten; Bridge-Start laeuft in den 20-s-Timeout. |
 
