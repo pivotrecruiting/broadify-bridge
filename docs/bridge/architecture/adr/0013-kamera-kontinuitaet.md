@@ -91,3 +91,32 @@ Jede Regel wird durch Zaehler und Tests belegt, nicht durch Eindruck.
   Owners. Der Formatwechsel bleibt unter Windows in der ersten Runde beim Neustart.
 - Das Kamera-Labor oeffnet echte Kameras und aendert ihr Format, das unter macOS fuer alle Apps
   gilt. Es laeuft nie in der CI und nie durch die Bridge.
+
+## Nachtrag 2026-12-13: eine Klasse fuer die Kamera-Logik (Paket 3c)
+
+**Entscheidung.** Die Kamera-Logik liegt in einer plattformneutralen Klasse,
+`CameraSetController` (`capture/camera_set_controller.{h,cpp}`), ueber einer kleinen
+Sitzungs-Schnittstelle, `CameraSessionBackend` (Zugriff, Geraeteliste, oeffnen, binden,
+starten, schliessen; zurueck kommen Start, Bild und Pegel je Sitzungs-Token). Ein Backend
+liefert nur Geraete-Ein- und -Ausgabe und entscheidet nichts ueber Satz, Programm, Wechsel
+oder Reopen. `camera_avfoundation.mm` ist das erste Backend. Die Sitzungen zaehlt die Klasse
+im selben Zaehlwerk wie bisher (`CameraSource` gibt es dafuer nach innen frei).
+
+**Warum.** Bisher lief diese Logik in keinem Test; die Test-Kamera bildete sie nach, und ein
+Fix im Backend musste die Nachbildung von Hand mitziehen. Jetzt faehrt ctest die echte Logik
+(`camera_set_controller_test`), und derselbe Test haelt die Nachbildung an ihr fest.
+
+**Bewusst so.**
+- Kein geaendertes Verhalten in diesem Schritt. Die bekannten Verstoesse (gleicher Satz
+  erneut, gescheiterter Satz, Index statt Geraet) sind in der Klasse dieselben und im neuen
+  Test als heutiger Stand festgehalten; die Pakete 3a, 3b und 3d aendern sie dort.
+- Die Test-Kamera bleibt eine eigene Nachbildung. Ihre Tests fahren eine Uhr von Hand, die
+  Klasse wartet in Echtzeit; sie umzuziehen haette die bestehenden Szenario-Tests veraendert.
+- Die Klasse wartet in Echtzeit auf denselben Fristen wie vorher. Nur zwei Wartezeiten sind
+  fuer Tests einstellbar (`CameraSetTiming`), mit den Produktwerten als Vorgabe.
+- Windows faehrt die Klasse noch nicht. `camera_mediafoundation.cpp` zieht in Windows-Paket 1
+  um, mit Geraetesitzung. Der neue Test wird auch auf Windows gebaut; dort wurde er bisher
+  weder kompiliert noch ausgefuehrt.
+
+**Grenze des Nachweises.** Der Test zeigt die Logik, nicht die Geraete-Seite: Oeffnen,
+Format, Bilder und Systemmeldungen von AVFoundation bleiben "nur Geraet".

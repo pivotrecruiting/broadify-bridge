@@ -332,6 +332,42 @@ Ein neuer Aufruf macht aeltere Programm-Entscheidungen ungueltig
 `cameraProgramSelect`; `cameraOpenSet` loescht zusaetzlich `cameraStart`; `cameraSelect` und
 `cameraProgramSelect` ersetzen einander; `camera.stop` loescht alles.
 
+## Gemeinsame Kamera-Logik (`CameraSetController`)
+
+Seit Paket 3c des Aufraeum-Plans liegt die Kamera-Logik des macOS-Backends in einer Klasse
+ohne Plattform-Code: `capture/camera_set_controller.{h,cpp}`. Sie haelt den offenen Satz
+(nach Index), den Programmzeiger (nach Geraete-ID), den warmen Wechsel samt ausstehendem
+Wechsel, den additiven Satz, das Neuplanen, `stop`, die Bild-Buchhaltung (erstes Bild,
+Zaehler, Bildspeicher), die Reopen-Auftraege mit ihrem Arbeiter, das Warten auf das erste
+Bild und die Uebernahme einer wiedergeoeffneten Sitzung, dazu Fehlertexte und Status. Die
+reinen Regeln bleiben, wo sie waren (`camera_set_plan.h`, `camera_warm_switch.h`,
+`camera_reopen_policy.h`, `camera_startup_grace.h`); die Klasse fuehrt sie aus.
+
+Mit Geraeten spricht sie nur ueber `CameraSessionBackend`: Zugriff pruefen, Geraete listen,
+Sitzung oeffnen, binden (ab dann tragen Start, Bilder und Pegel der Sitzung ihr Token),
+starten, schliessen. Das Backend meldet zurueck: Sitzung laeuft (`noteSessionStarted`), Bild
+(`takeFrameBuffer`, `publishFrame`), Pegel, Laufzeitfehler (`scheduleReopen`), Geraet weg
+oder wieder da. Ein Backend entscheidet nichts ueber Satz, Programm, Wechsel oder Reopen.
+
+`camera_avfoundation.mm` ist dieses Backend fuer macOS und reicht jeden `CameraSource`-Aufruf
+an die Klasse weiter. Es behaelt Berechtigung, Geraetesuche, Capture-Session, Format,
+Bildumwandlung, Mikrofon-Kopplung und Systemmeldungen. Das Verhalten ist unveraendert
+gewollt; am Geraet gesehen wurde der Umbau nicht.
+
+`camera_set_controller_test` faehrt die Klasse in ctest ueber ein Sitzungs-Backend ohne
+Geraet, das mit den Geraeten der Test-Kamera (`SyntheticCameraDevice`) geskriptet ist und
+Bilder in Echtzeit liefert: Satz (behalten, dazu, weg, andere Groesse), ein gescheitertes
+Oeffnen aendert nichts Laufendes, warmer Wechsel (erstes Bild, ausstehend, Abbruch),
+Abschluss eines Reopens (auch unter verschobenem Index und nach Abziehen), ein Auftrag je
+Geraet, ein neuerer Befehl fuer dasselbe Geraet beendet den aelteren Auftrag, ein Befehl
+wartet einen laufenden Versuch seines Geraets ab. Dieselben Aufrufe laufen dort auch auf der
+Test-Kamera; Ergebnis, Satz, Programmkamera, Fehlertexte und Sitzungen muessen gleich sein.
+
+Die Test-Kamera bleibt eine eigene Nachbildung: ihre Tests fahren eine Uhr von Hand, die
+Klasse wartet in Echtzeit. Das Windows-Backend (`camera_mediafoundation.cpp`) faehrt die
+Klasse noch nicht; das ist Windows-Paket 1. Der Test der Klasse wird auf jeder Plattform
+gebaut, auf Windows aber bisher nie kompiliert oder ausgefuehrt.
+
 ## Test-Kamera (ctest und `--synthetic-cameras`)
 
 Eine einzige skriptbare `CameraSource` ohne Geraet: `capture/camera_synthetic.h`.
@@ -366,8 +402,10 @@ Bild) und damit die Auftragsregeln von `camera_reopen_policy.h` (die prueft der
 reine Test `camera_reopen_policy_test`), noch startende Sessions (`pending`), das
 20-s-Limit, die 4 s Wartezeit des Befehls, echte Mikrofone und jede Media-Foundation-Regel
 (Windows schliesst heute bei jedem
-Start alle Kameras). Der Code in `camera_avfoundation.mm` und
-`camera_mediafoundation.cpp` laeuft in keinem Test; die CI kompiliert ihn nur.
+Start alle Kameras). Was die Test-Kamera nicht nachbildet, prueft fuer macOS
+`camera_set_controller_test` an der echten Logik (Abschnitt davor). Der Geraete-Code in
+`camera_avfoundation.mm` und alles in `camera_mediafoundation.cpp` laeuft in keinem Test;
+die CI kompiliert ihn nur.
 
 `frame_pipeline_loop_test` faehrt die echte Programmschleife (`runFramePipeline`) auf
 einem Thread mit der Test-Kamera, der Stub-Bildschirmquelle und dem Stub-Recorder,
@@ -439,8 +477,9 @@ Kamera-Labor `--camera-lab`).
   Web-App setzt PiP dann neu (wie unter Windows).
 - Bildstand-Wiederherstellung, Aufwach-Schonfrist und die Auftragsregeln im
   macOS-Backend wurden nicht am Geraet geprueft. In ctest laufen die echte
-  Programmschleife mit der Test-Kamera und die reinen Regeln; `camera_avfoundation.mm`
-  wird nur gebaut. Dazu gehoert, dass `reopen` die Regel "Neuplanen" waehlt
+  Programmschleife mit der Test-Kamera, die reinen Regeln und die gemeinsame Kamera-Logik
+  (`camera_set_controller_test`); der Geraete-Code in `camera_avfoundation.mm` wird nur
+  gebaut. Dazu gehoert, dass `reopen` die Regel "Neuplanen" waehlt
   (`CameraSetCall::Replan`) und dass der Fehler eines Oeffnens beim eigenen Aufruf bleibt.
 - Ein Kamerasatz oder ein Neuplanen wartet einen laufenden Reopen-Versuch jeder Kamera
   ab, `camera.start` und `camera.select` nur einen Versuch derselben Kamera. Ein Versuch
