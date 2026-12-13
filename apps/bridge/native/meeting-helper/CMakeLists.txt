@@ -146,6 +146,9 @@ if(APPLE)
   list(APPEND MEETING_HELPER_SOURCES
     src/capture/avfoundation_capture_format.mm
     src/capture/camera_avfoundation.mm
+    # The camera set logic camera_avfoundation.mm runs on (platform-neutral;
+    # the Media Foundation backend moves onto it in Windows package 1).
+    src/capture/camera_set_controller.cpp
     src/capture/screen_capture_sck.mm
     src/lab/camera_lab_avfoundation.mm
     src/compose/metal_compositor.mm
@@ -505,6 +508,14 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(camera_warm_switch_test
     tests/camera_warm_switch_test.cpp
   )
+  # The camera set logic of the multi-session backends (CameraSetController:
+  # additive set, warm switch, reopen jobs and their completion) on a fake
+  # session backend, and the same calls on the test camera.
+  add_executable(camera_set_controller_test
+    tests/camera_set_controller_test.cpp
+    src/capture/camera_set_controller.cpp
+    src/capture/camera_synthetic.cpp
+  )
   # The scriptable test camera (also the helper's --synthetic-cameras mode).
   add_executable(camera_synthetic_test
     tests/camera_synthetic_test.cpp
@@ -721,6 +732,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_reopen_policy_test
     camera_set_plan_test
     camera_warm_switch_test
+    camera_set_controller_test
     camera_synthetic_test
     camera_lab_test
     continuity_counters_test
@@ -786,6 +798,7 @@ if(MEETING_HELPER_BUILD_TESTS)
       target_link_libraries(${helper_test} PRIVATE "-framework Accelerate")
     endif()
     if(NOT WIN32 AND (helper_test STREQUAL "liveness_watchdog_test" OR
+                      helper_test STREQUAL "camera_set_controller_test" OR
                       helper_test STREQUAL "recorder_frame_mailbox_test"))
       target_link_libraries(${helper_test} PRIVATE pthread)
     endif()
@@ -794,6 +807,9 @@ if(MEETING_HELPER_BUILD_TESTS)
   # A lab that waits for a probe before it reads frames blocks on the fake
   # clock; the timeout turns that into a failure.
   set_tests_properties(camera_lab_test PROPERTIES TIMEOUT 60)
+  # Real threads and real waits (reopen backoff, first-frame waits): a call
+  # that never returns is a failure, not a hang.
+  set_tests_properties(camera_set_controller_test PROPERTIES TIMEOUT 120)
 
   if(WIN32)
     target_include_directories(shm_frame_reader_no_frame_test PRIVATE src)

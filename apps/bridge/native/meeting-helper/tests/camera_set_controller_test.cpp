@@ -1,0 +1,1008 @@
+// The camera set logic of the multi-session backends (CameraSetController)
+// on a fake session backend: no device, no platform code. The fake is
+// scripted with the test camera's devices (SyntheticCameraDevice) and
+// delivers frames from a pump thread in real time, as a camera does.
+//
+// Covered: the additive set (keep, add, remove, resize), a failed open that
+// changes nothing that runs, the warm program switch with its pending state,
+// the completion of a reopen (commit on the first frame, program by device
+// id, failed attempt), the job list (one job per device, a control call that
+// commits the device ends its job, a call joins a running attempt), and the
+// same call sequences on SyntheticCameraSource (session counts, set, program).
+#include "capture/camera_set_controller.h"
+#include "capture/camera_synthetic.h"
+#include "helper_common/helper_event_log.h"
+#include "helper_common/json_utils.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define CHECK(expr)                                                     \
+  do {                                                                  \
+    if (!(expr)) {                                                      \
+      std::cerr << "CHECK failed at " << __FILE__ << ":" << __LINE__    \
+                << ": " << #expr << "\n";                               \
+      std::exit(1);                                                     \
+    }                                                                   \
+  } while (0)
+
+namespace {
+
+using broadify::helper::latestHelperEventSeq;
+using broadify::helper::nowNs;
+using broadify::helper::recentHelperEvents;
+using broadify::helper::RecentHelperEvent;
+using broadify::meeting::CameraCaptureFormat;
+using broadify::meeting::CameraDeviceSession;
+using broadify::meeting::CameraInfo;
+using broadify::meeting::CameraSessionBackend;
+using broadify::meeting::CameraSessionCounts;
+using broadify::meeting::CameraSessionLedger;
+using broadify::meeting::CameraSessionRequest;
+using broadify::meeting::CameraSetController;
+using broadify::meeting::CameraSetTiming;
+using broadify::meeting::CameraStreamStatus;
+using broadify::meeting::SyntheticCameraDevice;
+using broadify::meeting::SyntheticCameraSource;
+using broadify::meeting::VideoFrame;
+using std::chrono::milliseconds;
+using std::chrono::steady_clock;
+
+struct FakeSession : CameraDeviceSession {
+  std::string key;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t fps = 0;
+  // Guarded by FakeSessions::mutex_.
+  uint64_t token = 0;
+  bool started = false;
+  bool closed = false;
+  // Dead: this session never delivers again (a stalled or broken stream).
+  bool dead = false;
+  steady_clock::time_point startedAt{};
+};
+
+// A session backend without devices. Each device follows its
+// SyntheticCameraDevice script: `delivering`, `openFails`,
+// `openFailsAtWidths`, `openDelay` and `firstFrameDelay`. A pump thread
+// publishes a frame for every started session of a delivering device every
+// few milliseconds.
+class FakeSessions : public CameraSessionBackend {
+ public:
+  explicit FakeSessions(std::vector<SyntheticCameraDevice> devices) {
+    for (SyntheticCameraDevice &device : devices) {
+      order_.push_back(device.stableKey);
+      devices_[device.stableKey] = std::move(device);
+    }
+  }
+
+  ~FakeSessions() override { stopPump(); }
+
+  void attach(CameraSetController *controller) {
+    controller_ = controller;
+    pump_ = std::thread([this] { runPump(); });
+  }
+
+  void stopPump() {
+    stopPump_ = true;
+    if (pump_.joinable()) {
+      pump_.join();
+    }
+  }
+
+  // --- Script ---------------------------------------------------------------
+  // A script change waits for the pump's cycle in progress: no frame of the
+  // script before is published after it returns.
+  void setOrder(const std::vector<std::string> &keys) {
+    std::lock_guard<std::mutex> cycle(pumpCycleMutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    order_ = keys;
+  }
+  void update(const std::string &key, const std::function<void(SyntheticCameraDevice &)> &change) {
+    std::lock_guard<std::mutex> cycle(pumpCycleMutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    change(devices_.at(key));
+  }
+  void setAccess(bool granted) { access_ = granted; }
+  // The device's open sessions stop delivering for good; a new session
+  // follows the device script again.
+  void stallSessions(const std::string &key) {
+    std::lock_guard<std::mutex> cycle(pumpCycleMutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto &session : sessions_) {
+      if (session->key == key) {
+        session->dead = true;
+      }
+    }
+  }
+  // Sessions of this device never report their start, and the start of a set
+  // with one of them runs out of its budget.
+  void setStartTimesOut(const std::string &key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    startTimesOut_.push_back(key);
+  }
+
+  // --- Observation ----------------------------------------------------------
+  // "open:<key>", "close:<key>" in call order (a session's second close is
+  // not logged).
+  std::vector<std::string> log() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return log_;
+  }
+  int opensOf(const std::string &key) const {
+    const std::vector<std::string> entries = log();
+    return static_cast<int>(std::count(entries.begin(), entries.end(), "open:" + key));
+  }
+
+  // --- CameraSessionBackend ---------------------------------------------------
+  bool ensureAccess() override {
+    if (controller_ != nullptr) {
+      controller_->setPermissionStatus(access_ ? "authorized" : "denied");
+    }
+    return access_;
+  }
+
+  std::vector<CameraInfo> listDevices() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<CameraInfo> cameras;
+    for (size_t index = 0; index < order_.size(); ++index) {
+      const SyntheticCameraDevice &device = devices_.at(order_[index]);
+      CameraInfo info;
+      info.cameraIndex = static_cast<int>(index);
+      info.label = device.label;
+      info.cameraId = device.stableKey;
+      info.displayName = device.label;
+      info.stableKey = device.stableKey;
+      info.backend = "fake";
+      cameras.push_back(std::move(info));
+    }
+    return cameras;
+  }
+
+  std::shared_ptr<CameraDeviceSession> openSession(const CameraSessionRequest &request,
+                                                   std::string &error) override {
+    milliseconds delay{0};
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (std::find(order_.begin(), order_.end(), request.cameraId) == order_.end()) {
+        error = "Requested camera device was not found.";
+        return nullptr;
+      }
+      const SyntheticCameraDevice &device = devices_.at(request.cameraId);
+      if (device.openFails ||
+          std::find(device.openFailsAtWidths.begin(), device.openFailsAtWidths.end(),
+                    request.width) != device.openFailsAtWidths.end()) {
+        // The test camera's text, so both report the same error.
+        error = "Synthetic camera " + request.cameraId + " failed to open at " +
+                std::to_string(request.width) + "x" + std::to_string(request.height) + ".";
+        return nullptr;
+      }
+      delay = device.openDelay;
+    }
+    if (delay.count() > 0) {
+      std::this_thread::sleep_for(delay);
+    }
+    auto session = std::make_shared<FakeSession>();
+    session->key = request.cameraId;
+    session->width = request.width;
+    session->height = request.height;
+    session->fps = request.fps;
+    std::lock_guard<std::mutex> lock(mutex_);
+    session->label = devices_.at(request.cameraId).label;
+    sessions_.push_back(session);
+    log_.push_back("open:" + request.cameraId);
+    return session;
+  }
+
+  void bindSession(CameraDeviceSession &session, uint64_t token) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    static_cast<FakeSession &>(session).token = token;
+  }
+
+  bool startSessions(const std::vector<std::shared_ptr<CameraDeviceSession>> &sessions) override {
+    struct Started {
+      uint64_t token = 0;
+      CameraCaptureFormat format;
+    };
+    std::vector<Started> started;
+    bool allStarted = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto &entry : sessions) {
+        FakeSession &session = static_cast<FakeSession &>(*entry);
+        session.started = true;
+        session.startedAt = steady_clock::now();
+        if (std::find(startTimesOut_.begin(), startTimesOut_.end(), session.key) !=
+            startTimesOut_.end()) {
+          allStarted = false;
+          continue;
+        }
+        started.push_back({session.token,
+                           CameraCaptureFormat{session.width, session.height,
+                                               static_cast<double>(session.fps), session.fps,
+                                               "exact", std::nullopt}});
+      }
+    }
+    for (const Started &entry : started) {
+      controller_->noteSessionStarted(entry.token, entry.format);
+    }
+    return allStarted;
+  }
+
+  void closeSession(CameraDeviceSession &session) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    FakeSession &fake = static_cast<FakeSession &>(session);
+    if (!fake.closed) {
+      fake.closed = true;
+      log_.push_back("close:" + fake.key);
+    }
+  }
+
+ private:
+  void runPump() {
+    while (!stopPump_) {
+      struct Due {
+        uint64_t token = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+      };
+      std::vector<Due> due;
+      std::unique_lock<std::mutex> cycle(pumpCycleMutex_);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = steady_clock::now();
+        for (const auto &session : sessions_) {
+          if (!session->started || session->closed || session->dead || session->token == 0u) {
+            continue;
+          }
+          const SyntheticCameraDevice &device = devices_.at(session->key);
+          const bool listed =
+              std::find(order_.begin(), order_.end(), session->key) != order_.end();
+          if (listed && device.delivering &&
+              now >= session->startedAt + device.firstFrameDelay) {
+            due.push_back({session->token, session->width, session->height});
+          }
+        }
+      }
+      for (const Due &entry : due) {
+        VideoFrame frame;
+        frame.width = entry.width;
+        frame.height = entry.height;
+        frame.timestampNs = nowNs();
+        if (!controller_->takeFrameBuffer(
+                entry.token, static_cast<size_t>(entry.width) * entry.height * 4u, frame.rgba)) {
+          continue;  // Closed meanwhile.
+        }
+        std::fill(frame.rgba.begin(), frame.rgba.end(), static_cast<uint8_t>(200));
+        controller_->publishFrame(entry.token, std::move(frame));
+      }
+      cycle.unlock();
+      std::this_thread::sleep_for(milliseconds(3));
+    }
+  }
+
+  // Held by the pump for one cycle (collect and publish), and by a script
+  // change. Never taken by a backend call, so the controller never waits
+  // for it.
+  std::mutex pumpCycleMutex_;
+  mutable std::mutex mutex_;
+  std::map<std::string, SyntheticCameraDevice> devices_;
+  std::vector<std::string> order_;
+  std::vector<std::string> startTimesOut_;
+  std::vector<std::shared_ptr<FakeSession>> sessions_;
+  std::vector<std::string> log_;
+  std::atomic<bool> access_{true};
+  CameraSetController *controller_ = nullptr;
+  std::thread pump_;
+  std::atomic<bool> stopPump_{false};
+};
+
+// The waits a test shortens: the warm switch's call waits 400 ms for its
+// frame, a reopen attempt 300 ms.
+CameraSetTiming testTiming() {
+  CameraSetTiming timing;
+  timing.warmFirstFrameWait = milliseconds(400);
+  timing.reopenFirstFrameWait = milliseconds(300);
+  return timing;
+}
+
+SyntheticCameraDevice device(const std::string &key) {
+  SyntheticCameraDevice result;
+  result.stableKey = key;
+  result.label = "Camera " + key;
+  return result;
+}
+
+SyntheticCameraDevice silentDevice(const std::string &key) {
+  SyntheticCameraDevice result = device(key);
+  result.delivering = false;
+  return result;
+}
+
+struct Rig {
+  FakeSessions sessions;
+  CameraSessionLedger ledger;
+  CameraSetController camera;
+
+  explicit Rig(std::vector<SyntheticCameraDevice> devices, CameraSetTiming timing = testTiming())
+      : sessions(std::move(devices)), camera(sessions, ledger, timing) {
+    sessions.attach(&camera);
+  }
+  ~Rig() {
+    camera.stop();
+    sessions.stopPump();
+  }
+
+  int opens(const std::string &key) const {
+    const std::map<std::string, CameraSessionCounts> counts = ledger.snapshot();
+    const auto entry = counts.find(key);
+    return entry == counts.end() ? 0 : static_cast<int>(entry->second.opens);
+  }
+  int closes(const std::string &key) const {
+    const std::map<std::string, CameraSessionCounts> counts = ledger.snapshot();
+    const auto entry = counts.find(key);
+    return entry == counts.end() ? 0 : static_cast<int>(entry->second.closes);
+  }
+  // The id of the committed session at `cameraIndex`, 0 when none.
+  uint64_t sessionId(int cameraIndex) const {
+    for (const CameraStreamStatus &stream : camera.openCameraStatus()) {
+      if (stream.cameraIndex == cameraIndex && !stream.pending) {
+        return stream.sessionId;
+      }
+    }
+    return 0u;
+  }
+  uint64_t frames(int cameraIndex) const {
+    for (const CameraStreamStatus &stream : camera.openCameraStatus()) {
+      if (stream.cameraIndex == cameraIndex && !stream.pending) {
+        return stream.frames;
+      }
+    }
+    return 0u;
+  }
+  bool pendingOpen(const std::string &key) const {
+    const std::vector<std::string> pending = camera.pendingCameraOpens();
+    return std::find(pending.begin(), pending.end(), key) != pending.end();
+  }
+};
+
+bool waitFor(const std::function<bool()> &condition, milliseconds timeout = milliseconds(8000)) {
+  const auto deadline = steady_clock::now() + timeout;
+  while (steady_clock::now() < deadline) {
+    if (condition()) {
+      return true;
+    }
+    std::this_thread::sleep_for(milliseconds(5));
+  }
+  return condition();
+}
+
+bool contains(const std::string &value, const std::string &needle) {
+  return value.find(needle) != std::string::npos;
+}
+
+// Helper events after `afterSeq` of `type`, with `needle` in their line.
+int countEvents(uint64_t afterSeq, const std::string &type, const std::string &needle = "") {
+  int count = 0;
+  for (const RecentHelperEvent &event : recentHelperEvents(afterSeq)) {
+    if (contains(event.line, "\"type\":\"" + type + "\"") &&
+        (needle.empty() || contains(event.line, needle))) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// An event of another thread (the frame that moves the program, the reopen
+// worker) is emitted after the state it reports: wait for it.
+bool waitForEvents(uint64_t afterSeq, int count, const std::string &type,
+                   const std::string &needle = "") {
+  return waitFor([&] { return countEvents(afterSeq, type, needle) == count; });
+}
+
+// Position of the `nth` (1-based) `entry` in `log`, -1 when there are fewer.
+int positionOf(const std::vector<std::string> &log, const std::string &entry, int nth) {
+  int seen = 0;
+  for (size_t index = 0; index < log.size(); ++index) {
+    if (log[index] == entry && ++seen == nth) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+const std::vector<int> kNone{};
+
+// Apply a set: cameras that run as requested are kept, missing ones are
+// added, cameras no longer requested are removed, another size closes first
+// and opens again.
+void testApplySet() {
+  Rig rig({device("a"), device("b"), device("c")});
+  CameraSetController &camera = rig.camera;
+
+  CHECK(!camera.isRunning() && camera.activeCameraIndex() == -1);
+  CHECK(camera.startSet({0}, 64, 36, 30));
+  CHECK(camera.isRunning() && camera.activeCameraIndex() == 0);
+  CHECK(camera.activeCameraStableKey() == "a");
+  CHECK(camera.activeCameraSet() == std::vector<int>{0});
+  CHECK(rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(camera.lastError().empty() && camera.stickyLastError().empty());
+  CHECK(camera.permissionStatus() == "authorized");
+  const uint64_t sessionA = rig.sessionId(0);
+  CHECK(sessionA != 0u);
+  {
+    const auto cameras = camera.listCameras();
+    CHECK(cameras.size() == 3u && cameras[0].active && !cameras[1].active);
+  }
+
+  // The frame store and the reported format of the program camera.
+  VideoFrame frame;
+  CHECK(waitFor([&] { return camera.copyLatestFrame(frame); }));
+  CHECK(frame.width == 64u && frame.height == 36u && frame.rgba.size() == 64u * 36u * 4u);
+  CHECK(camera.copyLatestFrameIfNew(0u, frame));
+  CHECK(camera.copyLatestFrameFrom(0, 0u, frame));
+  CHECK(!camera.copyLatestFrameFrom(1, 0u, frame));
+  {
+    const auto format = camera.programCaptureFormat();
+    CHECK(format && format->width == 64u && format->height == 36u && format->match == "exact");
+  }
+
+  // Keep: the same set again touches nothing.
+  CHECK(camera.startSet({0}, 64, 36, 30));
+  CHECK(rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(rig.sessionId(0) == sessionA && rig.sessions.opensOf("a") == 1);
+
+  // Add: the running camera keeps its session, the new one opens beside it.
+  CHECK(camera.startSet({0, 1}, 64, 36, 30));
+  CHECK(rig.opens("a") == 1 && rig.closes("a") == 0 && rig.sessionId(0) == sessionA);
+  CHECK(rig.opens("b") == 1 && rig.closes("b") == 0);
+  CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
+  CHECK(camera.activeCameraIndex() == 0);
+  const uint64_t sessionB = rig.sessionId(1);
+
+  // A cut moves only the pointer. The same set again then moves the program
+  // back to the first requested camera: today's rule (continuity contract,
+  // "Gleicher Kamerasatz erneut", still violated; stage 3b turns it).
+  CHECK(camera.setProgramCamera(1));
+  CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "b");
+  CHECK(camera.startSet({0, 1}, 64, 36, 30));
+  CHECK(camera.activeCameraIndex() == 0);
+  CHECK(rig.opens("a") == 1 && rig.opens("b") == 1 && rig.closes("a") == 0 &&
+        rig.closes("b") == 0);
+
+  // Remove: the camera no longer asked for closes, the kept one is untouched.
+  CHECK(camera.startSet({1}, 64, 36, 30));
+  CHECK(rig.closes("a") == 1 && rig.opens("a") == 1);
+  CHECK(rig.opens("b") == 1 && rig.closes("b") == 0 && rig.sessionId(1) == sessionB);
+  CHECK(camera.activeCameraSet() == std::vector<int>{1});
+  CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "b");
+
+  // Another size: closed first, then opened again (never two sessions with
+  // different formats on one device).
+  CHECK(camera.startSet({1}, 128, 72, 30));
+  CHECK(rig.opens("b") == 2 && rig.closes("b") == 1);
+  {
+    const std::vector<std::string> log = rig.sessions.log();
+    CHECK(positionOf(log, "close:b", 1) >= 0);
+    CHECK(positionOf(log, "close:b", 1) < positionOf(log, "open:b", 2));
+  }
+  CHECK(rig.sessionId(1) != sessionB);
+
+  // A duplicate asks for one stream; a missing index is reported, the set
+  // still stands.
+  CHECK(camera.startSet({1, 1, 7}, 128, 72, 30));
+  CHECK(rig.opens("b") == 2 && rig.closes("b") == 1);
+  CHECK(camera.lastError() == "Requested camera index is not available.");
+  CHECK(!camera.startSet({}, 128, 72, 30));
+  CHECK(camera.lastError() == "No cameras requested.");
+  CHECK(camera.isRunning() && rig.closes("b") == 1);
+
+  // A re-plan reopens exactly the streams whose size differs, and none when
+  // nothing changed.
+  CHECK(camera.reopen(64, 36, 30));
+  CHECK(rig.opens("b") == 3 && rig.closes("b") == 2 && camera.activeCameraIndex() == 1);
+  CHECK(camera.reopen(64, 36, 30));
+  CHECK(rig.opens("b") == 3 && rig.closes("b") == 2);
+
+  // Stop closes every session.
+  camera.stop();
+  CHECK(!camera.isRunning() && camera.activeCameraIndex() == -1);
+  CHECK(camera.activeCameraSet() == kNone && camera.activeCameraStableKey().empty());
+  CHECK(rig.closes("b") == 3 && rig.closes("a") == 1);
+  CHECK(!camera.reopen(64, 36, 30));
+  CHECK(camera.lastError() == "No active camera to reopen.");
+
+  // A program camera chosen while nothing runs is the one the next start opens.
+  CHECK(camera.selectCamera(2));
+  CHECK(camera.start(-1, 64, 36, 30));
+  CHECK(camera.activeCameraIndex() == 2 && camera.activeCameraStableKey() == "c");
+  CHECK(!camera.selectCamera(9));
+  CHECK(camera.lastError() == "Requested camera index is not available.");
+  CHECK(!camera.selectCamera(0));
+  CHECK(camera.lastError() == "Requested camera is not open; start it instead of selecting it.");
+  CHECK(camera.activeCameraIndex() == 2);
+}
+
+// A failed open changes nothing that runs: neither as part of a set nor as a
+// warm switch.
+void testFailedOpenChangesNothingThatRuns() {
+  SyntheticCameraDevice failing = device("b");
+  failing.openFails = true;
+  Rig rig({device("a"), failing});
+  CameraSetController &camera = rig.camera;
+  const std::string openError = "Synthetic camera b failed to open at 64x36.";
+
+  CHECK(camera.startSet({0}, 64, 36, 30));
+  const uint64_t sessionA = rig.sessionId(0);
+
+  // Set: the camera that runs stays as it is; the call names the failure.
+  CHECK(camera.startSet({0, 1}, 64, 36, 30));
+  CHECK(camera.lastError() == openError);
+  CHECK(camera.stickyLastError().empty());
+  CHECK(rig.sessionId(0) == sessionA && rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(rig.opens("b") == 0 && rig.closes("b") == 0);
+  CHECK(camera.activeCameraSet() == std::vector<int>{0} && camera.activeCameraIndex() == 0);
+
+  // Warm switch: the program stays on the running camera.
+  CHECK(!camera.start(1, 64, 36, 30));
+  CHECK(camera.lastError() == openError && camera.stickyLastError() == openError);
+  CHECK(camera.stickyLastErrorAtMs() != 0u);
+  CHECK(camera.isRunning() && camera.activeCameraIndex() == 0);
+  CHECK(camera.activeCameraStableKey() == "a");
+  CHECK(rig.sessionId(0) == sessionA && rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(camera.pendingProgramCameraIndex() == -1);
+
+  // An unknown camera and a missing permission fail before anything opens.
+  CHECK(!camera.start(9, 64, 36, 30));
+  CHECK(camera.lastError() == "Requested camera index is not available.");
+  rig.sessions.setAccess(false);
+  CHECK(!camera.start(0, 64, 36, 30));
+  CHECK(camera.lastError() == "Camera permission was not granted.");
+  CHECK(camera.permissionStatus() == "denied");
+  CHECK(!camera.startSet({0}, 64, 36, 30));
+  CHECK(camera.lastError() == "Camera permission was not granted.");
+  rig.sessions.setAccess(true);
+  CHECK(rig.sessionId(0) == sessionA && rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(camera.isRunning() && camera.activeCameraIndex() == 0);
+
+  // Pinned as it is today (continuity contract, "Kamerasatz scheitert",
+  // still violated): a set that asks only for the failing camera drops the
+  // running one, because it is no longer asked for.
+  CHECK(!camera.startSet({1}, 64, 36, 30));
+  CHECK(camera.lastError() == openError && camera.stickyLastError() == openError);
+  CHECK(rig.closes("a") == 1 && !camera.isRunning());
+}
+
+// The warm program switch: first the new camera, then the program.
+void testWarmSwitch() {
+  SyntheticCameraDevice slow = device("b");
+  slow.firstFrameDelay = milliseconds(40);
+  Rig rig({device("a"), slow, silentDevice("c"), silentDevice("d")});
+  CameraSetController &camera = rig.camera;
+
+  CHECK(camera.start(0, 64, 36, 30));
+  CHECK(camera.activeCameraIndex() == 0 && rig.opens("a") == 1);
+  const uint64_t sessionA = rig.sessionId(0);
+
+  // A closed camera opens beside the program camera and takes the program on
+  // its first frame; the camera before stays open.
+  uint64_t mark = latestHelperEventSeq();
+  CHECK(camera.start(1, 64, 36, 30));
+  CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "b");
+  CHECK(camera.pendingProgramCameraIndex() == -1);
+  CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
+  CHECK(rig.sessionId(0) == sessionA && rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(rig.opens("b") == 1 && rig.closes("b") == 0);
+  CHECK(waitForEvents(mark, 1, "camera_program_switched", "\"camera_index\":1"));
+  CHECK(countEvents(mark, "camera_program_switched", "\"reason\":\"first_frame\"") == 1);
+  CHECK(camera.lastError().empty());
+
+  // An open, delivering camera only gets the pointer.
+  mark = latestHelperEventSeq();
+  CHECK(camera.start(0, 64, 36, 30));
+  CHECK(camera.activeCameraIndex() == 0);
+  CHECK(rig.opens("a") == 1 && rig.opens("b") == 1 && rig.closes("a") == 0 &&
+        rig.closes("b") == 0);
+  CHECK(countEvents(mark, "camera_program_switched", "\"reason\":\"warm\"") == 1);
+
+  // No frame within the call's wait: the camera stays open as a standby, the
+  // switch stays pending and the program stays where it is.
+  mark = latestHelperEventSeq();
+  const auto asked = steady_clock::now();
+  CHECK(camera.start(2, 64, 36, 30));
+  CHECK(steady_clock::now() - asked >= milliseconds(390));
+  CHECK(camera.activeCameraIndex() == 0 && camera.activeCameraStableKey() == "a");
+  CHECK(camera.pendingProgramCameraIndex() == 2);
+  CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+  CHECK(rig.opens("c") == 1 && rig.closes("c") == 0);
+  CHECK(camera.lastError().empty() && camera.stickyLastError().empty());
+  CHECK(countEvents(mark, "camera_program_switch_pending", "\"camera_index\":2") == 1);
+  {
+    // The auto-director does not hear the awaited camera.
+    const std::map<int, float> levels = camera.cameraAudioLevels();
+    CHECK(levels.count(0) == 1u && levels.count(1) == 1u && levels.count(2) == 0u);
+  }
+
+  // Choosing it again opens nothing; the switch is still pending.
+  CHECK(camera.start(2, 64, 36, 30));
+  CHECK(rig.opens("c") == 1 && rig.closes("c") == 0);
+  CHECK(camera.pendingProgramCameraIndex() == 2 && camera.activeCameraIndex() == 0);
+
+  // Its first frame moves the program.
+  mark = latestHelperEventSeq();
+  rig.sessions.update("c", [](SyntheticCameraDevice &script) { script.delivering = true; });
+  CHECK(waitFor([&] { return camera.activeCameraIndex() == 2; }));
+  CHECK(camera.pendingProgramCameraIndex() == -1 && camera.activeCameraStableKey() == "c");
+  CHECK(waitForEvents(mark, 1, "camera_program_switched", "\"camera_index\":2"));
+  CHECK(rig.opens("a") == 1 && rig.closes("a") == 0 && rig.opens("c") == 1);
+
+  // An explicit choice ends a pending switch: the awaited camera's frame no
+  // longer moves the program.
+  CHECK(camera.start(0, 64, 36, 30));
+  mark = latestHelperEventSeq();
+  CHECK(camera.start(3, 64, 36, 30));
+  CHECK(camera.pendingProgramCameraIndex() == 3 && camera.activeCameraIndex() == 0);
+  CHECK(camera.cancelPendingProgramSwitch());
+  CHECK(!camera.cancelPendingProgramSwitch());
+  CHECK(camera.pendingProgramCameraIndex() == -1);
+  CHECK(countEvents(mark, "camera_program_switch_cancelled", "\"camera_index\":3") == 1);
+  rig.sessions.update("d", [](SyntheticCameraDevice &script) { script.delivering = true; });
+  CHECK(waitFor([&] { return rig.frames(3) > 0u; }));
+  CHECK(camera.activeCameraIndex() == 0);
+  CHECK(rig.opens("d") == 1 && rig.closes("d") == 0);
+
+  // A program select needs an open camera and moves only the pointer.
+  CHECK(!camera.setProgramCamera(7));
+  CHECK(camera.lastError() == "Requested program camera is not open.");
+  CHECK(camera.setProgramCamera(3));
+  CHECK(camera.activeCameraIndex() == 3 && camera.activeCameraStableKey() == "d");
+}
+
+// A session whose start does not return within its budget is reported and
+// kept; its startup grace has not begun.
+void testStartTimeout() {
+  Rig rig({device("a")});
+  rig.sessions.setStartTimesOut("a");
+  const uint64_t mark = latestHelperEventSeq();
+  CHECK(rig.camera.startSet({0}, 64, 36, 30));
+  CHECK(countEvents(mark, "camera_session_start_timeout", "\"camera_index\":0") == 1);
+  CHECK(rig.camera.isRunning() && rig.opens("a") == 1 && rig.closes("a") == 0);
+  CHECK(!rig.camera.programCaptureFormat().has_value());
+}
+
+// Finishing a reopen: the new session is committed on its first frame, the
+// program follows the device id, a standby does not take the program, a
+// session without a frame is closed and its job stays.
+void testReopenCompletion() {
+  {
+    Rig rig({device("a"), device("b")});
+    CameraSetController &camera = rig.camera;
+    CHECK(camera.startSet({0, 1}, 64, 36, 30));
+    CHECK(camera.lastError().empty());
+
+    // A camera that delivers again needs no reopen: its job ends unattempted.
+    uint64_t mark = latestHelperEventSeq();
+    CHECK(camera.recoverCamera(0, 64, 36, 30));
+    CHECK(rig.pendingOpen("a") && camera.stickyLastError() == "stalled");
+    CHECK(waitFor([&] { return !rig.pendingOpen("a"); }));
+    CHECK(rig.opens("a") == 1 && rig.closes("a") == 0);
+    CHECK(camera.stickyLastError().empty());
+    CHECK(countEvents(mark, "camera_reopen_scheduled") == 1);
+    CHECK(countEvents(mark, "camera_reopen_attempt") == 0);
+
+    // The program camera stalled: its dead session is closed first, the new
+    // one is committed on its first frame and is the program again.
+    const uint64_t sessionA = rig.sessionId(0);
+    rig.sessions.stallSessions("a");
+    mark = latestHelperEventSeq();
+    CHECK(camera.recoverCamera(0, 64, 36, 30));
+    CHECK(rig.pendingOpen("a") && camera.stickyLastError() == "stalled");
+    CHECK(waitFor([&] { return rig.opens("a") == 2 && !rig.pendingOpen("a"); }));
+    CHECK(rig.closes("a") == 1);
+    {
+      const std::vector<std::string> log = rig.sessions.log();
+      CHECK(positionOf(log, "close:a", 1) >= 0);
+      CHECK(positionOf(log, "close:a", 1) < positionOf(log, "open:a", 2));
+    }
+    CHECK(camera.activeCameraIndex() == 0 && camera.activeCameraStableKey() == "a");
+    CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
+    CHECK(rig.sessionId(0) != sessionA && rig.sessionId(0) != 0u);
+    CHECK(camera.stickyLastError().empty() && camera.lastError().empty());
+    CHECK(rig.opens("b") == 1 && rig.closes("b") == 0);
+    CHECK(countEvents(mark, "camera_reopen_scheduled", "\"reason\":\"stalled\"") == 1);
+    CHECK(countEvents(mark, "camera_reopen_attempt", "\"attempt\":1") == 1);
+    CHECK(waitForEvents(mark, 1, "camera_reopen_success", "\"camera_index\":0"));
+
+    // A reopened standby does not take the program.
+    rig.sessions.stallSessions("b");
+    CHECK(camera.recoverCamera(1, 64, 36, 30));
+    CHECK(waitFor([&] { return rig.opens("b") == 2 && !rig.pendingOpen("b"); }));
+    CHECK(rig.closes("b") == 1);
+    CHECK(camera.activeCameraIndex() == 0 && camera.activeCameraStableKey() == "a");
+    CHECK(rig.opens("a") == 2 && rig.closes("a") == 1);
+
+    // No frame within the attempt's wait: the new session is closed, the job
+    // stays with its backoff, and the program camera stays the program
+    // although it has no session.
+    rig.sessions.stallSessions("a");
+    rig.sessions.update("a", [](SyntheticCameraDevice &script) { script.delivering = false; });
+    mark = latestHelperEventSeq();
+    CHECK(camera.recoverCamera(0, 64, 36, 30));
+    CHECK(waitFor([&] {
+      return contains(camera.stickyLastError(), "Camera delivered no frame within");
+    }));
+    CHECK(countEvents(mark, "camera_reopen_failure", "\"attempt\":1") == 1);
+    CHECK(rig.opens("a") == 3 && rig.closes("a") == 3);
+    CHECK(rig.pendingOpen("a"));
+    CHECK(camera.activeCameraSet() == std::vector<int>{1});
+    CHECK(camera.isRunning() && camera.activeCameraIndex() == 0);
+    CHECK(camera.activeCameraStableKey() == "a");
+    CHECK(camera.lastError().empty());
+    CHECK(rig.opens("b") == 2 && rig.closes("b") == 1);
+    // The program camera without a session is still wanted: no second job.
+    CHECK(camera.recoverCamera(0, 64, 36, 30));
+    CHECK(countEvents(mark, "camera_reopen_scheduled") == 1);
+
+    // The device is back: its job is due at once and brings the camera back.
+    rig.sessions.update("a", [](SyntheticCameraDevice &script) { script.delivering = true; });
+    camera.noteDeviceConnected("a", "Camera a");
+    CHECK(waitFor([&] {
+      return camera.activeCameraSet() == std::vector<int>{0, 1} && !rig.pendingOpen("a");
+    }));
+    CHECK(camera.activeCameraIndex() == 0 && camera.activeCameraStableKey() == "a");
+    CHECK(camera.stickyLastError().empty());
+    CHECK(waitForEvents(mark, 1, "camera_reopen_success", "\"camera_index\":0"));
+    CHECK(countEvents(mark, "camera_connected", "\"reopen_pending\":true") == 1);
+
+    // A camera that is not open is not recovered.
+    CHECK(!camera.recoverCamera(5, 64, 36, 30));
+    camera.stop();
+    CHECK(!camera.recoverCamera(0, 64, 36, 30));
+  }
+
+  // The index shifted while the camera was gone (replug): the reopened
+  // session takes the device's new index, and the program follows the device.
+  {
+    Rig rig({device("a"), device("b"), device("c")});
+    CameraSetController &camera = rig.camera;
+    CHECK(camera.startSet({0}, 64, 36, 30));
+    rig.sessions.stallSessions("a");
+    rig.sessions.setOrder({"b", "a", "c"});
+    CHECK(camera.recoverCamera(0, 64, 36, 30));
+    CHECK(waitFor([&] { return rig.opens("a") == 2 && !rig.pendingOpen("a"); }));
+    CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "a");
+    CHECK(camera.activeCameraSet() == std::vector<int>{1});
+    CHECK(rig.closes("a") == 1 && rig.opens("b") == 0);
+
+    // Unplugged: the system reports it, the attempts find no device and open
+    // nothing; the job waits for the device and reopens it where it then is.
+    rig.sessions.stallSessions("a");
+    rig.sessions.setOrder({"b", "c"});
+    const uint64_t mark = latestHelperEventSeq();
+    camera.noteDeviceDisconnected("a", "Camera a");
+    CHECK(countEvents(mark, "camera_disconnected", "\"camera_index\":1") == 1);
+    CHECK(camera.stickyLastError() == "device_disconnected");
+    CHECK(rig.pendingOpen("a"));
+    std::this_thread::sleep_for(milliseconds(700));
+    CHECK(rig.opens("a") == 2 && rig.pendingOpen("a"));
+    CHECK(countEvents(mark, "camera_reopen_attempt") == 0);
+    rig.sessions.setOrder({"b", "c", "a"});
+    camera.noteDeviceConnected("a", "Camera a");
+    CHECK(waitFor([&] { return rig.opens("a") == 3 && !rig.pendingOpen("a"); }));
+    CHECK(camera.activeCameraIndex() == 2 && camera.activeCameraStableKey() == "a");
+    CHECK(camera.activeCameraSet() == std::vector<int>{2});
+    // A device that is not open is none of ours.
+    camera.noteDeviceDisconnected("b", "Camera b");
+    CHECK(!rig.pendingOpen("b"));
+  }
+}
+
+// The job list: one job per device, and a newer control call for the same
+// device ends the older job, so no attempt follows it.
+void testOneJobPerDevice() {
+  {
+    Rig rig({device("a"), device("b")});
+    CameraSetController &camera = rig.camera;
+    CHECK(camera.startSet({0, 1}, 64, 36, 30));
+
+    // Scheduling twice is one job.
+    rig.sessions.stallSessions("b");
+    uint64_t mark = latestHelperEventSeq();
+    CHECK(camera.recoverCamera(1, 64, 36, 30));
+    CHECK(camera.recoverCamera(1, 64, 36, 30));
+    CHECK(countEvents(mark, "camera_reopen_scheduled") == 1);
+    CHECK(camera.pendingCameraOpens() == std::vector<std::string>{"b"});
+
+    // A set that opens the device ends its job: the set's session stays the
+    // only new one.
+    CHECK(camera.startSet({0, 1}, 128, 72, 30));
+    CHECK(camera.pendingCameraOpens().empty());
+    CHECK(rig.opens("b") == 2 && rig.closes("b") == 1);
+    std::this_thread::sleep_for(milliseconds(700));
+    CHECK(rig.opens("b") == 2 && rig.closes("b") == 1);
+    CHECK(countEvents(mark, "camera_reopen_attempt") == 0);
+
+    // A start that opens the device ends its job.
+    rig.sessions.stallSessions("b");
+    mark = latestHelperEventSeq();
+    CHECK(camera.recoverCamera(1, 128, 72, 30));
+    CHECK(rig.pendingOpen("b"));
+    CHECK(camera.start(1, 64, 36, 30));
+    CHECK(camera.pendingCameraOpens().empty());
+    CHECK(camera.activeCameraIndex() == 1);
+    CHECK(rig.opens("b") == 3 && rig.closes("b") == 2);
+    std::this_thread::sleep_for(milliseconds(700));
+    CHECK(rig.opens("b") == 3 && rig.closes("b") == 2);
+    CHECK(countEvents(mark, "camera_reopen_attempt") == 0);
+
+    // A set that no longer asks for the device ends its job: the camera is
+    // closed and stays closed.
+    rig.sessions.stallSessions("a");
+    mark = latestHelperEventSeq();
+    CHECK(camera.recoverCamera(0, 128, 72, 30));
+    CHECK(rig.pendingOpen("a"));
+    CHECK(camera.startSet({1}, 64, 36, 30));
+    CHECK(camera.pendingCameraOpens().empty());
+    CHECK(rig.opens("a") == 2 && rig.closes("a") == 2);
+    std::this_thread::sleep_for(milliseconds(700));
+    CHECK(rig.opens("a") == 2 && camera.activeCameraSet() == std::vector<int>{1});
+    CHECK(countEvents(mark, "camera_reopen_attempt") == 0);
+
+    // A stop ends every job.
+    rig.sessions.stallSessions("b");
+    CHECK(camera.recoverCamera(1, 64, 36, 30));
+    camera.stop();
+    CHECK(camera.pendingCameraOpens().empty());
+    std::this_thread::sleep_for(milliseconds(700));
+    CHECK(rig.opens("b") == 3 && rig.closes("b") == 3);
+  }
+
+  // A control call on a device joins that device's running attempt instead
+  // of opening a second session beside it; a call on another device does
+  // not wait.
+  {
+    CameraSetTiming timing = testTiming();
+    timing.reopenFirstFrameWait = milliseconds(6000);
+    Rig rig({device("a"), device("b")}, timing);
+    CameraSetController &camera = rig.camera;
+    CHECK(camera.startSet({0, 1}, 64, 36, 30));
+    rig.sessions.stallSessions("b");
+    rig.sessions.update("b", [](SyntheticCameraDevice &script) { script.delivering = false; });
+    CHECK(camera.recoverCamera(1, 64, 36, 30));
+    // The attempt opened its session and waits for the first frame.
+    CHECK(waitFor([&] { return rig.sessions.opensOf("b") == 2; }));
+
+    std::atomic<bool> returned{false};
+    std::atomic<bool> result{false};
+    std::thread call([&] {
+      result = camera.start(1, 64, 36, 30);
+      returned = true;
+    });
+    std::this_thread::sleep_for(milliseconds(250));
+    CHECK(!returned);
+
+    const auto asked = steady_clock::now();
+    CHECK(camera.start(0, 64, 36, 30));
+    CHECK(steady_clock::now() - asked < milliseconds(2000));
+    CHECK(!returned);
+
+    rig.sessions.update("b", [](SyntheticCameraDevice &script) { script.delivering = true; });
+    CHECK(waitFor([&] { return returned.load(); }));
+    call.join();
+    CHECK(result);
+    CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "b");
+    CHECK(rig.sessions.opensOf("b") == 2 && rig.opens("b") == 2 && rig.closes("b") == 1);
+    CHECK(camera.pendingCameraOpens().empty());
+  }
+}
+
+// The same control calls on the test camera (SyntheticCameraSource) and on
+// the controller give the same result, set, program camera and session
+// counts: the replica the scenario tests run on follows the real logic.
+void testSameAsTestCamera() {
+  SyntheticCameraDevice failing = device("c");
+  failing.openFails = true;
+  SyntheticCameraDevice picky = device("d");
+  picky.openFailsAtWidths = {128};
+  const std::vector<SyntheticCameraDevice> devices{device("a"), device("b"), failing, picky};
+
+  SyntheticCameraSource replica(devices);
+  Rig rig(devices);
+  CameraSetController &camera = rig.camera;
+
+  int step = 0;
+  const auto same = [&](bool replicaResult, bool controllerResult) {
+    ++step;
+    const auto fail = [&](const char *what) {
+      std::cerr << "camera_set_controller_test: step " << step << " differs from the test camera: "
+                << what << "\n";
+      std::exit(1);
+    };
+    if (replicaResult != controllerResult) {
+      fail("result");
+    }
+    if (replica.isRunning() != camera.isRunning()) {
+      fail("running");
+    }
+    if (replica.activeCameraIndex() != camera.activeCameraIndex()) {
+      fail("program index");
+    }
+    if (replica.activeCameraStableKey() != camera.activeCameraStableKey()) {
+      fail("program stable key");
+    }
+    if (replica.activeCameraSet() != camera.activeCameraSet()) {
+      fail("open set");
+    }
+    if (replica.pendingProgramCameraIndex() != camera.pendingProgramCameraIndex()) {
+      fail("pending switch");
+    }
+    if (replica.lastError() != camera.lastError()) {
+      fail("last error");
+    }
+    if (replica.stickyLastError() != camera.stickyLastError()) {
+      fail("sticky error");
+    }
+    const std::map<std::string, CameraSessionCounts> expected = replica.cameraSessions();
+    const std::map<std::string, CameraSessionCounts> actual = rig.ledger.snapshot();
+    for (const std::string key : {"a", "b", "c", "d"}) {
+      const auto want = expected.find(key);
+      const auto got = actual.find(key);
+      const uint64_t wantOpens = want == expected.end() ? 0u : want->second.opens;
+      const uint64_t wantCloses = want == expected.end() ? 0u : want->second.closes;
+      const uint64_t gotOpens = got == actual.end() ? 0u : got->second.opens;
+      const uint64_t gotCloses = got == actual.end() ? 0u : got->second.closes;
+      if (wantOpens != gotOpens || wantCloses != gotCloses) {
+        fail("session counts");
+      }
+    }
+  };
+
+  same(replica.startSet({0}, 64, 36, 30), camera.startSet({0}, 64, 36, 30));
+  same(replica.startSet({0}, 64, 36, 30), camera.startSet({0}, 64, 36, 30));
+  same(replica.startSet({0, 1}, 64, 36, 30), camera.startSet({0, 1}, 64, 36, 30));
+  same(replica.setProgramCamera(1), camera.setProgramCamera(1));
+  same(replica.startSet({0, 1}, 64, 36, 30), camera.startSet({0, 1}, 64, 36, 30));
+  // A set with a camera that does not open, and one that asks only for it.
+  same(replica.startSet({0, 1, 2}, 64, 36, 30), camera.startSet({0, 1, 2}, 64, 36, 30));
+  same(replica.startSet({1}, 64, 36, 30), camera.startSet({1}, 64, 36, 30));
+  // Warm switches: to a closed camera, back to the open one, to a failing one.
+  same(replica.start(0, 64, 36, 30), camera.start(0, 64, 36, 30));
+  same(replica.start(1, 64, 36, 30), camera.start(1, 64, 36, 30));
+  same(replica.start(2, 64, 36, 30), camera.start(2, 64, 36, 30));
+  same(replica.setProgramCamera(3), camera.setProgramCamera(3));
+  same(replica.selectCamera(0), camera.selectCamera(0));
+  // A re-plan: every open camera in another size, then one that refuses it.
+  same(replica.reopen(96, 54, 30), camera.reopen(96, 54, 30));
+  same(replica.startSet({0, 3}, 96, 54, 30), camera.startSet({0, 3}, 96, 54, 30));
+  same(replica.reopen(128, 72, 30), camera.reopen(128, 72, 30));
+  same(replica.start(3, 64, 36, 30), camera.start(3, 64, 36, 30));
+  same(replica.startSet({2}, 64, 36, 30), camera.startSet({2}, 64, 36, 30));
+  same(replica.start(1, 64, 36, 30), camera.start(1, 64, 36, 30));
+  replica.stop();
+  camera.stop();
+  same(true, true);
+}
+
+}  // namespace
+
+int main() {
+  testApplySet();
+  testFailedOpenChangesNothingThatRuns();
+  testWarmSwitch();
+  testStartTimeout();
+  testReopenCompletion();
+  testOneJobPerDevice();
+  testSameAsTestCamera();
+  std::cout << "camera_set_controller_test passed\n";
+  return 0;
+}

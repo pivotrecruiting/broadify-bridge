@@ -268,6 +268,9 @@ class CameraSource {
   void noteCameraSessionClosed(const std::string &stableKey) {
     sessionLedger_.noteClosed(stableKey);
   }
+  // The ledger itself, for a backend whose sessions are counted by the
+  // shared camera set logic (camera_set_controller.h).
+  CameraSessionLedger &sessionLedger() { return sessionLedger_; }
 
  private:
   CameraSessionLedger sessionLedger_;
