@@ -356,7 +356,7 @@ export type EngineStateT = {
  * the web app shows this state and changes what should be connected.
  * Wire keys are snake_case (bridge <-> web app contract).
  */
-export type ConnectionKindT = "engine" | "graphics_output" | "program_source";
+export type ConnectionKindT = "engine" | "graphics_output" | "program_source" | "meeting_camera";
 /**
  * What a connection is doing right now. Whether it should be connected is a
  * separate fact (`ConnectionStateT.desired`).
@@ -387,6 +387,12 @@ export type ConnectionTargetT = {
     input_kind: VideoInputKindT;
     stable_key: string;
     display_name: string;
+} | {
+    kind: "meeting_camera";
+    /** The device, when the operator's command named it by key. */
+    stable_key?: string;
+    /** The list position the command named; travels along for old clients. */
+    camera_index?: number;
 };
 export type ConnectionErrorT = {
     /** Stable code where the failing part has one, else null. */

@@ -76,6 +76,7 @@ describe("meeting-helper-manager: the session the bridge keeps", () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
@@ -156,6 +157,252 @@ describe("meeting-helper-manager: the session the bridge keeps", () => {
       expect(errorEvents("helper_restart_exhausted")).toHaveLength(2);
 
       manager.beginShutdown();
+    });
+  });
+
+  describe("a camera that cannot be opened again in the restarted helper", () => {
+    type CameraInternalsT = InternalsT & {
+      client: unknown;
+      requestStatusPublish: (reason: string) => void;
+    };
+
+    /** A running helper whose `camera.start` fails `failures` times. */
+    const createRunningManager = (failures: number) => {
+      const manager = new MeetingHelperManager();
+      const internals = manager as unknown as CameraInternalsT;
+      let calls = 0;
+      const cameraStart = jest.fn(async (_options: Record<string, unknown>) => {
+        calls += 1;
+        if (calls <= failures) {
+          throw new Error("Camera not found.");
+        }
+        return { ok: true };
+      });
+      const client = { cameraStart };
+      internals.client = client;
+      internals.state = "running";
+      internals.requestStatusPublish = jest.fn();
+      return { manager, internals, cameraStart, client };
+    };
+
+    it("is tried again with a growing wait until it opens", async () => {
+      // The middle of the jitter: every wait is exactly its nominal length.
+      jest.spyOn(Math, "random").mockReturnValue(0.5);
+      const { manager, internals, cameraStart } = createRunningManager(3);
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+
+      await internals.restoreRuntimeConfig();
+      expect(cameraStart).toHaveBeenCalledTimes(1);
+
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(cameraStart).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(4000);
+      expect(cameraStart).toHaveBeenCalledTimes(3);
+      await jest.advanceTimersByTimeAsync(8000);
+      expect(cameraStart).toHaveBeenCalledTimes(4);
+      expect(cameraStart).toHaveBeenLastCalledWith({ stable_key: "cam-1" });
+      expect(internals.requestStatusPublish).toHaveBeenCalledWith("camera_restored");
+
+      // It opened: nothing more is tried.
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+      expect(cameraStart).toHaveBeenCalledTimes(4);
+    });
+
+    it("stops being tried when the operator starts another camera", async () => {
+      const { manager, internals, cameraStart } = createRunningManager(10);
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      await internals.restoreRuntimeConfig();
+      expect(cameraStart).toHaveBeenCalledTimes(1);
+
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-2" });
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+
+      expect(cameraStart).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops being tried when the operator stops the camera", async () => {
+      const { manager, internals, cameraStart } = createRunningManager(10);
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      await internals.restoreRuntimeConfig();
+
+      manager.noteCameraStopped();
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+
+      expect(cameraStart).toHaveBeenCalledTimes(1);
+      expect(manager.cameraConnection.getState()).toMatchObject({ desired: false, phase: "off" });
+    });
+
+    it("stops being tried when the helper is gone; its restart replays anew", async () => {
+      const { manager, internals, cameraStart } = createRunningManager(10);
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      await internals.restoreRuntimeConfig();
+
+      manager.beginShutdown();
+      internals.handleProcessExit(null);
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+
+      expect(cameraStart).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("the camera in the connection list", () => {
+    type StatusInternalsT = InternalsT & {
+      client: unknown;
+      publishStatus: (reason: string, force: boolean) => Promise<void>;
+    };
+
+    /** A running helper whose status reports the given camera fields. */
+    const createManagerWithStatus = (engine: Record<string, unknown>) => {
+      const manager = new MeetingHelperManager();
+      const internals = manager as unknown as StatusInternalsT;
+      const state = { engine };
+      internals.client = {
+        getState: jest.fn(async () => state.engine),
+        framebusStatus: jest.fn(async () => ({})),
+        keyerGet: jest.fn(async () => ({})),
+        recordingStatus: jest.fn(async () => ({ recording: null })),
+        virtualCameraStatus: jest.fn(async () => ({})),
+      };
+      internals.state = "running";
+      return { manager, internals, state };
+    };
+
+    it("is off while the engine runs without a camera", async () => {
+      const { manager, internals } = createManagerWithStatus({ camera_running: false });
+
+      await internals.publishStatus("test", true);
+
+      expect(manager.cameraConnection.getState()).toMatchObject({ desired: false, phase: "off" });
+    });
+
+    it("is connected once the helper reports the started camera as running", async () => {
+      const { manager, internals } = createManagerWithStatus({ camera_running: true });
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      expect(manager.cameraConnection.getState().phase).toBe("connecting");
+
+      await internals.publishStatus("test", true);
+
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        desired: true,
+        phase: "connected",
+        target: { kind: "meeting_camera", stable_key: "cam-1" },
+        last_error: null,
+      });
+    });
+
+    it("stays connected when another command drops the kept status read", async () => {
+      const { manager, internals } = createManagerWithStatus({ camera_running: true });
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      await internals.publishStatus("test", true);
+      const listener = jest.fn();
+      manager.cameraConnection.subscribe(listener);
+
+      // A keyer change announces a state change; the camera did not change.
+      manager.noteKeyerConfigured({ enabled: true });
+      await internals.publishStatus("keyer_configure", true);
+
+      expect(manager.cameraConnection.getState().phase).toBe("connected");
+      expect(listener).not.toHaveBeenCalled();
+    });
+
+    it("shows a camera that hangs with the helper's reason", async () => {
+      const { manager, internals, state } = createManagerWithStatus({ camera_running: true });
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      await internals.publishStatus("test", true);
+
+      state.engine = {
+        camera_running: true,
+        camera_stalled: true,
+        camera_last_error: "Camera stopped delivering frames.",
+      };
+      await internals.publishStatus("status_poll", false);
+
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        phase: "connecting",
+        last_error: { code: "camera_stalled", message: "Camera stopped delivering frames." },
+      });
+    });
+
+    it("waits with the next attempt while the camera cannot be opened in a running helper", async () => {
+      jest.spyOn(Math, "random").mockReturnValue(0.5);
+      const { manager, internals } = createManagerWithStatus({
+        camera_running: false,
+        camera_last_error: "Camera not found.",
+      });
+      (internals.client as { cameraStart: unknown }).cameraStart = jest.fn(async () => {
+        throw new Error("Camera not found.");
+      });
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1", camera_index: 2 });
+
+      await internals.restoreRuntimeConfig();
+      await internals.publishStatus("status_poll", false);
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 0,
+        next_attempt_at: 1_002_000,
+        target: { kind: "meeting_camera", stable_key: "cam-1", camera_index: 2 },
+        last_error: { code: "camera_not_running", message: "Camera not found." },
+      });
+
+      await jest.advanceTimersByTimeAsync(2000);
+      await flushAsync();
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        phase: "waiting",
+        attempt: 1,
+        next_attempt_at: 1_006_000,
+      });
+
+      manager.beginShutdown();
+    });
+
+    it("waits with the next attempt after a helper crash and counts the failed ones", async () => {
+      const { manager, internals, startInternal, crash } = createManager(["error"]);
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+
+      crash();
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        desired: true,
+        phase: "waiting",
+        attempt: 0,
+        next_attempt_at: 1_001_000,
+        last_error: { code: "helper_crashed" },
+      });
+
+      await jest.advanceTimersByTimeAsync(1000);
+      await flushAsync();
+      expect(startInternal).toHaveBeenCalledTimes(1);
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        phase: "waiting",
+        attempt: 1,
+        next_attempt_at: 1_003_000,
+      });
+
+      await jest.advanceTimersByTimeAsync(6000);
+      await flushAsync();
+      // The quick attempts are used up: the next one comes in a minute.
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        phase: "waiting",
+        attempt: 3,
+        next_attempt_at: 1_067_000,
+      });
+      expect(internals.restartTimer).not.toBeNull();
+
+      manager.beginShutdown();
+    });
+
+    it("is off after the operator stopped the engine", async () => {
+      const { manager, crash } = createManager(["error"]);
+      manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+      crash();
+
+      await manager.stop();
+
+      expect(manager.cameraConnection.getState()).toMatchObject({
+        desired: false,
+        phase: "off",
+        target: null,
+      });
     });
   });
 

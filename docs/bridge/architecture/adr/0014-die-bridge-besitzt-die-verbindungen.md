@@ -75,6 +75,7 @@ davon, ob eine Web-App geöffnet, sichtbar oder mehrfach geöffnet ist.
 | 5 | Programmquelle und Grafik-Ausgang über dieselbe Überwachung (Ausgang mit Gerätesitzung) | umgesetzt für beide (nicht am Gerät geprüft) |
 | 6 | Bridge-Dienst startet mit der App, startet nach Absturz neu, Schalter „Beim Anmelden starten“ | umgesetzt (Desktop-App; nicht an einer laufenden App geprüft) |
 | 7 | Web-App liest den neuen Zustand; Relay stellt Events an jeden Browser zu | offen |
+| 8 | Meeting-Kamera in der Liste; der Helfer wird nach einem Absturz ohne Ende neu gestartet, eine nicht geöffnete Kamera erneut versucht | umgesetzt (nicht am Gerät geprüft). Die Kamera bleibt beim Helfer-Manager; die Liste liest mit (`MeetingCameraConnectionTracker`) |
 
 ## Verweise
 - Audit und Befunde: Bericht „Verbindungs-Audit 2026-12-11“ (nicht im Repo).

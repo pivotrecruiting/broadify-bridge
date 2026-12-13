@@ -1,62 +1,66 @@
-# Task: The meeting helper is restarted without an end (`fix/meeting-helper-keeps-restarting`)
+# Task: The meeting camera is a connection the bridge keeps (`feature/meeting-camera-connection`)
 
 ## Raw request
-Gabriel (2026-12-12): "okay kannst du kameras noch mit bauen?", and on the question of what to build: "Beides,
-klein zuerst": first the small part (the camera in the connection list, no giving up after a helper crash),
-then stage 3 of the camera plan. This is the "no giving up" part.
+Gabriel (2026-12-12): "okay kannst du kameras noch mit bauen?"; chosen: "Beides, klein zuerst". This is the
+second half of the small part: the camera appears in the bridge's connection list (so the dot in the web app
+can turn red when it is gone), and a camera that could not be opened again after a helper restart is tried
+again instead of staying off.
 
-The meeting helper owns cameras, keyer, virtual camera and program output. After a crash the bridge restarted
-it three times (after 1, 2 and 4 s) and then gave up: everything stayed dead until someone started the engine
-again by hand. Mixer, output and program source are tried without an end since ADR-0014; the camera was the
-exception.
-
-Local commits only; nothing is pushed; no bridge and no helper is started.
+Local commits only; nothing is pushed; no bridge, helper or camera is started.
 
 ## Context
 - Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `fix/meeting-helper-keeps-restarting`, stacked on
-  `fix/relay-result-redelivery`
+- Worktree / branch: worktree `connection-stats`, `feature/meeting-camera-connection`, stacked on
+  `fix/meeting-helper-keeps-restarting`
 - Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: `apps/bridge/src/services/meeting/meeting-helper-manager.ts` (`scheduleRestart`), a new test
-  file, `docs/bridge/dev/meeting-helper-dev-setup.md`.
-- Not touched: the shared `helper-restart-policy` (its three quick attempts stay), the native helper, what is
-  replayed after a restart, the web app.
+- Zones touched: `packages/protocol` (kind and target `meeting_camera`), new
+  `services/meeting/meeting-camera-connection.ts`, `services/meeting/meeting-helper-manager.ts` (observation,
+  camera replay retry), `services/connections/bridge-connections.ts`, tests, docs.
+- Not touched: the native helper, the camera commands and their payloads, the meeting status, the web app.
 
 ## Plan
-1. When the quick attempts are used up, the operator is told once as before (`meeting_error` with
-   `helper_restart_exhausted`, same text), and the bridge keeps trying every 60 s.
-2. A slow attempt that works restores the camera, keyer and virtual camera like a quick one and reports
-   `engine_restarted`.
-3. The attempts end with a stop or a start by the operator and with the bridge's shutdown, as before. A
-   helper that ran for a minute starts the next series with the quick attempts again.
+1. `MeetingCameraConnectionTracker`: turns what the manager already knows (helper lifecycle, restart timer,
+   camera fields of the last status read, recorded camera calls) into a `ConnectionStateT`; remembers when a
+   phase began; counts losses and returns; notifies on change. No timer, no call to the helper.
+2. The manager observes at every status publish (2 s poll and forced publishes) and at the points where it
+   changes something itself (camera call recorded or cleared, start, stop, exit, restart scheduled or begun).
+   The camera fields are kept apart from the status read that other commands drop, so the entry does not
+   flicker when, say, the keyer changes.
+3. The replay of the camera calls after a helper restart reports whether it worked; a failed replay is
+   scheduled again (2 s doubling to 30 s, jitter) until it works, the operator chooses another camera or
+   stops it, or the helper is gone.
+4. Registered in the connection list as `meeting_camera`, read-only.
 
 ## Acceptance criteria
-1. A helper that does not come back is started after 1, 2 and 4 s and then once a minute without an end;
-   `helper_restart_exhausted` is published once per series.
-2. A later attempt that works replays the runtime configuration once and publishes `engine_restarted`; no
-   timer is left.
-3. A stop, a start by the operator and `beginShutdown()` end the attempts.
-4. The existing manager tests pass unchanged; `npm run lint` and the bridge's jest suite pass.
+1. Off without a wanted camera; connected when the helper reports the started camera as running; connecting
+   with `camera_stalled` while the helper reopens it; waiting with attempt and next attempt after a helper
+   crash and while a camera cannot be opened in a running helper; off after an operator stop.
+2. `since` moves only with the phase; a repeated observation notifies nobody; a keyer change does not touch
+   the entry; an operator stop is not counted as a drop.
+3. A failed camera replay is retried after 2, 4, 8 s … until it works and then no more; a new camera call, a
+   camera stop and a helper exit end the retries.
+4. `connection_set_desired` for `meeting_camera` answers `connection_not_switchable`.
+5. `npm run lint` and the bridge's jest suite pass; the existing manager tests pass unchanged.
 
 ## Review
 - Round: 1/3
 - Verdict: PASS
 - Must-fix (open): none
 - Notes (non-blocking):
-  - A helper that dies on every start is now started once a minute for as long as the engine is wanted. With
-    a camera in the session that can mean a camera light that comes on briefly every minute. The operator
-    ends it with "stop"; the entry in the connection list (next branch) shows it as waiting with the attempt
-    count.
-  - The text of `helper_restart_exhausted` is unchanged, so an older web app shows what it showed. That the
-    bridge keeps trying is in the bridge log and, from the next branch on, in the connection list.
-  - Not seen with a real helper.
-- Handoff to human (if any): none for this branch alone; the device session covers it (kill the meeting
-  helper several times in a row).
+  - "A camera is wanted" is derived from the recorded camera calls, which the bridge already keeps for the
+    replay after a crash. A camera started by anything else than the bridge's commands is not seen.
+  - The retry covers the bridge's own failed replay only. A camera that is lost while the helper runs is
+    reopened by the helper itself (stall recovery, reopen policy); the entry shows it as connecting.
+  - An older web app ignores the unknown kind only if its parser does; the web branch of this work is not
+    deployed anywhere yet and learns the kind in its own commit.
+  - Not seen with a real helper or camera.
+- Handoff to human (if any): device session: unplug the camera, kill the meeting helper, watch the dot.
 
 ## Verification
-- [x] Tests pass: `npm run test:jest`: 264 suites, 3752 tests passed; the two manager suites: 128 passed.
-- [x] Lint pass: `npm run lint`: exit code 0.
-- [x] New behaviour red before, green after: against the unchanged manager 2 of the 6 new tests failed (no
-  attempt after the third, no return on a later attempt); the other 4 describe what stays. With the change
-  all pass.
-- Not run: no bridge started, no helper started.
+- [x] Tests pass: `npm run test:jest`: 265 suites, 3780 tests passed.
+- [x] Lint pass: `npm run lint`: exit code 0. `tsc --noEmit -p apps/bridge` reports nothing in the touched
+  production files.
+- [x] New behaviour red before, green after: the tracker's 17 tests were written before the module existed.
+  With the manager of the previous commit 9 of the 17 session tests failed (camera retry, every list entry
+  case); with the change all pass.
+- Not run: no bridge, helper or camera started.

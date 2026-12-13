@@ -14,6 +14,7 @@ Code: `apps/bridge/src/services/connections/` (`connection-supervisor.ts`,
 | `engine` | `engine` | stage 3 |
 | `graphics_output` | `graphics_output` | stage 5 |
 | `program_source` | `program_source` | stage 5 |
+| `meeting_camera` | `meeting_camera` | stage 8 |
 
 One connection per kind today, with the kind as its id; the list and the
 state are built for several.
@@ -31,6 +32,29 @@ cleared with `pgm_clear_source`, and clearing forgets it. `connected` means
 the helper runs with this source selected; whether the source delivers a
 picture is in the PGM status (`signal`), not in the phase. `waiting` means the
 helper is being started again or the source's device is not listed.
+
+The meeting camera is desired from a successful `meeting_camera_start`,
+`meeting_camera_open_set` or `meeting_camera_select` until
+`meeting_camera_stop` or a stop of the engine by the operator. Its entry is
+read-only (`connection_not_switchable`): those commands also name the device.
+Unlike the other kinds it is not held by a `ConnectionSupervisor`: the
+meeting helper manager keeps owning the helper and the camera, and
+`MeetingCameraConnectionTracker` turns what the manager knows into the list's
+vocabulary (no timer, no call to the helper):
+
+| Phase | When |
+|---|---|
+| `connected` | the helper runs and its status reports the camera as running and not stalled |
+| `connecting` | the helper starts or restarts; its status is not read yet; the helper reopens a camera that hangs (`last_error.code: camera_stalled`); an open is under way |
+| `waiting` | the helper crashed and its restart is scheduled (`helper_crashed`; three quick attempts, then one a minute without an end); or the helper runs again and the camera could not be opened yet (`camera_not_running`; tried again after 2 s doubling to 30 s) |
+| `off` | no camera is wanted |
+
+`attempt` counts the failed helper restarts, or the failed attempts to open
+the camera in a running helper. The target carries what the operator's
+command named (`stable_key`, `camera_index`). Whether the camera delivers a
+picture at this moment is in the meeting status (`camera_stalled`, the
+continuity counters), which stays the source for the meeting UI; the list
+entry is the same fact for the place that shows all connections.
 
 ## State of one connection
 
@@ -107,6 +131,8 @@ bridge selects it once at its start and does not keep trying).
 - `services/graphics/graphics-output-connection.test.ts`,
   `graphics-output-supervisor.test.ts`, `graphics-manager.test.ts`
 - `services/pgm/program-source-connection.test.ts`, `pgm-helper-manager.test.ts`
+- `services/meeting/meeting-camera-connection.test.ts`,
+  `meeting-helper-manager.session.test.ts`
 - `services/engine-adapter.test.ts`
 - `services/command-router.test.ts` (`connections_get`, `connection_set_desired`, capability)
 - `services/relay-client.test.ts` (resync snapshot)
