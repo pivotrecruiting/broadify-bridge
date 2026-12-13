@@ -268,6 +268,16 @@ export async function startServer(
         }`
       );
     });
+    // The meeting camera: a session that had a camera on air when the bridge
+    // last ended comes back, also without a web app (decision 2026-12-12). A
+    // session the operator stopped left nothing to restore.
+    void meetingHelperManager.restoreOnBoot().catch((error: unknown) => {
+      server.log.warn(
+        `[Server] Restoring the meeting session failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
     // Bring what the connections keep on disk into memory once, so the
     // connection list in `get_status` shows the target of a connection that
     // is off from the first poll on.

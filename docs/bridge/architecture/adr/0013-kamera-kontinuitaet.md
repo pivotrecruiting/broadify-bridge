@@ -77,9 +77,13 @@ Jede Regel wird durch Zaehler und Tests belegt, nicht durch Eindruck.
 - **Zaehler nur in der Bridge:** die Bridge sieht keine Kamera-Sitzung. Verworfen.
 
 ## Folgen
-- Bewusst nicht gemacht: kein Aufteilen des Helfers in zwei Prozesse, keine Sitzung auf der
-  Platte, keine Wiederkehr nach einem Bridge-Neustart oder Update. Erst, wenn die Zaehler zeigen,
-  dass es noetig ist.
+- Bewusst nicht gemacht: kein Aufteilen des Helfers in zwei Prozesse. Erst, wenn die Zaehler
+  zeigen, dass es noetig ist.
+- Geaendert am 2026-12-12 (Entscheidung des Owners, siehe ADR-0014 Stufe 8): Die Sitzung liegt
+  jetzt auf der Platte, und eine Sitzung mit Kamera kommt nach einem Bridge-Neustart oder Update
+  von selbst zurueck, auch ohne Browser. Urspruenglich stand hier "keine Sitzung auf der Platte,
+  keine Wiederkehr nach einem Bridge-Neustart". Ein Stopp durch den Bediener loescht die Sitzung;
+  eine Engine ohne Kamera wird nicht wiederhergestellt.
 - Bewusst nicht gemacht: kein automatischer Schnitt, wenn die Kamera auf Sendung ausfaellt (das
   letzte Bild steht mit Warnung); kein automatisches Umschalten der Kamera in einen besseren Modus
   nach einem Formatwechsel (nur per Klick "Kamera neu starten").

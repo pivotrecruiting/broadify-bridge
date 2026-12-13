@@ -23,6 +23,11 @@ import {
   MeetingCameraConnectionTracker,
   type MeetingCameraObservationT,
 } from "./meeting-camera-connection.js";
+import {
+  isCameraWantedInSession,
+  MeetingSessionStore,
+  type MeetingSessionT,
+} from "./meeting-session-store.js";
 import { streamDeckManager } from "../streamdeck/stream-deck-manager.js";
 import {
   HELPER_NOT_REACHABLE_CODE,
@@ -912,7 +917,23 @@ function readVcamClientCount(engineState: unknown): number {
  * Spawns and supervises the C++ meeting-helper process, keeps FrameBus as the
  * data plane and exposes the stable meeting_* relay contract through JSON-RPC.
  */
+type MeetingHelperManagerDepsT = {
+  /** Where the session is kept across bridge restarts. */
+  sessionStore?: Pick<MeetingSessionStore, "save" | "clear" | "load">;
+};
+
 export class MeetingHelperManager {
+  private readonly sessionStore: Pick<MeetingSessionStore, "save" | "clear" | "load">;
+  /**
+   * An engine start was asked for and no stop by the operator followed: what
+   * is replayed into the helper is also written to disk.
+   */
+  private sessionActive = false;
+
+  constructor(deps: MeetingHelperManagerDepsT = {}) {
+    this.sessionStore = deps.sessionStore ?? new MeetingSessionStore();
+  }
+
   private state: MeetingHelperLifecycleStateT = "stopped";
   private process: ChildProcess | null = null;
   private client: MeetingHelperClient | null = null;
@@ -1135,6 +1156,7 @@ export class MeetingHelperManager {
     // The operator chose: a pending retry of the older choice is over.
     this.cancelCameraRestoreRetry();
     this.noteCameraConnection();
+    this.persistSession();
   }
 
   /** The recorded replay calls, in replay order (for tests and diagnostics). */
@@ -1147,6 +1169,85 @@ export class MeetingHelperManager {
   noteCameraStopped(): void {
     this.restorableCameraCalls.clear();
     this.cancelCameraRestoreRetry();
+    this.noteCameraConnection();
+    this.persistSession();
+  }
+
+  /** What is replayed into a helper, as it goes to disk. */
+  private buildSession(): MeetingSessionT {
+    const cameraCalls: MeetingSessionT["camera_calls"] = {};
+    for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
+      const options = this.restorableCameraCalls.get(method);
+      if (options) {
+        cameraCalls[method] = options;
+      }
+    }
+    return {
+      start_options: { ...this.lastStartOptions },
+      camera_calls: cameraCalls,
+      keyer_config: this.keyerRestoreConfig,
+      virtual_camera: this.shouldRestoreVirtualCamera,
+    };
+  }
+
+  /** Write the session to disk; a no-op while no engine session is wanted. */
+  private persistSession(): void {
+    if (!this.sessionActive || this.shutdownRequested) {
+      return;
+    }
+    void this.sessionStore.save(this.buildSession());
+  }
+
+  /**
+   * At the bridge's start: bring back the session of the last bridge run when
+   * it had a camera on air (ADR-0014; decision of 2026-12-12: a camera that
+   * ran comes back on its own, also without a browser). A session the
+   * operator stopped left no file. An engine that ran without a camera is not
+   * started: nothing was on air.
+   *
+   * A helper that does not start is tried again like after a crash.
+   */
+  async restoreOnBoot(): Promise<void> {
+    const session = await this.sessionStore.load();
+    if (
+      !session ||
+      !isCameraWantedInSession(session) ||
+      this.shutdownRequested ||
+      this.state !== "stopped" ||
+      this.startPromise
+    ) {
+      return;
+    }
+    getLogger().info(
+      "[Meeting] Restoring the meeting session of the last bridge run (camera was on)",
+    );
+    this.restorableCameraCalls.clear();
+    for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
+      const options = session.camera_calls[method];
+      if (options) {
+        this.restorableCameraCalls.set(method, options);
+      }
+    }
+    this.keyerRestoreConfig = session.keyer_config;
+    this.shouldRestoreVirtualCamera = session.virtual_camera;
+
+    let running = false;
+    try {
+      running = (await this.start(session.start_options)).state === "running";
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      getLogger().warn(`[Meeting] Restoring the meeting session failed: ${message}`);
+    }
+    if (running) {
+      await this.restoreRuntimeConfig();
+      await this.publishStatus("engine_restored_on_start", true);
+      return;
+    }
+    // The start moved the state on; the check above no longer describes it.
+    const stateAfterStart: MeetingHelperLifecycleStateT = this.getStatus().state;
+    if (stateAfterStart === "error") {
+      this.scheduleRestart();
+    }
     this.noteCameraConnection();
   }
 
@@ -1270,15 +1371,18 @@ export class MeetingHelperManager {
 
   noteVirtualCameraStarted(): void {
     this.shouldRestoreVirtualCamera = true;
+    this.persistSession();
   }
 
   noteVirtualCameraStopped(): void {
     this.shouldRestoreVirtualCamera = false;
+    this.persistSession();
   }
 
   /** Merge a successful keyer patch into the replayable keyer config. */
   noteKeyerConfigured(patch: Record<string, unknown>): void {
     this.keyerRestoreConfig = { ...(this.keyerRestoreConfig ?? {}), ...patch };
+    this.persistSession();
   }
 
   /**
@@ -1440,6 +1544,8 @@ export class MeetingHelperManager {
     // they are what `program_format` reports and what a crash-recovery
     // restart replays, so a no-op start must not change them.
     this.lastStartOptions = options;
+    this.sessionActive = true;
+    this.persistSession();
     this.startPromise = this.startInternal(options).finally(() => {
       this.startPromise = null;
       this.noteCameraConnection();
@@ -1467,6 +1573,13 @@ export class MeetingHelperManager {
     this.clearRestartTimer();
     this.restartAttempts = 0;
     this.restartExhaustionAnnounced = false;
+    // A stop by the operator ends the session for good. The bridge's own
+    // shutdown also stops the helper, but keeps the session on disk: the
+    // camera comes back with the bridge.
+    this.sessionActive = false;
+    if (!this.shutdownRequested) {
+      void this.sessionStore.clear();
+    }
     this.restorableCameraCalls.clear();
     this.cancelCameraRestoreRetry();
     this.shouldRestoreVirtualCamera = false;

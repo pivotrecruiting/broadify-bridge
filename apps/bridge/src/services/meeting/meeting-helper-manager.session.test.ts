@@ -1,5 +1,6 @@
 import { setBridgeContext } from "../bridge-context.js";
 import { MeetingHelperManager } from "./meeting-helper-manager.js";
+import type { MeetingSessionT } from "./meeting-session-store.js";
 
 // The encoder probe is its own helper process; nothing here may start it.
 jest.mock("./meeting-recording-probe.js", () => ({
@@ -8,6 +9,17 @@ jest.mock("./meeting-recording-probe.js", () => ({
 }));
 jest.mock("../postpro/recording-upload-service.js", () => ({
   noteMeetingStatusForRecordingUpload: jest.fn(),
+}));
+// The session file belongs to a real bridge; these tests keep it in memory.
+jest.mock("./meeting-session-store.js", () => ({
+  ...jest.requireActual("./meeting-session-store.js"),
+  MeetingSessionStore: class {
+    async save(): Promise<void> {}
+    async clear(): Promise<void> {}
+    async load(): Promise<null> {
+      return null;
+    }
+  },
 }));
 
 type StartOptionsT = { width?: number; height?: number; fps?: number };
@@ -402,6 +414,256 @@ describe("meeting-helper-manager: the session the bridge keeps", () => {
         desired: false,
         phase: "off",
         target: null,
+      });
+    });
+  });
+
+  describe("the session on disk", () => {
+    /** The session store, in memory. */
+    const createStore = (initial: MeetingSessionT | null = null) => {
+      const state = { session: initial };
+      const store = {
+        save: jest.fn(async (session: MeetingSessionT) => {
+          state.session = JSON.parse(JSON.stringify(session)) as MeetingSessionT;
+        }),
+        clear: jest.fn(async () => {
+          state.session = null;
+        }),
+        load: jest.fn(async () => state.session),
+      };
+      return { store, state };
+    };
+
+    const SAVED: MeetingSessionT = {
+      start_options: { width: 1080, height: 1920, fps: 25 },
+      camera_calls: { cameraStart: { stable_key: "cam-1" } },
+      keyer_config: { enabled: true },
+      virtual_camera: true,
+    };
+
+    /** A manager with the given store whose helper start the test decides. */
+    const createManagerWithStore = (
+      store: ReturnType<typeof createStore>["store"],
+      outcomes: Array<"running" | "error"> = ["running"],
+    ) => {
+      const manager = new MeetingHelperManager({ sessionStore: store });
+      const internals = manager as unknown as InternalsT;
+      let calls = 0;
+      const startInternal = jest.fn(async (_options: StartOptionsT) => {
+        const outcome = outcomes[Math.min(calls, outcomes.length - 1)];
+        calls += 1;
+        internals.state = outcome;
+        return { state: outcome };
+      });
+      internals.startInternal = startInternal;
+      const restoreRuntimeConfig = jest.fn(async () => undefined);
+      internals.restoreRuntimeConfig = restoreRuntimeConfig;
+      return { manager, internals, startInternal, restoreRuntimeConfig };
+    };
+
+    describe("is written while the session runs", () => {
+      it("with the start options, the camera, the keyer and the virtual camera", async () => {
+        const { store, state } = createStore();
+        const { manager } = createManagerWithStore(store);
+
+        await manager.start({ width: 1080, height: 1920, fps: 25 });
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+        manager.noteKeyerConfigured({ enabled: true });
+        manager.noteVirtualCameraStarted();
+        await flushAsync();
+
+        expect(state.session).toEqual(SAVED);
+        manager.beginShutdown();
+      });
+
+      it("follows what the operator changes", async () => {
+        const { store, state } = createStore();
+        const { manager } = createManagerWithStore(store);
+        await manager.start({});
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+        manager.noteVirtualCameraStarted();
+        await flushAsync();
+
+        manager.noteCameraStopped();
+        manager.noteVirtualCameraStopped();
+        await flushAsync();
+
+        expect(state.session).toEqual({
+          start_options: {},
+          camera_calls: {},
+          keyer_config: null,
+          virtual_camera: false,
+        });
+        manager.beginShutdown();
+      });
+
+      it("is removed when the operator stops the engine", async () => {
+        const { store, state } = createStore();
+        const { manager } = createManagerWithStore(store);
+        await manager.start({});
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+        await flushAsync();
+
+        await manager.stop();
+        await flushAsync();
+
+        expect(state.session).toBeNull();
+      });
+
+      it("stays when the bridge shuts down, so the camera comes back with it", async () => {
+        const { store, state } = createStore();
+        const { manager } = createManagerWithStore(store);
+        await manager.start({ width: 1080, height: 1920, fps: 25 });
+        manager.noteCameraCall("cameraStart", { stable_key: "cam-1" });
+        manager.noteKeyerConfigured({ enabled: true });
+        manager.noteVirtualCameraStarted();
+        await flushAsync();
+
+        manager.beginShutdown();
+        await manager.stop();
+        await flushAsync();
+
+        expect(state.session).toEqual(SAVED);
+        expect(store.clear).not.toHaveBeenCalled();
+      });
+
+      it("is not written for calls that reach a manager whose engine never started", async () => {
+        const { store } = createStore();
+        const { manager } = createManagerWithStore(store);
+
+        manager.noteKeyerConfigured({ enabled: true });
+        await flushAsync();
+
+        expect(store.save).not.toHaveBeenCalled();
+      });
+    });
+
+    describe("at the bridge's start", () => {
+      it("brings back a session that had a camera: same format, then camera, keyer and virtual camera", async () => {
+        const { store } = createStore(SAVED);
+        const { manager, startInternal, restoreRuntimeConfig } = createManagerWithStore(store);
+
+        await manager.restoreOnBoot();
+
+        expect(startInternal).toHaveBeenCalledTimes(1);
+        expect(startInternal).toHaveBeenCalledWith({ width: 1080, height: 1920, fps: 25 });
+        expect(restoreRuntimeConfig).toHaveBeenCalledTimes(1);
+        expect(manager.restorableCameraCallMethods()).toEqual(["cameraStart"]);
+        expect(manager.cameraConnection.getState()).toMatchObject({
+          desired: true,
+          target: { kind: "meeting_camera", stable_key: "cam-1" },
+        });
+        expect(mockLogger.info).toHaveBeenCalledWith(
+          "[Meeting] Restoring the meeting session of the last bridge run (camera was on)",
+        );
+        manager.beginShutdown();
+      });
+
+      it("replays keyer and virtual camera of the saved session", async () => {
+        const { store } = createStore(SAVED);
+        const manager = new MeetingHelperManager({ sessionStore: store });
+        const internals = manager as unknown as InternalsT & { client: unknown };
+        const client = {
+          keyerConfigure: jest.fn(async () => ({})),
+          cameraStart: jest.fn(async () => ({})),
+          virtualCameraStart: jest.fn(async () => ({})),
+          getState: jest.fn(async () => ({ camera_running: true })),
+          framebusStatus: jest.fn(async () => ({})),
+          keyerGet: jest.fn(async () => ({})),
+          recordingStatus: jest.fn(async () => ({ recording: null })),
+          virtualCameraStatus: jest.fn(async () => ({})),
+        };
+        internals.startInternal = jest.fn(async () => {
+          internals.client = client;
+          internals.state = "running";
+          return { state: "running" };
+        });
+
+        await manager.restoreOnBoot();
+
+        expect(client.keyerConfigure).toHaveBeenCalledWith({ enabled: true });
+        expect(client.cameraStart).toHaveBeenCalledWith({ stable_key: "cam-1" });
+        expect(client.virtualCameraStart).toHaveBeenCalledWith({ allowElevation: false });
+        expect(manager.cameraConnection.getState().phase).toBe("connected");
+        manager.beginShutdown();
+      });
+
+      it("does nothing without a saved session", async () => {
+        const { store } = createStore(null);
+        const { manager, startInternal } = createManagerWithStore(store);
+
+        await manager.restoreOnBoot();
+
+        expect(startInternal).not.toHaveBeenCalled();
+      });
+
+      it("does not start an engine that ran without a camera", async () => {
+        const { store } = createStore({ ...SAVED, camera_calls: {} });
+        const { manager, startInternal } = createManagerWithStore(store);
+
+        await manager.restoreOnBoot();
+
+        expect(startInternal).not.toHaveBeenCalled();
+        expect(manager.cameraConnection.getState()).toMatchObject({ desired: false, phase: "off" });
+      });
+
+      it("keeps trying when the helper does not start, and restores once it does", async () => {
+        const { store } = createStore(SAVED);
+        const { manager, startInternal, restoreRuntimeConfig } = createManagerWithStore(store, [
+          "error",
+          "error",
+          "running",
+        ]);
+
+        await manager.restoreOnBoot();
+        expect(startInternal).toHaveBeenCalledTimes(1);
+        expect(restoreRuntimeConfig).not.toHaveBeenCalled();
+        expect(manager.cameraConnection.getState()).toMatchObject({
+          desired: true,
+          phase: "waiting",
+        });
+
+        await jest.advanceTimersByTimeAsync(1000 + 2000);
+        await flushAsync();
+
+        expect(startInternal).toHaveBeenCalledTimes(3);
+        expect(restoreRuntimeConfig).toHaveBeenCalledTimes(1);
+        manager.beginShutdown();
+      });
+
+      it("leaves an engine alone that someone started in the meantime", async () => {
+        const { store } = createStore(SAVED);
+        const { manager, internals, startInternal, restoreRuntimeConfig } =
+          createManagerWithStore(store);
+        internals.state = "running";
+
+        await manager.restoreOnBoot();
+
+        expect(startInternal).not.toHaveBeenCalled();
+        expect(restoreRuntimeConfig).not.toHaveBeenCalled();
+        expect(manager.restorableCameraCallMethods()).toEqual([]);
+      });
+
+      it("does nothing once the bridge is shutting down", async () => {
+        const { store } = createStore(SAVED);
+        const { manager, startInternal } = createManagerWithStore(store);
+        manager.beginShutdown();
+
+        await manager.restoreOnBoot();
+
+        expect(startInternal).not.toHaveBeenCalled();
+      });
+
+      it("keeps the saved session through the restore", async () => {
+        const { store, state } = createStore(SAVED);
+        const { manager } = createManagerWithStore(store);
+
+        await manager.restoreOnBoot();
+        await flushAsync();
+
+        expect(state.session).toEqual(SAVED);
+        expect(store.clear).not.toHaveBeenCalled();
+        manager.beginShutdown();
       });
     });
   });

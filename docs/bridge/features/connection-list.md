@@ -56,6 +56,15 @@ picture at this moment is in the meeting status (`camera_stalled`, the
 continuity counters), which stays the source for the meeting UI; the list
 entry is the same fact for the place that shows all connections.
 
+The session survives a bridge restart: what the manager replays into a helper
+(start options, the last camera calls, the merged keyer configuration, whether
+the virtual camera ran) is written to `<userData>/meeting/meeting-session.json`
+while an engine session runs. At its start the bridge brings a session back
+that had a camera on air, without a web app; a helper that does not start is
+tried again like after a crash. A stop by the operator removes the file, the
+bridge's own shutdown keeps it. An engine that ran without a camera is not
+started. Screen sharing and recording are never restored.
+
 ## State of one connection
 
 | Field | Meaning |
@@ -120,7 +129,7 @@ The commands that carry a target stay what they are (`engine_connect`,
 Absent on older bridges; a web app then reads the older engine status.
 `connects_on_start` lists the kinds whose desired connections the bridge
 connects at its own start, without `mode_activate`: `["engine",
-"graphics_output", "program_source"]`. A kind that is missing there is
+"graphics_output", "program_source", "meeting_camera"]`. A kind that is missing there is
 restored only on `mode_activate` (the program source never was: an older
 bridge selects it once at its start and does not keep trying).
 
@@ -132,7 +141,7 @@ bridge selects it once at its start and does not keep trying).
   `graphics-output-supervisor.test.ts`, `graphics-manager.test.ts`
 - `services/pgm/program-source-connection.test.ts`, `pgm-helper-manager.test.ts`
 - `services/meeting/meeting-camera-connection.test.ts`,
-  `meeting-helper-manager.session.test.ts`
+  `meeting-helper-manager.session.test.ts`, `meeting-session-store.test.ts`
 - `services/engine-adapter.test.ts`
 - `services/command-router.test.ts` (`connections_get`, `connection_set_desired`, capability)
 - `services/relay-client.test.ts` (resync snapshot)

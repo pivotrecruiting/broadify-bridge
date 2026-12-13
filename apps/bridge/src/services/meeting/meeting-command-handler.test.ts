@@ -59,6 +59,17 @@ jest.mock("./meeting-helper-manager.js", () => ({
   },
 }));
 
+// The session file belongs to a real bridge; these tests keep it in memory.
+jest.mock("./meeting-session-store.js", () => ({
+  ...jest.requireActual("./meeting-session-store.js"),
+  MeetingSessionStore: class {
+    async save(): Promise<void> {}
+    async clear(): Promise<void> {}
+    async load(): Promise<null> {
+      return null;
+    }
+  },
+}));
 jest.mock("./meeting-capabilities.js", () => ({
   ...jest.requireActual<typeof import("./meeting-capabilities.js")>(
     "./meeting-capabilities.js",

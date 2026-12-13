@@ -62,8 +62,11 @@ heisst: ein Test haelt das falsche Verhalten fest, der Fix dreht ihn um.
 | Helfer-Absturz | Helfer +1, Ende `crashed` +1; danach dieselben Kameras offen, dieselbe Programmkamera; Bildalter bis zur Wiederherstellung, Ziel hoechstens 10 s (R8) | Neustart und Wiedereinspielen: CI, echter Code; Dauer und Teams/Zoom: nur Geraet | `meeting-helper-manager.test.ts` (Neustart nach Absturz, Wiedereinspielen, Ende `crashed`); Geraet: `helper_kill` | teilweise: die Bridge startet neu und spielt die letzten Kamera-Befehle ein; die Liste ist unvollstaendig (Audit MGR-7). Dauer nicht gemessen |
 | Kamera abgezogen und wieder eingesteckt | kein Umschnitt, das letzte Bild steht; beim Einstecken dieselbe Kamera per stable key +1 / +0 | Auftragsregeln: CI, echter Code; Geraeteliste und Ereignisse: nur Geraet | `camera_reopen_policy_test`; Geraet: Kamera-Labor `devices`, `observe` | macOS: ein Auftrag je Geraet (seit Stufe 1b), am Geraet nicht geprueft. Windows: nicht gemessen |
 
-Nicht Teil des Vertrags: Bridge-Neustart oder Update. Dann endet alles, nichts kommt von selbst
-zurueck (Plan, "Ehrliche Grenzen").
+Bridge-Neustart oder Update: Alles im Helfer endet. Lief eine Kamera und hat der Bediener die
+Engine nicht gestoppt, stellt die Bridge die Sitzung bei ihrem Start wieder her (Format, Kamera,
+Keying, virtuelle Kamera; `MeetingSessionStore`, `restoreOnBoot`; ADR-0014 Stufe 8). Die Luecke
+dazwischen ist nicht Teil des Vertrags und wird nicht gezaehlt. Bildschirmfreigabe und Aufnahme
+kommen nicht von selbst zurueck.
 
 ## Messung am Geraet
 

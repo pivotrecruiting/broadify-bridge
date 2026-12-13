@@ -46,6 +46,17 @@ jest.mock("../session-log/session-log-service.js", () => ({
 jest.mock("../postpro/recording-upload-service.js", () => ({
   noteMeetingStatusForRecordingUpload: jest.fn(),
 }));
+// The session file belongs to a real bridge; these tests keep it in memory.
+jest.mock("./meeting-session-store.js", () => ({
+  ...jest.requireActual("./meeting-session-store.js"),
+  MeetingSessionStore: class {
+    async save(): Promise<void> {}
+    async clear(): Promise<void> {}
+    async load(): Promise<null> {
+      return null;
+    }
+  },
+}));
 jest.mock("../session-log/meeting-session-events.js", () => {
   const actual = jest.requireActual("../session-log/meeting-session-events.js");
   return {
