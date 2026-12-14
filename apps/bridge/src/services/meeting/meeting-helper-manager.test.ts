@@ -1695,6 +1695,37 @@ describe("meeting-helper-manager", () => {
       }
     });
 
+    it("publishes the status when the helper takes a camera open as a job", async () => {
+      jest.useFakeTimers();
+      try {
+        const manager = new MeetingHelperManager();
+        jest.spyOn(manager, "getFullStatus").mockResolvedValue({
+          manager: { state: "running" },
+          engine: null,
+          recording: null,
+          call: { active: false, call_id: null },
+          content_source: { video: null, browser: null },
+          camera_permission_status: null,
+        });
+        const client = (
+          manager as unknown as {
+            createHelperClient: (path: string) => { onCameraOpenPending: (() => void) | null };
+          }
+        ).createHelperClient("/tmp/x.sock");
+
+        client.onCameraOpenPending?.();
+        await jest.advanceTimersByTimeAsync(150);
+
+        const statusEvents = mockPublishBridgeEvent.mock.calls.filter(
+          ([event]) => event?.event === "meeting_status",
+        );
+        expect(statusEvents).toHaveLength(1);
+        expect(statusEvents[0]?.[0]?.data?.reason).toBe("camera_open_pending");
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it("stop publishes a meeting_status event", async () => {
       const manager = new MeetingHelperManager();
       await manager.stop();

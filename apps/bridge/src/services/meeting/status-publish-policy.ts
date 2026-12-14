@@ -64,6 +64,10 @@ const VOLATILE_COUNTER_KEYS: ReadonlySet<string> = new Set([
   // age of the newest frame): they move on every poll while a camera is open.
   "frames",
   "last_frame_age_ms",
+  // Ages of the camera opens the helper runs as jobs (engine.camera_opens):
+  // they move on every poll while a job is listed; its state does not.
+  "age_ms",
+  "run_ms",
   // The helper's recent event lines (engine.helper_events). The bridge acts
   // on them itself; a new line is no status change of its own.
   "helper_events",

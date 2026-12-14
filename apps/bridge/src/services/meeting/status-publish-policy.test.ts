@@ -501,6 +501,45 @@ describe("status-publish-policy with a running macOS camera (audit MGR-V6, CMD-V
     });
   });
 
+  // Camera opens the helper runs as jobs (engine.camera_opens, rule R9 of
+  // the camera cleanup plan): the ages of a listed job move on every poll.
+  const openJob = (poll: number, state: string) => ({
+    job: 3,
+    method: "camera.start",
+    state,
+    age_ms: 100 + poll * 2000,
+    run_ms: 80 + poll * 2000,
+    stable_key: "cam-b",
+    camera_index: 1,
+  });
+
+  it("projects a pending camera open whose ages moved as the same status", () => {
+    expect(projectStableStatus(pollStatus(1, { camera_opens: [openJob(1, "running")] }))).toBe(
+      projectStableStatus(pollStatus(2, { camera_opens: [openJob(2, "running")] })),
+    );
+    const projection = projectStableStatus(
+      pollStatus(1, { camera_opens: [openJob(1, "running")] }),
+    );
+    expect(projection).not.toContain("age_ms");
+    expect(projection).not.toContain("run_ms");
+    expect(projection).toContain("camera_opens");
+  });
+
+  it.each([
+    ["a camera open that begins", [], [openJob(2, "running")]],
+    ["a camera open that ends", [openJob(1, "running")], [{ ...openJob(2, "done"), result: { ok: true } }]],
+    ["a camera open that fails", [openJob(1, "running")], [{ ...openJob(2, "failed"), error: { code: "camera_start_failed", message: "x" } }]],
+  ])("publishes %s at once", (_name, before, after) => {
+    const decision = decideStatusPublish({
+      status: pollStatus(2, { camera_opens: after }),
+      force: false,
+      lastProjection: projectStableStatus(pollStatus(1, { camera_opens: before })),
+      lastPublishedAt: 10_000,
+      now: 12_000,
+    });
+    expect(decision).toMatchObject({ publish: true, reason: "projection_changed" });
+  });
+
   it("keeps the 6 s floor while only counters move", () => {
     // Pinned: the web app mirrors this value (MEETING_STATUS_PUBLISH_INTERVAL_MS
     // in lib/meeting/meeting-status-liveness.ts) and reads the state after

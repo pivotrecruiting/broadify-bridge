@@ -1724,7 +1724,7 @@ export class MeetingHelperManager {
       });
       this.watchHelperProcess(child, logger);
 
-      const client = new MeetingHelperClient(controlSocketPath);
+      const client = this.createHelperClient(controlSocketPath);
       if (!useLaunchServices) {
         await this.waitForReady();
         if (this.vcamRawBindFailed) {
@@ -2128,6 +2128,17 @@ export class MeetingHelperManager {
       this.publishCoalesceTimer = null;
     }
     this.pendingPublishReasons.clear();
+  }
+
+  /**
+   * The control client of a helper. A camera open the helper runs as a job
+   * shows in the status from its start (`engine.camera_opens`): the status is
+   * published then, not only when the open has ended.
+   */
+  private createHelperClient(controlSocketPath: string): MeetingHelperClient {
+    const client = new MeetingHelperClient(controlSocketPath);
+    client.onCameraOpenPending = () => this.requestStatusPublish("camera_open_pending");
+    return client;
   }
 
   requestStatusPublish(reason: string): void {

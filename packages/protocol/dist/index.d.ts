@@ -629,6 +629,51 @@ export type MeetingCapabilitiesT = {
      * where the commands go by list index as before.
      */
     camera_keys?: boolean;
+    /**
+     * Opening a camera blocks nothing (macOS for now): the helper runs
+     * `meeting_camera_start`, `meeting_camera_select` and
+     * `meeting_camera_open_set` as a job, and status reads, cuts to other open
+     * cameras, picture-in-picture and viewer offers are answered meanwhile.
+     * The commands themselves still answer at the end, with the same result
+     * and errors, so nothing changes for a sender that waits for them.
+     * - The status lists the opens that are pending and those that ended in
+     *   the last seconds: `engine.camera_opens[]` (`MeetingCameraOpenJobT`).
+     * - The last program choice wins: a cut made while a camera opens stays,
+     *   and that camera is then open as a standby.
+     * Absent on Windows and on older bridges, where a camera open is answered
+     * before anything else and `engine.camera_opens` is missing or empty.
+     */
+    camera_opens?: boolean;
+};
+/**
+ * One entry of `engine.camera_opens` (`capabilities.meeting.camera_opens`):
+ * a call that opens cameras, run as a job in the helper.
+ * - `queued`: waits for the opens asked for before it.
+ * - `running`: its cameras are opening.
+ * - `done`: ended; `result` is what the command answers with.
+ * - `failed`: ended; `error` is the error the command answers with.
+ * - `replaced`: a newer call for the same camera (`replaced_by`, its `job`)
+ *   took its place.
+ * The call names its cameras as it was sent: `stable_key` / `camera_index`
+ * for a start or a select, `camera_stable_keys` / `camera_indices` for a set.
+ */
+export type MeetingCameraOpenJobT = {
+    job: number;
+    method: "camera.start" | "camera.select" | "camera.open_set";
+    state: "queued" | "running" | "done" | "failed" | "replaced";
+    /** Milliseconds since the call was asked for, and since it began to open. */
+    age_ms: number;
+    run_ms?: number;
+    stable_key?: string;
+    camera_index?: number;
+    camera_stable_keys?: string[];
+    camera_indices?: number[];
+    replaced_by?: number;
+    result?: Record<string, unknown>;
+    error?: {
+        code: string;
+        message: string;
+    };
 };
 /**
  * Payload of `meeting_camera_program_select` and `meeting_camera_pip_set`.

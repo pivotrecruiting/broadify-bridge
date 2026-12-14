@@ -155,7 +155,7 @@ import {
   handleMeetingCommand,
   isMeetingCommand,
 } from "./meeting-command-handler.js";
-import { MeetingHelperRequestError } from "./meeting-helper-client.js";
+import { MeetingHelperClient, MeetingHelperRequestError } from "./meeting-helper-client.js";
 import { meetingContentSourceState } from "./meeting-content-source-state.js";
 import { MeetingMediaAssetNotFoundError } from "./meeting-media-errors.js";
 import { setBridgeContext } from "../bridge-context.js";
@@ -3232,6 +3232,231 @@ describe("meeting-command-handler", () => {
       });
 
       expect(result.success).toBe(true);
+    });
+  });
+
+  // Camera cleanup plan, rule R9: the helper answers a call that opens
+  // cameras at once and runs it as a job. The command still answers the web
+  // app at the end, with the result and the errors it had before. Here with
+  // the real helper client over a scripted helper.
+  describe("camera opens the helper answers at once", () => {
+    type AnswerT = Record<string, unknown> | Error;
+    let rpcSpy: jest.SpyInstance;
+    let rpcCalls: Array<[string, Record<string, unknown> | undefined]>;
+
+    const scriptHelper = (answers: Record<string, AnswerT[]>): void => {
+      const remaining = new Map(
+        Object.entries(answers).map(([method, list]) => [method, [...list]]),
+      );
+      rpcSpy.mockImplementation(async (method: unknown, params: unknown) => {
+        rpcCalls.push([method as string, params as Record<string, unknown> | undefined]);
+        const list = remaining.get(method as string);
+        if (!list || list.length === 0) {
+          throw new Error(`unscripted helper call ${method as string}`);
+        }
+        const answer = list.length > 1 ? list.shift() : list[0];
+        if (answer instanceof Error) {
+          throw answer;
+        }
+        return answer;
+      });
+    };
+    const pendingAnswer = { ok: true, open_pending: true, open_job: 1, state: "running" };
+    const runningJob = { job: 1, state: "running", age_ms: 0, run_ms: 0 };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      rpcCalls = [];
+      rpcSpy = jest.spyOn(
+        MeetingHelperClient.prototype as unknown as { rpc: () => unknown },
+        "rpc",
+      );
+      mockGetClient.mockReturnValue(new MeetingHelperClient("/tmp/x.sock"));
+      mockNoteCameraCall.mockClear();
+      mockRequestStatusPublish.mockClear();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+      rpcSpy.mockRestore();
+    });
+
+    it("meeting_camera_start resolves with the final result and records the device", async () => {
+      const result = {
+        ok: true,
+        camera_index: 1,
+        backend: "native",
+        reopened: true,
+        stable_key: "cam-b",
+      };
+      scriptHelper({
+        "camera.start": [pendingAnswer],
+        "camera.open.status": [runningJob, runningJob, { ...runningJob, state: "done", result }],
+      });
+
+      const command = handleMeetingCommand("meeting_camera_start", { camera_index: 1 });
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      await expect(command).resolves.toEqual({ success: true, data: result });
+      // The helper got the payload as it was sent, plus the request to
+      // answer at once.
+      expect(rpcCalls[0]).toEqual(["camera.start", { camera_index: 1, open_async: true }]);
+      expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraStart", {
+        camera_index: 1,
+        stable_key: "cam-b",
+      });
+      expect(mockRequestStatusPublish).toHaveBeenCalledWith("camera_start");
+    });
+
+    it("meeting_camera_open_set resolves with the final result and records set and program", async () => {
+      const result = {
+        ok: true,
+        program_index: 0,
+        open: [0, 1],
+        program_stable_key: "cam-a",
+        camera_stable_keys: ["cam-a", "cam-b"],
+      };
+      scriptHelper({
+        "camera.open_set": [pendingAnswer],
+        "camera.open.status": [runningJob, { ...runningJob, state: "done", result }],
+      });
+
+      const command = handleMeetingCommand("meeting_camera_open_set", {
+        camera_indices: [0, 1],
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      await expect(command).resolves.toEqual({ success: true, data: result });
+      expect(rpcCalls[0]).toEqual([
+        "camera.open_set",
+        { camera_indices: [0, 1], open_async: true },
+      ]);
+      expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraOpenSet", {
+        camera_indices: [0, 1],
+        camera_stable_keys: ["cam-a", "cam-b"],
+      });
+      expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraProgramSelect", {
+        camera_index: 0,
+        stable_key: "cam-a",
+      });
+      expect(mockRequestStatusPublish).toHaveBeenCalledWith("camera_open_set");
+    });
+
+    it("meeting_camera_select resolves with the final result", async () => {
+      const result = {
+        ok: true,
+        camera_index: 0,
+        selection_source: "native_helper",
+        opened: true,
+        switch_pending: true,
+        stable_key: "cam-b",
+      };
+      scriptHelper({
+        "camera.select": [pendingAnswer],
+        "camera.open.status": [{ ...runningJob, state: "done", result }],
+      });
+
+      const command = handleMeetingCommand("meeting_camera_select", { stable_key: "cam-b" });
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      await expect(command).resolves.toEqual({ success: true, data: result });
+    });
+
+    it.each([
+      [
+        "meeting_camera_start",
+        "camera.start",
+        "camera_start_failed",
+        "Synthetic camera cam-b failed to open at 1280x720.",
+      ],
+      [
+        "meeting_camera_start",
+        "camera.start",
+        "camera_permission_denied",
+        "Camera permission was not granted.",
+      ],
+      [
+        "meeting_camera_open_set",
+        "camera.open_set",
+        "camera_start_failed",
+        "No requested camera could be opened.",
+      ],
+      [
+        "meeting_camera_open_set",
+        "camera.open_set",
+        "camera_start_failed",
+        "The camera was stopped before it delivered a frame.",
+      ],
+      [
+        "meeting_camera_select",
+        "camera.select",
+        "camera_select_failed",
+        "Requested camera stable_key is not available.",
+      ],
+    ])("%s answers a failed job with its error (%s, %s)", async (command, rpcMethod, code, message) => {
+      scriptHelper({
+        [rpcMethod]: [pendingAnswer],
+        "camera.open.status": [
+          runningJob,
+          { ...runningJob, state: "failed", error: { code, message } },
+        ],
+      });
+
+      const answer = handleMeetingCommand(command, {
+        stable_key: "cam-b",
+        camera_indices: [0, 1],
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      await expect(answer).resolves.toEqual({ success: false, error: message, errorCode: code });
+      expect(mockNoteCameraCall).not.toHaveBeenCalled();
+      expect(mockRequestStatusPublish).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["meeting_camera_start", "camera.start", 20_000],
+      ["meeting_camera_open_set", "camera.open_set", 25_000],
+    ])("%s answers with the timeout error after its budget", async (command, rpcMethod, budgetMs) => {
+      scriptHelper({ [rpcMethod]: [pendingAnswer], "camera.open.status": [runningJob] });
+
+      let answered: unknown = null;
+      void handleMeetingCommand(command, { camera_index: 1, camera_indices: [1] }).then(
+        (result) => {
+          answered = result;
+        },
+      );
+      await jest.advanceTimersByTimeAsync(budgetMs - 500);
+      expect(answered).toBeNull();
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      expect(answered).toEqual({
+        success: false,
+        error: `Meeting helper request timed out after ${budgetMs}ms`,
+        errorCode: "timeout",
+      });
+    });
+
+    it("an older helper that answers at the end still works", async () => {
+      const result = { ok: true, camera_index: 1, backend: "native", reopened: true };
+      scriptHelper({ "camera.start": [result] });
+
+      await expect(
+        handleMeetingCommand("meeting_camera_start", { camera_index: 1 }),
+      ).resolves.toEqual({ success: true, data: result });
+      expect(rpcCalls).toHaveLength(1);
+
+      scriptHelper({
+        "camera.open_set": [
+          new MeetingHelperRequestError("camera_start_failed", "No cameras requested."),
+        ],
+      });
+      await expect(
+        handleMeetingCommand("meeting_camera_open_set", { camera_indices: [] }),
+      ).resolves.toEqual({
+        success: false,
+        error: "No cameras requested.",
+        errorCode: "camera_start_failed",
+      });
     });
   });
 
