@@ -157,7 +157,12 @@ describe("registerServerRoutes", () => {
       graphics_format_guard: true,
       engine_stop_guard: true,
       ...(process.platform === "darwin"
-        ? { camera_rotation: true, camera_set: "additive", camera_keys: true }
+        ? {
+            camera_rotation: true,
+            camera_set: "additive",
+            camera_keys: true,
+            camera_opens: true,
+          }
         : {}),
       ...(uhdHost ? { camera_uhd_portrait: { fps: [25, 30] } } : {}),
     });

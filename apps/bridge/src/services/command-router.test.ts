@@ -307,7 +307,12 @@ describe("command-router", () => {
             // Camera rotation and the additive camera set are macOS only;
             // the 4K portrait capture has the gate of the 4K program.
             ...(process.platform === "darwin"
-              ? { camera_rotation: true, camera_set: "additive", camera_keys: true }
+              ? {
+                  camera_rotation: true,
+                  camera_set: "additive",
+                  camera_keys: true,
+                  camera_opens: true,
+                }
               : {}),
             ...(uhdHost ? { camera_uhd_portrait: { fps: [25, 30] } } : {}),
           },
