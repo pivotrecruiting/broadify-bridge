@@ -473,10 +473,15 @@ Wichtige Bridge-Events:
 
 - `engine_status`: Engine-Snapshot inklusive Macro-Katalog und Runtime.
 - `engine_macro_execution`: Lifecycle-Update fuer `pending`, `running`, `waiting`, `completed`, `stopped`, `failed`.
-- `engine_error`: Engine-Fehler. Fehler des persistierten Startup-Restores
-  werden nur gesendet, wenn ein Studio-/Conference-Modus per `mode_activate`
-  aktiviert wurde; manuelle Connects immer.
+- `engine_error`: Engine-Fehler, auf den der Anwender reagieren muss: ein
+  fehlgeschlagener manueller Connect. Hintergrund-Versuche (Startup-Restore,
+  Wiederverbinden nach einem Abbruch) senden kein `engine_error`; sie bleiben
+  auf `engine_status` mit `status: connecting` und dem Grund in `error` /
+  `reconnect.lastError`.
 - `engine_status_snapshot`: Snapshot beim Resync nach `bridge_auth_ok`.
+- `connections_status`: die Verbindungsliste der Bridge (ADR-0014): je Verbindung Soll (`desired`), Ist (`phase`),
+  nächster Versuch und letzter Fehler. Immer die ganze Liste. Siehe [Connection list](./connection-list.md).
+- `connections_status_snapshot`: dieselbe Liste beim Resync nach `bridge_auth_ok`.
 - `meeting_status`: autoritativer Meeting-Live-Zustand; Envelope und Status-Form siehe [Meeting Status Contract](./meeting-status-contract.md).
 - `meeting_error`: Meeting-/Helper-Fehler mit stabilem Fehlercode.
 - `graphics_status`: Graphics-Live-Zustand inklusive `source` (`studio`, `meeting-back`, `meeting-front`).
@@ -515,8 +520,50 @@ sequenceDiagram
 ```
 
 ## Reconnect‑Strategie
-- Exponentieller Backoff (1s → 60s)
+- Abstand zwischen den Versuchen: 1 s, verdoppelnd bis 60 s, ohne Ende, mit ±20 % Streuung (`ReconnectScheduler`,
+  derselbe Baustein wie bei den Geraeteverbindungen). Die Streuung verhindert, dass nach einem Relay‑Deploy alle
+  Bridges im selben Moment zurueckkommen.
+- Der Abstand beginnt erst wieder beim kuerzesten, wenn eine Verbindung mindestens 30 s gehalten hat. Ein Relay, das
+  die Bridge direkt nach jedem Verbinden abweist (`bridge_auth_error`), wird so mit wachsendem Abstand versucht statt
+  im Sekundentakt.
+- Verbindungsaufbau mit Zeitgrenze (15 s, `BRIDGE_RELAY_WS_CONNECT_TIMEOUT_MS`): Ein Aufbau, der weder oeffnet noch
+  scheitert, wird aufgegeben und neu versucht. Ein Socket, der sein Ende spaet oder nie meldet, beruehrt die neue
+  Verbindung nicht.
+- Pause erkannt (Rechner hat geschlafen, Ereignisschleife stand): Feuert ein 5‑s‑Takt 15 s oder mehr zu spaet, prueft
+  die Bridge die Verbindung sofort statt erst beim naechsten Heartbeat (bis zu 45 s): Ping, 5 s Zeit fuer ein
+  Lebenszeichen, sonst Socket beenden und neu verbinden. Wartet sie gerade auf den naechsten Versuch, versucht sie es
+  sofort.
+- Netzwechsel erkannt (WLAN zu Kabel, anderes WLAN, Hotspot): Derselbe 5‑s‑Takt vergleicht die Netze des Rechners
+  (`os.networkInterfaces()`: alle routbaren Adressen samt Schnittstelle; Loopback und Link‑Local zaehlen nicht, sie
+  kommen und gehen ohne Netzwechsel). Aendert sich etwas, prueft die Bridge die Verbindung wie nach einer Pause.
+  Wartet sie auf den naechsten Versuch, versucht sie es sofort, ausser das letzte Netz ist gerade weggefallen.
+  Ein Netz, das dazukommt, kostet einen Ping; die bestehende Verbindung bleibt.
+- Heartbeat (15 s, zwei verpasste Antworten) und Leerlauf‑Waechter (90 s) erkennen tote Verbindungen im Betrieb.
 - Reconnect nur wenn nicht shutting down
+
+## Antworten ueber einen Abbruch hinweg
+Ein Befehl laeuft in der Bridge zu Ende, auch wenn die Verbindung zum Relay waehrenddessen abbricht. Seine Antwort
+(`command_result`, `operation_accepted`, `operation_result`) ging frueher verloren; Relay und Web‑App liefen in einen
+Zeitablauf, obwohl der Befehl gelaufen war, und ein verlorenes `operation_result` hielt die Sperre der Operation im
+Relay bis zu deren Zeitablauf. Die Bridge hebt solche Antworten jetzt auf (`RelayResultOutbox`):
+
+- Antwort liess sich nicht schreiben (keine Verbindung): Sie wartet auf die naechste Verbindung.
+- Antwort wurde geschrieben, danach kam vom Relay kein Lebenszeichen mehr, und die Verbindung endete: Sie steckt
+  moeglicherweise im Puffer eines toten Sockets und wird ebenfalls aufgehoben. Das gilt nur fuer `command_result` und
+  `operation_accepted`; eine zweite Kopie davon verwirft das Relay (Anfrage unbekannt, nur eine Protokollzeile). Ein
+  `operation_result` wuerde das Relay ein zweites Mal verkuenden, es wird deshalb nie auf Verdacht wiederholt.
+- Nach `bridge_auth_ok` der naechsten Verbindung gehen die aufgehobenen Antworten in ihrer Reihenfolge hinaus, vor den
+  Status‑Snapshots. Das Relay haelt eine offene Anfrage ueber einen Abbruch hinweg (Resume‑Fenster 30 s, hoechstens
+  bis zum Zeitbudget des Befehls) und nimmt die Antwort von der neu angemeldeten Bridge an. Kommt sie nach dem
+  Zeitablauf, verwirft das Relay sie und fordert die Web‑App zum Abgleich auf (`bridge_resync_required`,
+  `late_command_result`).
+- Schickt das Relay denselben Befehl auf der neuen Verbindung noch einmal (Replay), wird er wie bisher aus dem
+  Ergebnis‑Cache beantwortet; die Antwort geht dabei genau einmal hinaus.
+- Grenzen: hoechstens 100 Antworten, hoechstens 5 Minuten. Ein Relay ohne Bridge‑Auth (Rollout‑Rueckfall, kein
+  `bridge_auth_ok`) bekommt nichts nachgeliefert; das Verhalten ist dort wie zuvor.
+- Meldet sich die Bridge nach dem Abbruch an einer anderen Relay‑Maschine an, kennt diese die offene Anfrage nicht
+  und verwirft die Antwort. Der Nutzen besteht also dort, wo Anfrage und neue Verbindung auf derselben Maschine
+  liegen (Dev: immer).
 
 ## Security
 - Payloads sind untrusted → Zod-Validierung im `CommandRouter`

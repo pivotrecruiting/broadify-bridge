@@ -20,8 +20,15 @@ import {
 } from "./relay-bridge-identity.js";
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { networkInterfaces } from "node:os";
 import { getRuntimeAppVersion } from "./runtime-app-version.js";
 import { describeRelaySocketError } from "./relay-socket-error.js";
+import { ReconnectScheduler } from "./shared/backoff.js";
+import { RelayResultOutbox } from "./relay-result-outbox.js";
+import {
+  getNetworkFingerprint,
+  type NetworkInterfacesT,
+} from "./shared/network-fingerprint.js";
 
 const MAX_RELAY_MESSAGE_BYTES = 2 * 1024 * 1024;
 const RELAY_COMMAND_TTL_SECONDS = 30;
@@ -40,6 +47,33 @@ const RELAY_WS_HEARTBEAT_MAX_MISSES =
   Number(process.env.BRIDGE_RELAY_WS_HEARTBEAT_MAX_MISSES) || 2;
 const RELAY_WS_IDLE_TIMEOUT_MS =
   Number(process.env.BRIDGE_RELAY_WS_IDLE_TIMEOUT_MS) || 90000;
+// A connect that neither opens nor fails (a network that swallows packets)
+// would otherwise block every further attempt.
+const RELAY_WS_CONNECT_TIMEOUT_MS =
+  Number(process.env.BRIDGE_RELAY_WS_CONNECT_TIMEOUT_MS) || 15000;
+// Waits between connect attempts: 1 s doubling to 60 s, spread by jitter so
+// that all bridges do not come back in the same instant after a relay deploy.
+const RELAY_RECONNECT_BASE_MS = 1000;
+const RELAY_RECONNECT_MAX_MS = 60_000;
+const RELAY_RECONNECT_JITTER_RATIO = 0.2;
+// The waits start from the shortest again only after a link that held this
+// long. A relay that rejects the bridge right after every connect (an auth
+// error) is then tried with a growing wait instead of every second.
+const RELAY_STABLE_LINK_MS = 30_000;
+// The link watch looks every 5 s for the two things that kill a link without
+// the socket noticing: the process did not run (the computer slept, the event
+// loop stood still - a tick that fires 15 s or more late), and the machine
+// changed its network (Wi-Fi to cable, another Wi-Fi, a hotspot). The link is
+// then checked at once instead of at the next heartbeat (up to 45 s later).
+const RELAY_LINK_WATCH_INTERVAL_MS = 5000;
+const RELAY_PAUSE_GAP_MS = 15_000;
+const RELAY_LINK_PROBE_TIMEOUT_MS = 5000;
+// Answers to commands that the link could not carry wait for the next link
+// (see RelayResultOutbox). The relay keeps a command open for at most its
+// execution budget (the longest is about two minutes) and an operation until
+// its own timeout; after five minutes nobody waits any more.
+const RELAY_RESULT_OUTBOX_MAX_ENTRIES = 100;
+const RELAY_RESULT_OUTBOX_MAX_AGE_MS = 5 * 60_000;
 const RELAY_READ_ONLY_COMMAND_CONCURRENCY =
   Number(process.env.BRIDGE_RELAY_READ_ONLY_COMMAND_CONCURRENCY) || 4;
 // Backstop against unbounded pileups behind a stuck command; commands beyond
@@ -391,6 +425,11 @@ type RelayClientDepsT = {
   relayHeartbeatIntervalMs?: number;
   relayHeartbeatMaxMisses?: number;
   relayIdleTimeoutMs?: number;
+  relayConnectTimeoutMs?: number;
+  /** Jitter of the waits between connect attempts; fixed in tests. */
+  random?: () => number;
+  /** The machine's network interfaces (`os.networkInterfaces`). */
+  networkInterfacesFn?: () => NetworkInterfacesT;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
   setIntervalFn?: typeof setInterval;
@@ -399,6 +438,12 @@ type RelayClientDepsT = {
   commandDedupeMaxEntries?: number;
   readOnlyCommandConcurrency?: number;
 };
+
+/** What the bridge answers a relay command with. */
+type RelayAnswerMessageT =
+  | CommandResultMessage
+  | OperationAcceptedMessage
+  | OperationResultMessage;
 
 type CommandResultCacheEntry = {
   expiresAt: number;
@@ -555,7 +600,6 @@ export class RelayClient {
     string,
     ActiveOperationEntry
   >();
-  private reconnectAttempts = 0;
   private readonly pendingCiRequests = new Map<
     string,
     {
@@ -565,9 +609,24 @@ export class RelayClient {
       timer: NodeJS.Timeout;
     }
   >();
-  private reconnectDelay = 1000; // Start with 1 second
-  private maxReconnectDelay = 60000; // Max 60 seconds
-  private reconnectTimer: NodeJS.Timeout | null = null;
+  private readonly reconnectScheduler: ReconnectScheduler;
+  private readonly resultOutbox = new RelayResultOutbox<RelayAnswerMessageT>({
+    maxEntries: RELAY_RESULT_OUTBOX_MAX_ENTRIES,
+    maxAgeMs: RELAY_RESULT_OUTBOX_MAX_AGE_MS,
+    // The relay drops a second `command_result` or `operation_accepted` (it
+    // knows the request no more), but announces an `operation_result` again.
+    isSafeToRepeat: (message) => message.type !== "operation_result",
+  });
+  private connectTimer: NodeJS.Timeout | null = null;
+  /** When the current link opened; null while there is none. */
+  private linkOpenedAt: number | null = null;
+  private linkWatchTimer: NodeJS.Timeout | null = null;
+  private lastLinkWatchTickAt = 0;
+  /** The networks the machine was on at the last tick; null when unknown. */
+  private lastNetworkFingerprint: string | null = null;
+  private linkProbeTimer: NodeJS.Timeout | null = null;
+  /** Counts everything received from the relay; a probe compares against it. */
+  private relayActivitySeq = 0;
   private relayHeartbeatTimer: NodeJS.Timeout | null = null;
   private relayLivenessTimer: NodeJS.Timeout | null = null;
   private relayKeepaliveTimer: NodeJS.Timeout | null = null;
@@ -608,6 +667,15 @@ export class RelayClient {
     this.bridgeName = bridgeName;
     this.relaySessionId = randomUUID();
     this.deps = deps;
+    this.reconnectScheduler = new ReconnectScheduler({
+      baseMs: RELAY_RECONNECT_BASE_MS,
+      maxMs: RELAY_RECONNECT_MAX_MS,
+      jitterRatio: RELAY_RECONNECT_JITTER_RATIO,
+      // Only what was given: an undefined entry would replace the default.
+      ...(deps.setTimeoutFn ? { setTimeoutFn: deps.setTimeoutFn } : {}),
+      ...(deps.clearTimeoutFn ? { clearTimeoutFn: deps.clearTimeoutFn } : {}),
+      ...(deps.random ? { random: deps.random } : {}),
+    });
     this.logger = logger || {
       info: (msg: string) => console.log(`[RelayClient] ${msg}`),
       error: (msg: string) => console.error(`[RelayClient] ${msg}`),
@@ -709,6 +777,8 @@ export class RelayClient {
   private markRelayActivity(source: string): void {
     this.lastSeen = (this.deps.now ?? (() => new Date()))();
     this.relayMissedHeartbeats = 0;
+    this.relayActivitySeq += 1;
+    this.resultOutbox.relayAnswered();
     this.resetRelayLivenessWatchdog();
     this.logger.debug?.(`[RelayClient] Relay activity: ${source}`);
   }
@@ -1095,7 +1165,7 @@ export class RelayClient {
           code: result.errorCode,
           invalidates: policy.invalidates,
         };
-        this.send(message);
+        this.deliverAnswer(message);
       })
       .catch((error: unknown) => {
         const errorMessage =
@@ -1110,7 +1180,7 @@ export class RelayClient {
           error: errorMessage,
           invalidates: policy.invalidates,
         };
-        this.send(message);
+        this.deliverAnswer(message);
       })
       .finally(() => {
         const current = this.activeOperationsByConcurrencyKey.get(
@@ -1149,6 +1219,8 @@ export class RelayClient {
     }> = [
       { command: "get_status", event: "bridge_status_snapshot" },
       { command: "engine_get_status", event: "engine_status_snapshot" },
+      // The connection list (ADR-0014): what should be connected and what is.
+      { command: "connections_get", event: "connections_status_snapshot" },
       { command: "list_outputs", event: "outputs_snapshot" },
       { command: "graphics_list", event: "graphics_snapshot" },
       // The studio graphics_list only covers the studio plane. The meeting
@@ -1336,15 +1408,21 @@ export class RelayClient {
     try {
       this.logger.info(`Connecting to relay at ${this.relayUrl}...`);
 
-      this.ws = (this.deps.createWebSocket ?? ((url) => new WebSocket(url)))(
+      const ws = (this.deps.createWebSocket ?? ((url) => new WebSocket(url)))(
         this.relayUrl,
       );
+      this.ws = ws;
+      this.startLinkWatch();
+      this.armConnectTimeout(ws);
 
-      this.ws.on("open", () => {
+      ws.on("open", () => {
+        if (this.ws !== ws) {
+          return;
+        }
         this.logger.info("Connected to relay server");
         this.isConnecting = false;
-        this.reconnectAttempts = 0;
-        this.reconnectDelay = 1000;
+        this.clearConnectTimer();
+        this.linkOpenedAt = Date.now();
         this.markRelayActivity("open");
         this.startRelayHeartbeat();
 
@@ -1352,20 +1430,24 @@ export class RelayClient {
         this.sendHello();
       });
 
-      this.ws.on("message", (data: WebSocket.Data) => {
+      ws.on("message", (data: WebSocket.Data) => {
         this.markRelayActivity("message");
         this.handleMessage(data);
       });
 
-      this.ws.on("ping", () => {
+      ws.on("ping", () => {
         this.markRelayActivity("ping");
       });
 
-      this.ws.on("pong", () => {
+      ws.on("pong", () => {
         this.markRelayActivity("pong");
       });
 
-      this.ws.on("close", (code?: number, reason?: Buffer | string) => {
+      ws.on("close", (code?: number, reason?: Buffer | string) => {
+        if (this.ws !== ws) {
+          // An older socket reports its end late: the current link is not its.
+          return;
+        }
         const closeReason =
           typeof reason === "string"
             ? reason
@@ -1379,20 +1461,14 @@ export class RelayClient {
         } else {
           this.logger.warn("Disconnected from relay server");
         }
-        this.clearRelayHeartbeat();
-        this.clearRelayLivenessWatchdog();
-        this.rejectPendingCiRequests("Relay disconnected");
-        this.ws = null;
-        this.isConnecting = false;
-        this.lastSeen = null;
-
-        // Attempt reconnect if not shutting down
-        if (!this.isShuttingDown) {
-          this.scheduleReconnect();
-        }
+        this.handleSocketClosed(ws);
       });
 
-      this.ws.on("error", (error: Error) => {
+      ws.on("error", (error: Error) => {
+        if (this.ws !== ws) {
+          // A socket that was given up (connect timeout) reports its abort.
+          return;
+        }
         this.logger.error(`WebSocket error: ${describeRelaySocketError(error)}`);
         this.clearRelayHeartbeat();
         this.clearRelayLivenessWatchdog();
@@ -1478,6 +1554,7 @@ export class RelayClient {
       } else if (message.type === "bridge_auth_ok") {
         this.logger.info("Relay bridge auth successful");
         this.startRelayKeepalive();
+        this.redeliverHeldAnswers();
         void this.publishResyncSnapshots("bridge_auth_ok");
       } else if (message.type === "bridge_auth_error") {
         this.logger.warn(`Relay bridge auth failed: ${message.error}`);
@@ -1616,10 +1693,12 @@ export class RelayClient {
         bridgeId: this.bridgeId,
         sequence,
       });
-      this.send(cachedResult.result);
-      this.logger.debug?.(
-        `Replayed cached command_result for duplicate requestId: ${message.requestId}`,
-      );
+      if (this.resultOutbox.claimForReplay(cachedResult.result)) {
+        this.deliverAnswer(cachedResult.result);
+        this.logger.debug?.(
+          `Replayed cached command_result for duplicate requestId: ${message.requestId}`,
+        );
+      }
       return;
     }
 
@@ -1638,7 +1717,7 @@ export class RelayClient {
         bridgeId: this.bridgeId,
         sequence,
       });
-      this.send(await inFlight.resultPromise);
+      this.deliverAnswer(await inFlight.resultPromise);
       return;
     }
 
@@ -1666,24 +1745,57 @@ export class RelayClient {
       sequence,
     };
     this.send(receivedMessage);
-    this.send(await resultPromise);
+    this.deliverAnswer(await resultPromise);
+  }
+
+  /**
+   * Write the answer to a command. The command ran whether or not the link
+   * holds, so an answer that cannot be written waits for the next link.
+   */
+  private deliverAnswer(message: RelayAnswerMessageT): void {
+    if (this.send(message)) {
+      this.resultOutbox.written(message);
+      return;
+    }
+    this.resultOutbox.hold(message);
+    this.logger.info(
+      `[RelayClient] Keeping ${message.type} for the next relay link (requestId: ${message.requestId})`,
+    );
+  }
+
+  /** The relay accepted the bridge on a new link: hand in what the last one could not carry. */
+  private redeliverHeldAnswers(): void {
+    const held = this.resultOutbox.takeAll();
+    if (held.length === 0) {
+      return;
+    }
+    this.logger.info(
+      `[RelayClient] Delivering ${held.length} answer(s) the last relay link could not carry`,
+    );
+    for (const message of held) {
+      this.deliverAnswer(message);
+    }
   }
 
   /**
    * Send message to relay
+   *
+   * @returns Whether the message was written into an open link.
    */
-  private send(message: unknown): void {
+  private send(message: unknown): boolean {
     if (!this.isConnected() || !this.ws) {
       this.logger.warn("Cannot send message: not connected to relay");
-      return;
+      return false;
     }
 
     try {
       this.ws.send(JSON.stringify(message));
+      return true;
     } catch (error: unknown) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       this.logger.error(`Error sending message: ${errorMessage}`);
+      return false;
     }
   }
 
@@ -1711,35 +1823,228 @@ export class RelayClient {
   }
 
   /**
-   * Schedule reconnect with exponential backoff
+   * The current socket is gone: release what belonged to the link and try
+   * again. Called for its `close`, and directly where a socket may not
+   * report its end.
    */
-  private scheduleReconnect(): void {
-    const clearTimeoutFn = this.deps.clearTimeoutFn ?? clearTimeout;
-    const setTimeoutFn = this.deps.setTimeoutFn ?? setTimeout;
-    if (this.reconnectTimer) {
-      clearTimeoutFn(this.reconnectTimer);
+  private handleSocketClosed(ws: RelaySocketLikeT): void {
+    if (this.ws !== ws) {
+      return;
+    }
+    this.clearConnectTimer();
+    this.clearLinkProbe();
+    this.clearRelayHeartbeat();
+    this.clearRelayLivenessWatchdog();
+    this.rejectPendingCiRequests("Relay disconnected");
+    this.resultOutbox.linkLost();
+    this.ws = null;
+    this.isConnecting = false;
+    this.lastSeen = null;
+
+    const openedAt = this.linkOpenedAt;
+    this.linkOpenedAt = null;
+    if (openedAt !== null && Date.now() - openedAt >= RELAY_STABLE_LINK_MS) {
+      // The link held: the next attempt comes after the shortest wait.
+      this.reconnectScheduler.reset();
     }
 
+    if (!this.isShuttingDown) {
+      this.scheduleReconnect();
+    }
+  }
+
+  /**
+   * Schedule the next connect attempt: 1 s doubling to 60 s with jitter,
+   * without an end. The waits grow until a link held for a while.
+   */
+  private scheduleReconnect(): void {
     if (this.isShuttingDown) {
+      this.reconnectScheduler.cancel();
       return;
     }
 
-    this.reconnectAttempts++;
-
-    // Exponential backoff: 1s, 2s, 4s, 8s, ... up to 60s
-    const delay = Math.min(
-      this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1),
-      this.maxReconnectDelay,
-    );
-
+    this.reconnectScheduler.schedule(() => {
+      void this.connect();
+    });
+    const nextRetryAt = this.reconnectScheduler.getNextRetryAt();
     this.logger.debug?.(
-      `Scheduling reconnect attempt ${this.reconnectAttempts} in ${delay}ms`,
+      `Scheduling reconnect attempt ${this.reconnectScheduler.attempt} in ${
+        nextRetryAt === null ? "?" : Math.max(0, nextRetryAt - Date.now())
+      }ms`,
     );
+  }
 
-    this.reconnectTimer = setTimeoutFn(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, delay);
+  /** Give up a connect that neither opens nor fails. */
+  private armConnectTimeout(ws: RelaySocketLikeT): void {
+    this.clearConnectTimer();
+    const connectTimeoutMs =
+      this.deps.relayConnectTimeoutMs ?? RELAY_WS_CONNECT_TIMEOUT_MS;
+    const setTimeoutFn = this.deps.setTimeoutFn ?? setTimeout;
+    this.connectTimer = setTimeoutFn(() => {
+      this.connectTimer = null;
+      if (this.ws !== ws || ws.readyState === WebSocket.OPEN) {
+        return;
+      }
+      this.logger.warn(
+        `Relay did not accept the connection within ${connectTimeoutMs}ms, terminating socket`
+      );
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate errors; the socket is given up either way.
+      }
+      // A socket that never opened may not report its end.
+      this.handleSocketClosed(ws);
+    }, connectTimeoutMs);
+    this.connectTimer.unref?.();
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer) {
+      (this.deps.clearTimeoutFn ?? clearTimeout)(this.connectTimer);
+      this.connectTimer = null;
+    }
+  }
+
+  /**
+   * Notice what ends a link without the socket noticing: the process did not
+   * run for a while (the computer slept), or the machine changed its network.
+   * The socket still looks open here until the heartbeat misses twice.
+   */
+  private startLinkWatch(): void {
+    if (this.linkWatchTimer) {
+      return;
+    }
+    const setIntervalFn = this.deps.setIntervalFn ?? setInterval;
+    this.lastLinkWatchTickAt = Date.now();
+    this.lastNetworkFingerprint = this.readNetworkFingerprint();
+    this.linkWatchTimer = setIntervalFn(() => {
+      const now = Date.now();
+      const gapMs = now - this.lastLinkWatchTickAt;
+      this.lastLinkWatchTickAt = now;
+
+      const fingerprint = this.readNetworkFingerprint();
+      const networkChanged =
+        fingerprint !== null &&
+        this.lastNetworkFingerprint !== null &&
+        fingerprint !== this.lastNetworkFingerprint;
+      if (fingerprint !== null) {
+        this.lastNetworkFingerprint = fingerprint;
+      }
+
+      if (gapMs >= RELAY_PAUSE_GAP_MS) {
+        this.handlePause(gapMs);
+      } else if (networkChanged) {
+        this.handleNetworkChange(fingerprint !== "");
+      }
+    }, RELAY_LINK_WATCH_INTERVAL_MS);
+    this.linkWatchTimer.unref?.();
+  }
+
+  /** The networks the machine is on; null when the system cannot tell. */
+  private readNetworkFingerprint(): string | null {
+    try {
+      return getNetworkFingerprint(
+        (this.deps.networkInterfacesFn ?? networkInterfaces)(),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  private stopLinkWatch(): void {
+    if (this.linkWatchTimer) {
+      (this.deps.clearIntervalFn ?? clearInterval)(this.linkWatchTimer);
+      this.linkWatchTimer = null;
+    }
+    this.clearLinkProbe();
+  }
+
+  private handlePause(gapMs: number): void {
+    if (this.isShuttingDown) {
+      return;
+    }
+    this.logger.info(
+      `[RelayClient] The process did not run for ${Math.round(gapMs / 1000)} s (sleep?): checking the relay link`
+    );
+    this.checkRelayLinkNow(true);
+  }
+
+  /**
+   * @param hasNetwork False when the last network went away: there is no way
+   *   to the relay then, and a waiting bridge keeps its wait.
+   */
+  private handleNetworkChange(hasNetwork: boolean): void {
+    if (this.isShuttingDown) {
+      return;
+    }
+    this.logger.info("[RelayClient] The network changed: checking the relay link");
+    this.checkRelayLinkNow(hasNetwork);
+  }
+
+  /**
+   * Something happened that may have ended the link unnoticed: probe an open
+   * link, and let a bridge that waits for its next attempt try at once.
+   */
+  private checkRelayLinkNow(tryAtOnce: boolean): void {
+    const ws = this.ws;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      this.probeRelayLink(ws);
+      return;
+    }
+    if (ws) {
+      // A connect is under way; its timeout watches it.
+      return;
+    }
+    if (tryAtOnce && this.reconnectScheduler.isArmed()) {
+      // The network is probably back: do not wait out a long wait.
+      this.reconnectScheduler.reset();
+      void this.connect();
+    }
+  }
+
+  /** Ask the relay for a sign of life now and end the link when none comes. */
+  private probeRelayLink(ws: RelaySocketLikeT): void {
+    if (!ws.ping || this.linkProbeTimer) {
+      return;
+    }
+    const activityAtProbe = this.relayActivitySeq;
+    try {
+      ws.ping();
+    } catch {
+      // A socket that cannot send is found dead below.
+    }
+    const setTimeoutFn = this.deps.setTimeoutFn ?? setTimeout;
+    this.linkProbeTimer = setTimeoutFn(() => {
+      this.linkProbeTimer = null;
+      // After a stall this timer can be due before answers that already
+      // arrived were read: let the socket be read first.
+      setImmediate(() => {
+        if (
+          this.ws !== ws ||
+          ws.readyState !== WebSocket.OPEN ||
+          this.relayActivitySeq !== activityAtProbe
+        ) {
+          return;
+        }
+        this.logger.warn(
+          "Relay did not answer the link check, terminating socket"
+        );
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore terminate errors; close handler will drive reconnect.
+        }
+      });
+    }, RELAY_LINK_PROBE_TIMEOUT_MS);
+    this.linkProbeTimer.unref?.();
+  }
+
+  private clearLinkProbe(): void {
+    if (this.linkProbeTimer) {
+      (this.deps.clearTimeoutFn ?? clearTimeout)(this.linkProbeTimer);
+      this.linkProbeTimer = null;
+    }
   }
 
   /**
@@ -1749,16 +2054,16 @@ export class RelayClient {
     this.isShuttingDown = true;
     this.clearRelayHeartbeat();
     this.clearRelayLivenessWatchdog();
+    this.stopLinkWatch();
+    this.clearConnectTimer();
+    this.reconnectScheduler.cancel();
 
-    const clearTimeoutFn = this.deps.clearTimeoutFn ?? clearTimeout;
-    if (this.reconnectTimer) {
-      clearTimeoutFn(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    const ws = this.ws;
+    if (ws) {
+      ws.close();
+      // The socket reports its end later (or already did): release the link
+      // now, so nothing of it is left waiting.
+      this.handleSocketClosed(ws);
     }
 
     this.logger.info("Disconnected from relay");

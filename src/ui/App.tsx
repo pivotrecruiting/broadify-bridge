@@ -7,6 +7,7 @@ import { Header } from "./components/Header";
 import { LogsDialog } from "./components/LogsDialog";
 import { NetworkSection } from "./components/NetworkSection";
 import { BridgeControlButton } from "./components/BridgeControlButton";
+import { LaunchAtLoginToggle } from "./components/LaunchAtLoginToggle";
 import { BridgeIdentitySection } from "./components/BridgeIdentitySection";
 import { UpdaterDialog } from "./components/UpdaterDialog";
 import {
@@ -317,6 +318,7 @@ function App() {
             onStop={handleStopServer}
             disabled={isStartDisabled()}
           />
+          <LaunchAtLoginToggle />
         </div>
       </div>
       <LogsDialog isOpen={showLogs} onClose={() => setShowLogs(false)} />

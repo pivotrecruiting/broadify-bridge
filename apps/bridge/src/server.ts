@@ -18,6 +18,7 @@ import { initializeModules } from "./modules/index.js";
 import { RelayClient } from "./services/relay-client.js";
 import { deviceCache } from "./services/device-cache.js";
 import { engineAdapter } from "./services/engine-adapter.js";
+import { connectionRegistry } from "./services/connections/bridge-connections.js";
 import {
   resolveUserDataDir,
   setBridgeContext,
@@ -251,6 +252,36 @@ export async function startServer(
     await server.listen({ host: config.host, port: config.port });
     // Live program: restore a persisted source (helper starts lazily, gate permitting).
     void pgmHelperManager.restoreOnBoot();
+    // The bridge owns its connections (ADR-0014): the engine the operator
+    // left connected is restored here, without a web app. The restore is
+    // quiet: its attempts change the connection state and publish no error.
+    // An engine the operator disconnected is not restored.
+    engineAdapter.startPersistedAutoConnect();
+    // The same for the Studio graphics output. With its device connected it
+    // is applied now; without it nothing is attempted and nothing published
+    // until the device appears, so a bridge whose operator is in a meeting
+    // stays quiet.
+    void graphicsManager.restoreOutputOnStart().catch((error: unknown) => {
+      server.log.warn(
+        `[Server] Restoring the graphics output failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
+    // The meeting camera: a session that had a camera on air when the bridge
+    // last ended comes back, also without a web app (decision 2026-12-12). A
+    // session the operator stopped left nothing to restore.
+    void meetingHelperManager.restoreOnBoot().catch((error: unknown) => {
+      server.log.warn(
+        `[Server] Restoring the meeting session failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
+    // Bring what the connections keep on disk into memory once, so the
+    // connection list in `get_status` shows the target of a connection that
+    // is off from the first poll on.
+    void connectionRegistry.loadStatus();
     server.log.info(
       `Bridge server listening on http://${config.host}:${config.port}`
     );
@@ -263,11 +294,6 @@ export async function startServer(
       await relayClient.connect();
     }
 
-    // No Studio restore here: the persisted engine auto-connect and the
-    // persisted graphics output are applied by `mode_activate` once the web
-    // app reports a Studio/Conference mode (docs/bridge/features/mode-activation.md).
-    // Restoring at startup hit an unreachable ATEM and a missing display while
-    // the operator was in a meeting, and every failure became a toast.
   } catch (err: unknown) {
     // Check for port already in use
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -348,7 +374,7 @@ export async function startServer(
       // Stop the Stream Deck USB hot-plug watch.
       stopCommandRouter();
 
-      await withTimeout("engine disconnect", engineAdapter.disconnect(), 7000);
+      await withTimeout("engine disconnect", engineAdapter.disconnect("shutdown"), 7000);
 
       // Disconnect relay client
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

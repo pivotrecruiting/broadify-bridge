@@ -80,9 +80,28 @@ für Windows ADR-0009.
   (Studio/Postproduction → Mischer-PGM, Meeting → Meeting-Programm) und startet die Session beim
   Moduswechsel einmal neu. Windows: ohne den Build-Schalter `BROADIFY_PGM_WINDOWS=1` `program_stream_unavailable`;
   mit ihm derselbe Worker mit NV12-Konverter (`pgm-live-preview-windows.md`, „Meeting-Programm (D8)“).
-- Quelle: `<userData>/pgm/pgm-source.json` wird beim Wählen/Entfernen geschrieben und beim Bridge-Start wieder
-  gewählt (`restoreOnBoot`). Der Store entsteht erst beim ersten Zugriff, weil der Manager-Singleton vor dem
-  Bridge-Kontext (userDataDir) importiert wird.
+- Quelle: `<userData>/pgm/pgm-source.json` wird beim Wählen/Entfernen geschrieben. Der Store entsteht erst beim
+  ersten Zugriff, weil der Manager-Singleton vor dem Bridge-Kontext (userDataDir) importiert wird.
+- Die gewählte Quelle ist eine Verbindung, die die Bridge hält (ADR-0014, `ConnectionSupervisor`; Eintrag
+  `program_source` der Verbindungsliste, `program-source-connection.ts`):
+  - Gewünscht ist sie ab dem Wählen durch den Anwender, bis er sie entfernt. Beim Bridge-Start wählt die Bridge
+    die gespeicherte Quelle selbst (`restoreOnBoot`) und versucht es ohne Ende weiter (1 s, verdoppelnd bis 30 s),
+    wenn der Helper nicht startet oder die Quelle fehlt.
+  - Stürzt der Helper ab, startet die Bridge ihn neu und wählt die Quelle erneut, ohne Ende. Stürzt er direkt nach
+    jedem Start wieder ab, wächst der Abstand (erst nach 30 s Laufzeit beginnt er wieder beim kürzesten). Ohne
+    gewählte Quelle wird der Helper nicht neu gestartet; er startet bei Bedarf.
+  - Quelle abgezogen: Meldet der Helper `pgm_inputs_changed`, prüft die Bridge 1,5 s später (die Zeit fasst
+    mehrere Meldungen zusammen und lässt die Geräte zur Ruhe kommen). Eine verbundene Quelle ohne Bild (sie ist
+    nicht die laufende, oder sie läuft mit `no_signal`) gilt dann als verloren. Solange ihr Gerät nicht gelistet
+    und verfügbar ist, wird nichts gewählt (die Verbindung wartet); sobald es wieder da ist, wählt die Bridge
+    sie erneut, auf die nächste Meldung hin oder spätestens beim nächsten Nachsehen. Schlägt das Wählen fehl
+    (Gerät belegt), versucht sie es von selbst weiter.
+  - Eine Quelle, die Bild liefert oder gerade erst gewählt wurde und noch kein Signal gemeldet hat, bleibt
+    unberührt. Ebenso eine gewählte Quelle ohne Bild, solange nichts an- oder abgesteckt wurde (Capture-Box ohne
+    Eingangssignal): Das ist ein Zustand der Quelle, keine verlorene Verbindung.
+  - Die eigenen Versuche der Bridge sind still: Sie ändern Status und Verbindungszustand und erzeugen kein
+    `pgm_error`. Ein Helper, der nicht startet, steht einmal im Status, nicht bei jedem Versuch. `pgm_error`
+    bleibt dem vorbehalten, was der Anwender selbst ausgelöst hat.
 - Web: Das schwebende Fenster (`components/live-program/live-program-dock.tsx`, im App-Layout) ist der einzige
   Viewer: standardmäßig sichtbar, sobald der Nutzer das Live-Programm sehen darf und eine Bridge konfiguriert ist,
   per Navbar-Knopf ein-/ausblendbar, frei verschiebbar, Position je Browser gemerkt; Bridge-Probleme erscheinen als

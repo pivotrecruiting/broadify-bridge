@@ -1,7 +1,13 @@
 import { applyHelperEvent, idlePgmStatus, isDeadViewerState, PgmHelperManager } from "./pgm-helper-manager.js";
 
+const bridgeContext: {
+  userDataDir: string;
+  logger: Record<string, () => void>;
+  publishBridgeEvent: ((payload: { event: string; data: Record<string, unknown> }) => void) | undefined;
+} = { userDataDir: "/tmp/broadify-pgm-test", logger: { info() {}, warn() {}, error() {}, debug() {} }, publishBridgeEvent: undefined };
+
 jest.mock("../bridge-context.js", () => ({
-  getBridgeContext: () => ({ userDataDir: "/tmp/broadify-pgm-test", logger: { info() {}, warn() {}, error() {}, debug() {} }, publishBridgeEvent: undefined }),
+  getBridgeContext: () => bridgeContext,
 }));
 
 describe("applyHelperEvent", () => {
@@ -143,6 +149,426 @@ describe("viewer session cleanup", () => {
     await manager.offer(offer("b"));
     await expect(manager.reconcileSessions()).resolves.toEqual(["a"]);
     expect(manager.getStatus().viewers).toBe(1);
+  });
+});
+
+describe("the program source is a connection the bridge keeps (ADR-0014)", () => {
+  const env = { BRIDGE_PGM_PREVIEW: "1" } as NodeJS.ProcessEnv;
+  const wanted = { kind: "uvc", stable_key: "cam-1", display_name: "Camera" } as const;
+  const descriptor = (stableKey: string, available = true) => ({
+    id: `uvc:${stableKey}`,
+    kind: "uvc",
+    display_name: "Camera",
+    device_id: stableKey,
+    stable_key: stableKey,
+    available,
+    in_use: false,
+  });
+  const signal = (noSignal: boolean) => ({
+    width: 1920,
+    height: 1080,
+    fps_num: 50,
+    fps_den: 1,
+    scan: "progressive",
+    pixel_format: "nv12",
+    no_signal: noSignal,
+  });
+  const selected = { ...idlePgmStatus(true), state: "streaming", input: descriptor("cam-1"), signal: signal(false) };
+
+  type InternalsT = {
+    handleHelperLine: (line: string) => void;
+    handleProcessExit: () => void;
+    startInternal: (mode: string) => Promise<void>;
+  };
+
+  /**
+   * A manager whose helper is a fake client. `helperUp` pretends the helper
+   * runs; a start of the helper (after a crash, at the bridge start) is
+   * answered by `start`, which the tests set.
+   */
+  async function createManager(options: { helperUp?: boolean; saved?: boolean; listed?: Array<ReturnType<typeof descriptor>> } = {}) {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "pgm-connection-"));
+    const state = { listed: options.listed ?? [descriptor("cam-1")] };
+    const client = {
+      inputsList: jest.fn(async () => ({ inputs: state.listed, camera_permission: "granted" })),
+      sourceSelect: jest.fn(async () => selected as never),
+      sourceClear: jest.fn(async () => idlePgmStatus(true)),
+      shutdown: jest.fn(async () => undefined),
+    };
+    const manager = new PgmHelperManager({ env, platform: "darwin", userDataDir: () => dir, createClient: () => client as never, random: () => 0.5 });
+    const internals = manager as unknown as InternalsT & Record<string, unknown>;
+    const helperUp = () => Object.assign(internals, { client, state: "running" });
+    if (options.helperUp ?? true) {
+      helperUp();
+    }
+    if (options.saved ?? true) {
+      Object.assign(internals, { sourceLoaded: true, source: { version: 1, input: { ...wanted }, profile: "lan" } });
+    }
+    // The spawn path is covered by the native and the Windows tests.
+    const start = jest.fn(async (_mode: string): Promise<void> => {
+      helperUp();
+    });
+    internals.startInternal = start;
+    const emit = (event: Record<string, unknown>) => internals.handleHelperLine(JSON.stringify(event));
+    const crash = () => internals.handleProcessExit();
+    const connection = () => manager.getSourceConnectionSnapshot();
+    return { manager, client, state, start, emit, crash, connection };
+  }
+
+  const publishedEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    publishedEvents.length = 0;
+    bridgeContext.publishBridgeEvent = (payload: { event: string; data: Record<string, unknown> }) => {
+      publishedEvents.push(payload);
+    };
+  });
+
+  afterEach(() => {
+    bridgeContext.publishBridgeEvent = undefined;
+    jest.useRealTimers();
+  });
+
+  const errorEvents = () => publishedEvents.filter((entry) => entry.event === "pgm_error");
+
+  describe("a source the operator selected", () => {
+    it("is desired and connected from then on", async () => {
+      const { manager, connection } = await createManager({ saved: false });
+      expect(connection()).toMatchObject({ desired: false, phase: "off", config: null });
+
+      await manager.selectSource("uvc:cam-1", "lan");
+
+      expect(connection()).toMatchObject({
+        desired: true,
+        phase: "connected",
+        config: { input: { kind: "uvc", stable_key: "cam-1", display_name: "Camera" }, profile: "lan" },
+      });
+    });
+
+    it("is not desired any more once the operator cleared it", async () => {
+      const { manager, client, emit, connection } = await createManager();
+      await manager.selectSource("uvc:cam-1", "lan");
+
+      await manager.clearSource();
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(connection()).toMatchObject({ desired: false, phase: "off", config: null });
+      expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+    });
+
+    it("tells its listeners every change, and no longer after they unsubscribed", async () => {
+      const { manager } = await createManager({ saved: false });
+      const listener = jest.fn();
+      const unsubscribe = manager.onSourceConnectionChange(listener);
+
+      await manager.selectSource("uvc:cam-1", "lan");
+      expect(listener).toHaveBeenCalled();
+
+      unsubscribe();
+      listener.mockClear();
+      await manager.clearSource();
+      expect(listener).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a source that is unplugged and comes back", () => {
+    async function unplugged() {
+      const context = await createManager();
+      await context.manager.selectSource("uvc:cam-1", "lan");
+      context.client.sourceSelect.mockClear();
+      // The helper keeps the source selected and reports that it has no picture.
+      context.emit({ type: "pgm_signal", signal: signal(true) });
+      context.state.listed = [];
+      context.emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(2000);
+      return context;
+    }
+
+    it("waits while the device is not listed, without selecting anything", async () => {
+      const { client, connection } = await unplugged();
+
+      expect(connection()).toMatchObject({ desired: true, phase: "waiting" });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(client.sourceSelect).not.toHaveBeenCalled();
+      expect(connection()).toMatchObject({ desired: true, phase: "waiting", attempt: 0 });
+    });
+
+    it("waits while the device is listed but not available", async () => {
+      const { client, state, emit, connection } = await unplugged();
+      state.listed = [descriptor("cam-2"), descriptor("cam-1", false)];
+
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(client.sourceSelect).not.toHaveBeenCalled();
+      expect(connection().phase).toBe("waiting");
+    });
+
+    it("is selected again as soon as the device is listed", async () => {
+      const { manager, client, state, emit, connection } = await unplugged();
+      state.listed = [descriptor("cam-1")];
+
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+      expect(client.sourceSelect).toHaveBeenCalledWith("uvc:cam-1", "lan");
+      expect(connection()).toMatchObject({ phase: "connected", lastError: null });
+      expect(manager.getStatus().signal).toMatchObject({ no_signal: false });
+      expect(connection().stats).toMatchObject({ drops: 1, recoveries: 1 });
+    });
+
+    it("is found again without an event too, at the next look", async () => {
+      const { client, state, connection } = await unplugged();
+      state.listed = [descriptor("cam-1")];
+
+      await jest.advanceTimersByTimeAsync(60_000);
+
+      expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+      expect(connection().phase).toBe("connected");
+    });
+
+    it("is selected once for a burst of input changes", async () => {
+      const { client, state, emit } = await unplugged();
+      state.listed = [descriptor("cam-1")];
+
+      emit({ type: "pgm_inputs_changed" });
+      emit({ type: "pgm_inputs_changed" });
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps being tried, quietly, while selecting it fails", async () => {
+      const { manager, client, state, emit, connection } = await unplugged();
+      state.listed = [descriptor("cam-1")];
+      client.sourceSelect.mockRejectedValueOnce(new Error("device busy")).mockRejectedValueOnce(new Error("device busy"));
+
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(connection()).toMatchObject({ phase: "waiting", lastError: { message: "device busy" } });
+      expect(connection().attempt).toBeGreaterThan(0);
+
+      await jest.advanceTimersByTimeAsync(60_000);
+
+      expect(client.sourceSelect).toHaveBeenCalledTimes(3);
+      expect(connection().phase).toBe("connected");
+      expect(manager.isRunning()).toBe(true);
+      expect(errorEvents()).toEqual([]);
+    });
+  });
+
+  describe("a source that is plugged in", () => {
+    it("is left alone while it delivers a picture", async () => {
+      const { manager, client, state, emit, connection } = await createManager();
+      await manager.selectSource("uvc:cam-1", "lan");
+      client.sourceSelect.mockClear();
+      client.inputsList.mockClear();
+      state.listed = [descriptor("cam-1"), descriptor("cam-2")];
+
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(client.inputsList).not.toHaveBeenCalled();
+      expect(client.sourceSelect).not.toHaveBeenCalled();
+      expect(connection().phase).toBe("connected");
+    });
+
+    it("is left alone while it has no picture and nothing was plugged or unplugged", async () => {
+      const { manager, client, emit, connection } = await createManager();
+      await manager.selectSource("uvc:cam-1", "lan");
+      client.sourceSelect.mockClear();
+
+      // A capture box without an input signal: not a lost connection.
+      emit({ type: "pgm_signal", signal: signal(true) });
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(client.sourceSelect).not.toHaveBeenCalled();
+      expect(connection().phase).toBe("connected");
+    });
+  });
+
+  describe("at the start of the bridge", () => {
+    it("selects the saved source by itself", async () => {
+      const { manager, client, start, connection } = await createManager({ helperUp: false });
+
+      await manager.restoreOnBoot();
+
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(client.sourceSelect).toHaveBeenCalledWith("uvc:cam-1", "lan");
+      expect(connection()).toMatchObject({ desired: true, phase: "connected" });
+    });
+
+    it("does nothing without a saved source", async () => {
+      const { manager, start, connection } = await createManager({ helperUp: false, saved: false });
+
+      await manager.restoreOnBoot();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(start).not.toHaveBeenCalled();
+      expect(connection()).toMatchObject({ desired: false, phase: "off" });
+    });
+
+    it("waits for a source that is not plugged in and selects it once it is, without an error event", async () => {
+      const { manager, client, state, emit, connection } = await createManager({ helperUp: false, listed: [] });
+      client.sourceSelect.mockRejectedValueOnce(new Error("input not found"));
+
+      await manager.restoreOnBoot();
+      expect(connection()).toMatchObject({ desired: true, phase: "waiting", lastError: { message: "input not found" } });
+
+      await jest.advanceTimersByTimeAsync(120_000);
+      // The helper runs and watches the inputs; nothing is selected meanwhile.
+      expect(client.sourceSelect).toHaveBeenCalledTimes(1);
+      expect(manager.isRunning()).toBe(true);
+
+      state.listed = [descriptor("cam-1")];
+      emit({ type: "pgm_inputs_changed" });
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(client.sourceSelect).toHaveBeenCalledTimes(2);
+      expect(connection().phase).toBe("connected");
+      expect(errorEvents()).toEqual([]);
+    });
+
+    it("never gives up on a helper that does not start, and says so once, not with every attempt", async () => {
+      const { manager, client, start, connection } = await createManager({ helperUp: false });
+      start.mockImplementation(async () => undefined); // the helper does not come up
+
+      await manager.restoreOnBoot();
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(start.mock.calls.length).toBeGreaterThan(15);
+      expect(start.mock.calls.every(([mode]) => mode === "background")).toBe(true);
+      expect(client.sourceSelect).not.toHaveBeenCalled();
+      expect(connection()).toMatchObject({ desired: true, phase: "waiting", lastError: { code: "helper_not_reachable" } });
+      expect(errorEvents()).toEqual([]);
+    });
+  });
+
+  describe("a helper that crashes", () => {
+    it("is started again and the source selected again", async () => {
+      const { manager, client, start, crash, connection } = await createManager();
+      await manager.selectSource("uvc:cam-1", "lan");
+      client.sourceSelect.mockClear();
+      await jest.advanceTimersByTimeAsync(60_000);
+
+      crash();
+      expect(manager.isRunning()).toBe(false);
+      expect(manager.getStatus().last_error).toMatchObject({ code: "helper_not_reachable" });
+      expect(connection()).toMatchObject({ desired: true, phase: "waiting" });
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledWith("background");
+      expect(client.sourceSelect).toHaveBeenCalledWith("uvc:cam-1", "lan");
+      expect(connection()).toMatchObject({ phase: "connected" });
+      expect(connection().stats).toMatchObject({ drops: 1, recoveries: 1 });
+    });
+
+    it("that crashes right after every start is tried with a growing wait, without an end", async () => {
+      const { manager, start, crash, connection } = await createManager();
+      await manager.selectSource("uvc:cam-1", "lan");
+
+      const waits: number[] = [];
+      for (let round = 0; round < 8; round += 1) {
+        await jest.advanceTimersByTimeAsync(300);
+        crash();
+        const wait = (connection().nextAttemptAt ?? 0) - Date.now();
+        waits.push(wait);
+        await jest.advanceTimersByTimeAsync(wait);
+        expect(connection().phase).toBe("connected");
+      }
+
+      expect(waits).toEqual([1000, 2000, 4000, 8000, 16_000, 30_000, 30_000, 30_000]);
+      expect(start).toHaveBeenCalledTimes(8);
+      expect(errorEvents()).toEqual([]);
+    });
+
+    it("is not started again when no source is selected: it starts on demand", async () => {
+      const { manager, start, crash, connection } = await createManager({ saved: false });
+
+      crash();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(start).not.toHaveBeenCalled();
+      expect(connection().phase).toBe("off");
+      expect(manager.getStatus()).toMatchObject({ state: "idle", last_error: null });
+    });
+
+    it("is not started again after the bridge began to shut down", async () => {
+      const { manager, start, crash } = await createManager();
+      await manager.selectSource("uvc:cam-1", "lan");
+
+      manager.beginShutdown();
+      crash();
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(start).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a helper that is not installed", () => {
+    const savedHelperPath = process.env.BRIDGE_PGM_HELPER_PATH;
+
+    beforeEach(() => {
+      // A path that does not exist: the start ends before anything is spawned.
+      process.env.BRIDGE_PGM_HELPER_PATH = "/nonexistent/broadify-pgm-helper-for-tests";
+    });
+
+    afterEach(() => {
+      if (savedHelperPath === undefined) {
+        delete process.env.BRIDGE_PGM_HELPER_PATH;
+      } else {
+        process.env.BRIDGE_PGM_HELPER_PATH = savedHelperPath;
+      }
+    });
+
+    const realStartManager = () => {
+      const manager = new PgmHelperManager({ env, platform: "darwin", userDataDir: () => "/tmp/broadify-pgm-test-missing", createClient: () => ({}) as never, random: () => 0.5 });
+      Object.assign(manager as unknown as Record<string, unknown>, { sourceLoaded: true, source: { version: 1, input: { ...wanted }, profile: "lan" } });
+      return manager;
+    };
+
+    it("is a status once and no error event while the bridge keeps trying by itself", async () => {
+      const manager = realStartManager();
+
+      await manager.restoreOnBoot();
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+
+      expect(manager.getSourceConnectionSnapshot()).toMatchObject({ desired: true, phase: "waiting", lastError: { code: "helper_not_reachable" } });
+      expect(manager.getSourceConnectionSnapshot().attempt).toBeGreaterThan(5);
+      expect(manager.getStatus().last_error).toMatchObject({ code: "helper_not_reachable" });
+      expect(errorEvents()).toEqual([]);
+      expect(publishedEvents.filter((entry) => entry.event === "pgm_status" && entry.data.reason === "helper_missing")).toHaveLength(1);
+    });
+
+    it("is an error event when the operator asks for the source", async () => {
+      const manager = realStartManager();
+
+      await expect(manager.selectSource("uvc:cam-1", "lan")).rejects.toMatchObject({ code: "helper_not_reachable" });
+
+      expect(errorEvents()).toHaveLength(1);
+      expect(errorEvents()[0].data).toMatchObject({ code: "helper_missing" });
+    });
+  });
+
+  it("an operator's select that fails rejects with the helper's code and leaves nothing desired", async () => {
+    const { manager, client } = await createManager({ saved: false });
+    const { PgmHelperRequestError } = await import("./pgm-helper-client.js");
+    client.sourceSelect.mockRejectedValueOnce(new PgmHelperRequestError("device_in_use", "The camera is used by another application."));
+
+    await expect(manager.selectSource("uvc:cam-1", "lan")).rejects.toMatchObject({ code: "device_in_use" });
+
+    // Nothing was selected before, so nothing is desired now.
+    expect(manager.getSourceConnectionSnapshot()).toMatchObject({ desired: false, phase: "off" });
   });
 });
 

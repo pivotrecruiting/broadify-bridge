@@ -26,17 +26,15 @@ import {
   publishEngineStatusEvent,
 } from "./engine/engine-event-publisher.js";
 import {
-  EngineConnectionSupervisor,
-  RECONNECT_BASE_DELAY_MS,
-  RECONNECT_JITTER_RATIO,
-  RECONNECT_MAX_DELAY_MS,
-  STARTUP_AUTO_CONNECT_DELAY_MS,
-} from "./engine/engine-connection-supervisor.js";
-import { ReconnectScheduler } from "./shared/backoff.js";
+  ConnectionSupervisor,
+  type ConnectionOpenModeT,
+  type ConnectionSupervisorEventT,
+  type ConnectionSupervisorSnapshotT,
+} from "./connections/connection-supervisor.js";
+import type { ConnectionStatsSnapshotT } from "./shared/connection-stats.js";
 import { isSameEngineConnectConfig } from "./engine/engine-connect-schema.js";
 import { isSessionLogEnabled, recordSwitcherEvent } from "./session-log/session-log-service.js";
 import type { SwitcherEventT } from "./session-log/session-log-types.js";
-import { modeActivationState } from "./mode/mode-activation-state.js";
 
 type EngineBroadcastTopicT = Parameters<typeof websocketManager.broadcast>[0];
 type EngineBroadcastMessageT = Parameters<typeof websocketManager.broadcast>[1];
@@ -48,10 +46,17 @@ type EngineAdapterServiceDepsT = {
   ) => EngineAdapter;
   broadcast: (topic: EngineBroadcastTopicT, message: EngineBroadcastMessageT) => void;
   persistConnection?: (config: EngineConnectConfig) => Promise<void>;
+  /** The connection to restore; null after a disconnect by the operator. */
   loadPersistedConnection?: () => Promise<EngineConnectConfig | null>;
+  /** The operator's last choice, whether or not it should be connected. */
+  loadPersistedChoice?: () => Promise<EngineConnectConfig | null>;
+  /** Remember that the operator disconnected: no restore until they connect. */
+  persistDisconnect?: () => Promise<void>;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
   random?: () => number;
+  /** Clock of the connection counters. */
+  now?: () => number;
   /** Sink for switcher events (post-production SessionEventLog). */
   switcherEventSink?: (event: SwitcherEventT) => void;
   /**
@@ -60,12 +65,6 @@ type EngineAdapterServiceDepsT = {
    * polling/connections (ATEM timecode, vMix TCP 8099).
    */
   isSessionLogEnabled?: () => boolean;
-  /**
-   * Whether a Studio-restoring mode (studio/conference) is active. Failures
-   * of the persisted startup restore publish `engine_error` only then; without
-   * an active mode (e.g. an operator in a meeting) they are logged at info.
-   */
-  isStudioRestoreActive?: () => boolean;
 };
 
 const defaultDeps: EngineAdapterServiceDepsT = {
@@ -75,10 +74,35 @@ const defaultDeps: EngineAdapterServiceDepsT = {
   broadcast: (topic, message) => websocketManager.broadcast(topic, message),
   persistConnection: (config) => engineConnectionStore.save(config),
   loadPersistedConnection: () => engineConnectionStore.load(),
-  isStudioRestoreActive: () => modeActivationState.isStudioRestoreActive(),
+  loadPersistedChoice: () => engineConnectionStore.loadChoice(),
+  persistDisconnect: () => engineConnectionStore.markDisconnected(),
 };
 
 type EngineConnectOriginT = "manual" | "startup";
+type EngineConnectionSnapshotT = ConnectionSupervisorSnapshotT<EngineConnectConfig>;
+
+/** Delay between `mode_activate` and the restore of the persisted engine. */
+export const STARTUP_AUTO_CONNECT_DELAY_MS = 3000;
+/**
+ * How long a session whose library reconnects by itself (ATEM over IP) is
+ * left alone before the supervisor opens a fresh one.
+ */
+export const SELF_HEAL_GRACE_MS = 30_000;
+/**
+ * How long a session has to last before a loss is retried at the shortest
+ * wait again. A mixer that drops the bridge right after every connect (its
+ * connection limit is reached, a loose cable) is tried with a growing wait.
+ */
+export const STABLE_SESSION_MS = 10_000;
+/**
+ * Failed attempts after which the legacy `engine_status` shows a desired
+ * engine as disconnected instead of connecting (ADR-0014, decision 7): web
+ * apps that do not read the connection state lock their engine controls
+ * while the status is "connecting".
+ */
+export const LEGACY_ACTIVE_ATTEMPTS = 5;
+/** Who closes the session: the operator, or the bridge shutting down. */
+type EngineDisconnectReasonT = "operator" | "shutdown";
 type TimerT = ReturnType<typeof setTimeout>;
 
 type VmixBrowserInputCapableAdapterT = EngineAdapter & {
@@ -116,46 +140,37 @@ export class EngineAdapterService {
   private previousState: EngineStateT | null = null;
   private unsubscribeAdapterState: (() => void) | null = null;
   private deps: EngineAdapterServiceDepsT;
-  private supervisor: EngineConnectionSupervisor;
+  private supervisor: ConnectionSupervisor<EngineConnectConfig>;
   private connectPromise: Promise<void> | null = null;
   private connectConfig: EngineConnectConfig | null = null;
   private connectOrigin: EngineConnectOriginT | null = null;
   private startupAutoConnectTimer: TimerT | null = null;
-  private reconnectInfo: EngineStateT["reconnect"] = null;
-  /**
-   * True from the moment the persisted startup restore starts connecting until
-   * it succeeds, is superseded by a manual connect, or is cancelled. Unlike
-   * `connectOrigin` it spans the supervisor's background startup retries,
-   * whose error states arrive after the first connect promise settled.
-   */
-  private startupRestoreActive = false;
+  /** Counts opened sessions; an open that was overtaken by a newer one stops. */
+  private sessionSeq = 0;
+  /** The operator's last choice as it is on disk, once it was read or written. */
+  private persistedChoice: EngineConnectConfig | null = null;
+  private readonly connectionListeners = new Set<() => void>();
 
   constructor(deps: EngineAdapterServiceDepsT = defaultDeps) {
     this.deps = { ...defaultDeps, ...deps };
     this.stateStore = new EngineStateStore();
-    this.supervisor = new EngineConnectionSupervisor({
+    this.supervisor = new ConnectionSupervisor<EngineConnectConfig>({
       driver: {
-        open: (config, origin = "manual") => this.openSession(config, origin),
+        open: (config, mode) => this.openSession(config, mode),
         close: () => this.closeSession({ resetState: true }),
+        release: () => this.closeSession(),
       },
-      getStatus: () => this.getStatus(),
-      onReconnectStateChange: (info) => this.setReconnectInfo(info),
-      createScheduler: (kind) =>
-        new ReconnectScheduler({
-          baseMs: RECONNECT_BASE_DELAY_MS,
-          maxMs: RECONNECT_MAX_DELAY_MS,
-          jitterRatio: kind === "session" ? RECONNECT_JITTER_RATIO : 0,
-          setTimeoutFn: this.deps.setTimeoutFn ?? setTimeout,
-          clearTimeoutFn: this.deps.clearTimeoutFn ?? clearTimeout,
-          now: Date.now,
-          random: this.deps.random,
-        }),
-      logger: {
-        info: (message) => getBridgeContext().logger.info(message),
-        warn: (message) => getBridgeContext().logger.warn(message),
-        error: (message) => getBridgeContext().logger.error(message),
-        debug: (message) => getBridgeContext().logger.debug?.(message),
+      onChange: () => {
+        this.syncStatusFromSupervisor();
+        this.notifyConnectionChange();
       },
+      onEvent: (event) => this.logConnectionEvent(event),
+      keepTryingAfterManualFailure: (config) =>
+        this.keepTryingAfterManualFailure(config),
+      selfHealGraceMs: SELF_HEAL_GRACE_MS,
+      stableAfterMs: STABLE_SESSION_MS,
+      errorCode: (error) => getErrorCode(error) ?? null,
+      now: this.deps.now,
       setTimeoutFn: this.deps.setTimeoutFn ?? setTimeout,
       clearTimeoutFn: this.deps.clearTimeoutFn ?? clearTimeout,
       random: this.deps.random,
@@ -184,6 +199,59 @@ export class EngineAdapterService {
   }
 
   /**
+   * Counters of the engine connection since the bridge started: drops,
+   * failed attempts and how long a recovery took.
+   */
+  getConnectionStats(): ConnectionStatsSnapshotT {
+    return this.supervisor.getSnapshot().stats;
+  }
+
+  /**
+   * What the engine connection should be and is (ADR-0014): desired, phase,
+   * attempts, next attempt, last error. The engine state (`getState`) is
+   * derived from it for everything that reads the older status.
+   */
+  getConnectionSnapshot(): EngineConnectionSnapshotT {
+    return this.supervisor.getSnapshot();
+  }
+
+  /**
+   * The operator's last choice, connected or not, as far as it is known in
+   * memory; null before `loadPersistedChoice` ran and when there is none.
+   */
+  getPersistedChoice(): EngineConnectConfig | null {
+    return this.persistedChoice;
+  }
+
+  /** Read the operator's last choice from disk. */
+  async loadPersistedChoice(): Promise<EngineConnectConfig | null> {
+    const choice = (await this.deps.loadPersistedChoice?.()) ?? null;
+    if (!isSameChoice(choice, this.persistedChoice)) {
+      this.persistedChoice = choice;
+      this.notifyConnectionChange();
+    }
+    return choice;
+  }
+
+  /**
+   * Turn the persisted choice on again: it becomes the engine to restore
+   * and is connected like a restore, which keeps trying and does not reject
+   * when the engine is not reachable right now.
+   */
+  async connectPersistedChoice(choice: EngineConnectConfig): Promise<void> {
+    await this.persistConnection(choice);
+    await this.connect(choice, "startup");
+  }
+
+  /** Called whenever what `getConnectionSnapshot` or the choice says changed. */
+  onConnectionChange(listener: () => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  /**
    * Connect to engine
    */
   async connect(
@@ -191,12 +259,6 @@ export class EngineAdapterService {
     origin: EngineConnectOriginT = "manual"
   ): Promise<void> {
     const currentState = this.stateStore.getState();
-
-    if (origin === "manual") {
-      // From here on the operator asked for it: failures are theirs to see,
-      // even when they join an in-flight startup restore.
-      this.startupRestoreActive = false;
-    }
 
     if (currentState.status === "connected") {
       throw createAlreadyConnectedError();
@@ -209,7 +271,6 @@ export class EngineAdapterService {
       if (this.connectOrigin === "manual" || origin !== "manual") {
         throw createAlreadyConnectingError();
       }
-      this.supervisor.cancelPending();
       await this.closeSession();
     }
 
@@ -217,13 +278,15 @@ export class EngineAdapterService {
 
     this.connectConfig = config;
     this.connectOrigin = origin;
-    this.connectPromise = this.supervisor.connect(config, origin).finally(() => {
-      if (this.connectConfig === config) {
-        this.connectPromise = null;
-        this.connectConfig = null;
-        this.connectOrigin = null;
-      }
-    });
+    this.connectPromise = this.supervisor
+      .connect(config, origin === "manual" ? "manual" : "restore")
+      .finally(() => {
+        if (this.connectConfig === config) {
+          this.connectPromise = null;
+          this.connectConfig = null;
+          this.connectOrigin = null;
+        }
+      });
     return this.connectPromise;
   }
 
@@ -231,7 +294,8 @@ export class EngineAdapterService {
    * Schedule the persisted engine restore (3 s delay, then a supervised
    * startup connect). Triggered by `mode_activate` for studio/conference, not
    * at bridge start. Idempotent: a no-op while a restore is already pending,
-   * a connect is in flight, or the engine is not disconnected.
+   * a connect is in flight, the engine is not disconnected, or the supervisor
+   * is already recovering or probing an engine.
    */
   startPersistedAutoConnect(): void {
     if (this.startupAutoConnectTimer) {
@@ -240,9 +304,11 @@ export class EngineAdapterService {
       );
       return;
     }
-    if (this.connectPromise || this.getStatus() !== "disconnected") {
+    if (!this.canStartPersistedRestore()) {
       getBridgeContext().logger.info(
-        `[Engine] Startup auto-connect skipped: engine ${this.getStatus()}`
+        `[Engine] Startup auto-connect skipped: engine ${this.getStatus()}${
+          this.supervisor.isSupervising() ? ", supervised" : ""
+        }`
       );
       return;
     }
@@ -251,10 +317,9 @@ export class EngineAdapterService {
       this.startupAutoConnectTimer = null;
       void (async () => {
         const persisted = await this.deps.loadPersistedConnection?.();
-        if (!persisted || this.connectPromise || this.getStatus() !== "disconnected") {
+        if (!persisted || !this.canStartPersistedRestore()) {
           return;
         }
-        this.startupRestoreActive = true;
         await this.connect(persisted, "startup").catch((error) => {
           const message = error instanceof Error ? error.message : String(error);
           getBridgeContext().logger.info(
@@ -269,46 +334,63 @@ export class EngineAdapterService {
   beginShutdown(): void {
     this.supervisor.beginShutdown();
     this.cancelStartupAutoConnectTimer();
-    this.startupRestoreActive = false;
   }
 
+  /**
+   * Open a session for the supervisor: create the adapter, follow its state
+   * and connect. The engine's status is not written here; it follows from the
+   * supervisor (`syncStatusFromSupervisor`).
+   */
   private async openSession(
     config: EngineConnectConfig,
-    origin: EngineConnectOriginT
+    mode: ConnectionOpenModeT
   ): Promise<void> {
     this.stateStore.setState({
-      status: "connecting",
       type: config.type,
       transport: config.transport ?? "network",
       ip: config.transport === "usb" ? undefined : config.ip,
       port: config.transport === "usb" ? undefined : config.port,
-      error: undefined,
-      errorCode: undefined,
-      reconnect: this.reconnectInfo ?? null,
     });
-    this.broadcastStateChanges(this.stateStore.getState());
+    this.syncStatusFromSupervisor();
 
+    this.sessionSeq += 1;
+    const session = this.sessionSeq;
     let adapter: EngineAdapter | null = null;
     let unsubscribeAdapterState: (() => void) | null = null;
+    let cameUp = false;
     try {
       await this.closeSession();
+      if (session !== this.sessionSeq) {
+        // A newer open started while the last session was closing: it owns
+        // the engine now, and this one must not create an adapter beside it.
+        throw new Error("Engine session superseded by a newer connect");
+      }
       adapter = this.deps.createAdapter(config.type, config.transport);
       this.adapter = adapter;
-      const unsubscribe = adapter.onStateChange(
-        (state: EngineStateT) => {
-          if (this.adapter !== adapter) {
-            return;
-          }
-          const previous = this.stateStore.getState();
-          const next = {
-            ...state,
-            reconnect: state.status === "connected" ? null : this.reconnectInfo ?? null,
-          };
-          this.stateStore.setState(next);
-          this.broadcastStateChanges(this.stateStore.getState());
-          this.supervisor.handleSessionStatus(previous.status, state.status);
+      const unsubscribe = adapter.onStateChange((state: EngineStateT) => {
+        if (this.adapter !== adapter) {
+          return;
         }
-      );
+        if (!cameUp && state.status !== "connected") {
+          // What an adapter says while it connects is the attempt's own
+          // business; the attempt's result reaches the supervisor through
+          // the connect promise.
+          return;
+        }
+        const firstConnected = !cameUp;
+        cameUp = true;
+        this.applyAdapterState(state);
+        if (firstConnected) {
+          return;
+        }
+        if (state.status === "connected") {
+          this.supervisor.sessionRestored();
+        } else if (state.status === "connecting") {
+          this.supervisor.sessionImpaired(toSessionError(state));
+        } else {
+          this.supervisor.sessionLost(toSessionError(state));
+        }
+      });
       const sink = this.deps.switcherEventSink;
       const unsubscribeSwitcherEvents =
         sink && adapter.onSwitcherEvent && this.deps.isSessionLogEnabled?.() === true
@@ -321,10 +403,15 @@ export class EngineAdapterService {
       };
       this.unsubscribeAdapterState = unsubscribeAdapterState;
       await adapter.connect(config);
-      if (origin === "manual") {
+      if (mode === "manual") {
         await this.persistConnection(config);
       }
     } catch (error: unknown) {
+      // A disconnect or a newer connect took this session away while it was
+      // still connecting: its late failure says nothing about the engine now.
+      const superseded =
+        session !== this.sessionSeq ||
+        (adapter !== null && this.adapter !== adapter);
       if (adapter && this.adapter === adapter) {
         await this.closeSession();
       } else if (adapter) {
@@ -334,47 +421,17 @@ export class EngineAdapterService {
         }
       }
 
-      if (origin !== "manual") {
+      if (superseded || error instanceof EngineError) {
         throw error;
       }
-      if (error instanceof EngineError) {
-        const errorState: EngineStateT = {
-          status: "error",
-          type: config.type,
-          ip: config.ip,
-          port: config.port,
-          error: error.message,
-          errorCode: getErrorCode(error),
-          macros: [],
-          reconnect: null,
-        };
-        this.stateStore.setState(errorState);
-        this.broadcastStateChanges(this.stateStore.getState());
-        throw error;
-      }
-
-      // Wrap unknown errors
       const errorMessage =
         error instanceof Error ? error.message : String(error);
-      const engineError = new EngineError(
+      throw new EngineError(
         EngineErrorCode.UNKNOWN_ERROR,
         errorMessage ||
           `Failed to connect to ${config.type} at ${config.ip}:${config.port}`,
         { type: config.type, ip: config.ip, port: config.port }
       );
-      const errorState: EngineStateT = {
-        status: "error",
-        type: config.type,
-        ip: config.ip,
-        port: config.port,
-        error: engineError.message,
-        errorCode: engineError.code,
-        macros: [],
-        reconnect: null,
-      };
-      this.stateStore.setState(errorState);
-      this.broadcastStateChanges(this.stateStore.getState());
-      throw engineError;
     }
   }
 
@@ -399,18 +456,20 @@ export class EngineAdapterService {
     }
 
     if (options.resetState) {
-      this.reconnectInfo = null;
       this.stateStore.reset();
       this.broadcastStateChanges(this.stateStore.getState());
     }
   }
 
   /**
-   * Disconnect from engine
+   * Disconnect from the engine.
+   *
+   * @param reason `operator` (default) remembers the disconnect, so the
+   * engine is not restored until the operator connects again; `shutdown`
+   * leaves the persisted choice as it is.
    */
-  async disconnect(): Promise<void> {
+  async disconnect(reason: EngineDisconnectReasonT = "operator"): Promise<void> {
     this.cancelStartupAutoConnectTimer();
-    this.startupRestoreActive = false;
     await this.supervisor.disconnect();
     this.connectPromise = null;
     this.connectConfig = null;
@@ -420,6 +479,9 @@ export class EngineAdapterService {
     this.stateStore.reset();
     const disconnectedState = this.stateStore.getState();
     this.broadcastStateChanges(disconnectedState);
+    if (reason === "operator") {
+      await this.persistDisconnect();
+    }
   }
 
   /**
@@ -644,10 +706,9 @@ export class EngineAdapterService {
       publishEngineMacroExecutionEvent("execution_changed", state);
     }
 
-    if (state.status === "connected") {
-      this.startupRestoreActive = false;
-    }
-
+    // Only a failure the operator has to act on is an error state: a failed
+    // manual connect, or a loss nobody reconnects. What the supervisor retries
+    // is reported as "connecting" (see `reportedStatus`) and never gets here.
     if (
       state.status === "error" &&
       state.error &&
@@ -655,47 +716,141 @@ export class EngineAdapterService {
         this.previousState.status !== "error" ||
         this.previousState.error !== state.error)
     ) {
-      const code = state.errorCode ?? "engine_error";
-      if (this.shouldPublishStartupRestoreError()) {
-        publishEngineErrorEvent(code, state.error);
-      } else {
-        // Field finding (rc.19): a persisted ATEM that is unreachable while
-        // the operator is in a meeting produced four CONNECTION_TIMEOUT toasts
-        // in the web app. The local state/broadcast stays; only the relay
-        // event is withheld until a Studio/Conference mode is active.
-        getBridgeContext().logger.info(
-          `[Engine] Startup restore failed, no Studio/Conference mode active; engine_error not published: ${code} ${state.error}`
-        );
-      }
+      publishEngineErrorEvent(state.errorCode ?? "engine_error", state.error);
     }
 
     this.previousState = { ...state };
   }
 
-  private setReconnectInfo(info: EngineStateT["reconnect"]): void {
-    this.reconnectInfo = info;
-    const current = this.stateStore.getState();
-    if (current.reconnect === info) {
-      return;
-    }
+  /**
+   * Take over what the adapter of a working session reports: macros, macro
+   * runs and the device fields. The status is the supervisor's.
+   */
+  private applyAdapterState(state: EngineStateT): void {
     this.stateStore.setState({
-      status: info ? "connecting" : current.status,
-      reconnect: info,
-      error: info?.lastError,
-      errorCode: info ? current.errorCode : current.errorCode,
+      ...state,
+      ...this.statusFields(this.supervisor.getSnapshot()),
     });
     this.broadcastStateChanges(this.stateStore.getState());
   }
 
+  /** Write the status the supervisor's snapshot stands for into the engine state. */
+  private syncStatusFromSupervisor(): void {
+    const snapshot = this.supervisor.getSnapshot();
+    const fields = this.statusFields(snapshot);
+    const lost =
+      fields.status === "disconnected" && fields.reconnect?.probing === true;
+    this.stateStore.setState(
+      // An engine that is gone for longer has no macros to offer.
+      lost ? { ...fields, macros: [], macroExecution: null } : fields
+    );
+    this.broadcastStateChanges(this.stateStore.getState());
+  }
+
   /**
-   * Errors of the persisted startup restore reach the relay only once a
-   * Studio-restoring mode is active; manual connects always publish.
+   * The older engine status, derived from what the connection should be and
+   * is (ADR-0014, decision 7).
+   *
+   * - `connected` and `connecting` are what they say.
+   * - A desired engine that is not connected is "connecting" with `reconnect`
+   *   for its first `LEGACY_ACTIVE_ATTEMPTS` failed attempts, then
+   *   "disconnected" with `reconnect.probing`: web apps that read only this
+   *   status lock their engine controls while it is "connecting".
+   * - An engine that is not desired is "disconnected", or "error" when the
+   *   connect the operator asked for failed.
    */
-  private shouldPublishStartupRestoreError(): boolean {
-    if (!this.startupRestoreActive) {
-      return true;
+  private statusFields(
+    snapshot: EngineConnectionSnapshotT
+  ): Pick<EngineStateT, "status" | "error" | "errorCode" | "reconnect"> {
+    const error = snapshot.lastError?.message;
+    const errorCode = snapshot.lastError?.code ?? undefined;
+    if (snapshot.phase === "connected") {
+      return { status: "connected", error: undefined, errorCode: undefined, reconnect: null };
     }
-    return this.deps.isStudioRestoreActive?.() ?? true;
+    if (!snapshot.desired) {
+      return {
+        status: snapshot.lastError ? "error" : "disconnected",
+        error,
+        errorCode,
+        reconnect: null,
+      };
+    }
+    const probing = snapshot.attempt >= LEGACY_ACTIVE_ATTEMPTS;
+    // No retry to announce while the first attempt of a connect runs.
+    const announcesRetry = snapshot.phase === "waiting" || snapshot.attempt > 0;
+    return {
+      status: probing ? "disconnected" : "connecting",
+      error,
+      errorCode,
+      reconnect: announcesRetry
+        ? {
+            attempt: snapshot.attempt + 1,
+            nextRetryAt: snapshot.nextAttemptAt,
+            lastError: error,
+            probing,
+          }
+        : null,
+    };
+  }
+
+  /** One log line per drop and per recovery of the engine connection. */
+  private logConnectionEvent(event: ConnectionSupervisorEventT): void {
+    const state = this.stateStore.getState();
+    const config = this.supervisor.getSnapshot().config;
+    const type = state.type ?? config?.type ?? "engine";
+    const transport = state.transport ?? config?.transport ?? "network";
+    const logger = getBridgeContext().logger;
+    if (event.kind === "drop") {
+      logger.warn(
+        `[Engine] Connection dropped (${type}, ${transport})${
+          event.error ? `: ${event.error}` : ""
+        }`
+      );
+      return;
+    }
+    logger.info(
+      `[Engine] Connection recovered after ${event.downMs} ms and ${event.failedAttempts} failed attempt(s) (${type}, ${transport})`
+    );
+  }
+
+  /**
+   * A restore of the persisted engine may start only when nothing else owns
+   * the connection: no connect in flight, the engine disconnected, and no
+   * engine the supervisor is recovering or probing.
+   */
+  private canStartPersistedRestore(): boolean {
+    return (
+      !this.connectPromise &&
+      this.getStatus() === "disconnected" &&
+      !this.supervisor.isSupervising()
+    );
+  }
+
+  /**
+   * A manual connect failed. The engine that worked before is probably just
+   * off: it is retried in the background and becomes the engine to restore
+   * again. A config that never worked may be a typo and is not retried.
+   */
+  private async keepTryingAfterManualFailure(
+    config: EngineConnectConfig
+  ): Promise<boolean> {
+    const known = await this.loadPersistedChoice();
+    if (!known || !isSameEngineConnectConfig(known, config)) {
+      return false;
+    }
+    await this.persistConnection(config);
+    return true;
+  }
+
+  private async persistDisconnect(): Promise<void> {
+    try {
+      await this.deps.persistDisconnect?.();
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      getBridgeContext().logger.warn(
+        `[EngineAdapterService] Failed to persist the disconnect: ${message}`
+      );
+    }
   }
 
   private cancelStartupAutoConnectTimer(): void {
@@ -707,7 +862,17 @@ export class EngineAdapterService {
     this.startupAutoConnectTimer = null;
   }
 
+  private notifyConnectionChange(): void {
+    for (const listener of this.connectionListeners) {
+      listener();
+    }
+  }
+
   private async persistConnection(config: EngineConnectConfig): Promise<void> {
+    if (!isSameChoice(config, this.persistedChoice)) {
+      this.persistedChoice = config;
+      this.notifyConnectionChange();
+    }
     try {
       await this.deps.persistConnection?.(config);
     } catch (error: unknown) {
@@ -744,3 +909,20 @@ export class EngineAdapterService {
  * Singleton instance
  */
 export const engineAdapter = new EngineAdapterService();
+
+function isSameChoice(
+  a: EngineConnectConfig | null,
+  b: EngineConnectConfig | null
+): boolean {
+  return a === b || (a !== null && b !== null && isSameEngineConnectConfig(a, b));
+}
+
+/** The reason an adapter gave for a session that is no longer connected. */
+function toSessionError(state: EngineStateT): Error | undefined {
+  if (!state.error) {
+    return undefined;
+  }
+  return state.errorCode
+    ? new EngineError(state.errorCode as EngineErrorCode, state.error)
+    : new Error(state.error);
+}

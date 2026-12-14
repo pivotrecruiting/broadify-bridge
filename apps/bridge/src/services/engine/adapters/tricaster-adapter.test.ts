@@ -39,6 +39,115 @@ describe("TricasterAdapter", () => {
     await adapter.disconnect();
   });
 
+  describe("liveness", () => {
+    const config = { type: "tricaster", ip: "10.0.0.1", port: 8080 } as const;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("reports an error after two polls in a row that no request answered", async () => {
+      mockFetch
+        .mockResolvedValueOnce(okStatusResponse())
+        .mockResolvedValueOnce(okJsonResponse({ macros: [] }))
+        .mockRejectedValue(new Error("ECONNREFUSED Connection refused"));
+      await adapter.connect(config);
+
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(adapter.getStatus()).toBe("connected");
+
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(adapter.getStatus()).toBe("error");
+      expect(adapter.getState()).toMatchObject({
+        errorCode: "CONNECTION_REFUSED",
+      });
+    });
+
+    it("stops polling once it reported the error", async () => {
+      mockFetch
+        .mockResolvedValueOnce(okStatusResponse())
+        .mockResolvedValueOnce(okJsonResponse({ macros: [] }))
+        .mockRejectedValue(new Error("ECONNREFUSED Connection refused"));
+      await adapter.connect(config);
+      await jest.advanceTimersByTimeAsync(4000);
+      const calls = mockFetch.mock.calls.length;
+
+      await jest.advanceTimersByTimeAsync(20_000);
+
+      expect(mockFetch).toHaveBeenCalledTimes(calls);
+    });
+
+    it("stays connected when the system answers but lists no macros", async () => {
+      mockFetch
+        .mockResolvedValueOnce(okStatusResponse())
+        .mockResolvedValue(notOkResponse(404));
+      await adapter.connect(config);
+
+      await jest.advanceTimersByTimeAsync(20_000);
+
+      expect(adapter.getStatus()).toBe("connected");
+    });
+
+    it("forgets a failed poll when the next one is answered", async () => {
+      mockFetch
+        .mockResolvedValueOnce(okStatusResponse())
+        .mockResolvedValueOnce(okJsonResponse({ macros: [] }))
+        // One poll without an answer (both endpoints), then answers again.
+        .mockRejectedValueOnce(new Error("ECONNRESET"))
+        .mockRejectedValueOnce(new Error("ECONNRESET"))
+        .mockResolvedValueOnce(okJsonResponse({ macros: [] }))
+        // And one more poll without an answer: still only one in a row.
+        .mockRejectedValueOnce(new Error("ECONNRESET"))
+        .mockRejectedValueOnce(new Error("ECONNRESET"))
+        .mockResolvedValue(okJsonResponse({ macros: [] }));
+      await adapter.connect(config);
+
+      await jest.advanceTimersByTimeAsync(8000);
+
+      expect(adapter.getStatus()).toBe("connected");
+    });
+
+    it("starts no poll while the last one is still waiting for its answer", async () => {
+      mockFetch
+        .mockResolvedValueOnce(okStatusResponse())
+        .mockResolvedValueOnce(okJsonResponse({ macros: [] }))
+        .mockImplementation(() => new Promise(() => {}));
+      await adapter.connect(config);
+      const calls = mockFetch.mock.calls.length;
+
+      // Shorter than the request timeout: the first poll is still waiting.
+      await jest.advanceTimersByTimeAsync(4500);
+
+      expect(mockFetch).toHaveBeenCalledTimes(calls + 1);
+    });
+
+    it("writes nothing into the state when it was disconnected during a poll", async () => {
+      let answer: (value: unknown) => void = () => {};
+      mockFetch
+        .mockResolvedValueOnce(okStatusResponse())
+        .mockResolvedValueOnce(okJsonResponse({ macros: [] }))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answer = resolve;
+            }),
+        );
+      await adapter.connect(config);
+      await jest.advanceTimersByTimeAsync(2000);
+
+      await adapter.disconnect();
+      answer(okJsonResponse({ macros: [{ id: 1, name: "Late", running: false }] }));
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(adapter.getStatus()).toBe("disconnected");
+      expect(adapter.getMacros()).toEqual([]);
+    });
+  });
+
   describe("connect", () => {
     it("throws when config type is not tricaster", async () => {
       await expect(

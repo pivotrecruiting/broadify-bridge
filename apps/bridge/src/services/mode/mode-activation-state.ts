@@ -3,10 +3,9 @@ import type { BridgeModeT } from "@broadify/protocol";
 /**
  * Which web-app modes have been activated on this bridge since it started.
  *
- * Deliberately dependency-free: the engine adapter consults it to decide
- * whether a failing Studio restore is worth an `engine_error` bridge event,
- * and the mode activation service records into it. Neither side has to know
- * the other (no import cycle through the command router).
+ * Deliberately dependency-free: the mode activation service records into it,
+ * and whoever needs the answer reads it without an import cycle through the
+ * command router.
  */
 export class ModeActivationState {
   private readonly activatedModes = new Set<BridgeModeT>();
@@ -38,5 +37,5 @@ export class ModeActivationState {
   }
 }
 
-/** Process-wide activation state shared by the engine adapter and the service. */
+/** Process-wide activation state. */
 export const modeActivationState = new ModeActivationState();

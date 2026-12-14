@@ -22,10 +22,28 @@ import { quitVcamHelperApp } from "./vcam-helper-app.js";
  * Bridge process manager
  * Handles starting, stopping, and monitoring the bridge process
  */
+/** What the manager tells its exit listener about a bridge process that ended. */
+export type BridgeProcessExitT = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  /** True when the exit was asked for by `stop()` (also the stop inside `start()`). */
+  expected: boolean;
+};
+
 export class BridgeProcessManager {
   private bridgeProcess: ChildProcess | null = null;
   private config: BridgeConfig | null = null;
   private logStream: fs.WriteStream | null = null;
+  private stopping = false;
+  private exitListener: ((exit: BridgeProcessExitT) => void) | null = null;
+
+  /**
+   * Be told when the bridge process exits, asked for or not. One listener;
+   * a second call replaces the first.
+   */
+  setExitListener(listener: ((exit: BridgeProcessExitT) => void) | null): void {
+    this.exitListener = listener;
+  }
 
   private describeArtifact(relativePath: string): string {
     const absolutePath = path.join(process.resourcesPath, relativePath);
@@ -234,7 +252,8 @@ export class BridgeProcessManager {
         }
       });
 
-      this.bridgeProcess.on("exit", (code, signal) => {
+      const child = this.bridgeProcess;
+      child.on("exit", (code, signal) => {
         const exitMsg = `Bridge process exited with code ${code} and signal ${signal}\n`;
         console.log(exitMsg);
         quitVcamHelperApp();
@@ -243,7 +262,12 @@ export class BridgeProcessManager {
           this.logStream.end();
           this.logStream = null;
         }
-        this.bridgeProcess = null;
+        // Only the current process clears the reference: a late exit of an
+        // older one must not hide a process that was started after it.
+        if (this.bridgeProcess === child) {
+          this.bridgeProcess = null;
+        }
+        this.exitListener?.({ code, signal, expected: this.stopping });
       });
 
       // Forward stdout/stderr for debugging
@@ -328,6 +352,7 @@ export class BridgeProcessManager {
       return { success: true };
     }
 
+    this.stopping = true;
     try {
       // The grace before SIGKILL covers the bridge's graceful shutdown, which
       // finalizes an in-flight recording; see shutdown-budget.ts for the
@@ -349,6 +374,8 @@ export class BridgeProcessManager {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       return { success: false, error: errorMessage };
+    } finally {
+      this.stopping = false;
     }
   }
 

@@ -13,6 +13,7 @@ const mockClampMaxLevel = jest.fn();
 
 const mockGraphicsInitialize = jest.fn().mockResolvedValue(undefined);
 const mockGraphicsShutdown = jest.fn().mockResolvedValue(undefined);
+const mockGraphicsRestoreOutputOnStart = jest.fn().mockResolvedValue(undefined);
 const mockUsageRecorderInitialize = jest.fn().mockResolvedValue(undefined);
 const mockUsageRecorderShutdown = jest.fn().mockResolvedValue(undefined);
 const mockCiCoordinatorInitialize = jest.fn().mockResolvedValue(undefined);
@@ -91,6 +92,13 @@ const mockEngineConnect = jest.fn().mockResolvedValue(undefined);
 const mockEngineDisconnect = jest.fn().mockResolvedValue(undefined);
 const mockEngineGetStatus = jest.fn().mockReturnValue("disconnected");
 const mockEngineStartPersistedAutoConnect = jest.fn();
+const mockConnectionsLoadStatus = jest.fn().mockResolvedValue({ connections: [], at: 0 });
+jest.mock("./services/connections/bridge-connections.js", () => ({
+  connectionRegistry: {
+    loadStatus: (...args: unknown[]) => mockConnectionsLoadStatus(...args),
+    getStatus: () => ({ connections: [], at: 0 }),
+  },
+}));
 const mockEngineBeginShutdown = jest.fn();
 jest.mock("./services/engine-adapter.js", () => ({
   engineAdapter: {
@@ -115,6 +123,8 @@ jest.mock("./services/graphics/graphics-manager.js", () => ({
   graphicsManager: {
     initialize: (...args: unknown[]) => mockGraphicsInitialize(...args),
     shutdown: (...args: unknown[]) => mockGraphicsShutdown(...args),
+    restoreOutputOnStart: (...args: unknown[]) =>
+      mockGraphicsRestoreOutputOnStart(...args),
   },
 }));
 
@@ -545,18 +555,68 @@ describe("server", () => {
       );
     });
 
-    it("does not start the persisted engine auto-connect at startup (mode_activate owns the Studio restore)", async () => {
-      // Field finding (rc.19, Meeting mode): the startup auto-connect hammered
-      // an unreachable persisted ATEM and every timeout surfaced as an
-      // engine_error toast in the web app although the operator was in a
-      // meeting. The web app now tells the bridge which mode it is in.
+    it("restores the persisted engine at its own start, without a web app (ADR-0014)", async () => {
+      // The field finding of rc.19 (a startup restore of an unreachable ATEM
+      // became engine_error toasts during a meeting) is solved at its root:
+      // background attempts publish no engine_error. So the bridge may
+      // connect what the operator left connected as soon as it runs.
       const { createServer, startServer } = await import("./server.js");
       const config = createBaseConfig();
       const server = await createServer(config);
 
       await startServer(server, config);
 
-      expect(mockEngineStartPersistedAutoConnect).not.toHaveBeenCalled();
+      expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("restores the saved graphics output at its own start, without a web app (ADR-0014)", async () => {
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+
+      await startServer(server, config);
+
+      expect(mockGraphicsRestoreOutputOnStart).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts although restoring the graphics output fails", async () => {
+      mockGraphicsRestoreOutputOnStart.mockRejectedValueOnce(new Error("renderer broke"));
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+
+      await startServer(server, config);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(mockLog.warn).toHaveBeenCalledWith(
+        "[Server] Restoring the graphics output failed: renderer broke",
+      );
+      expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("loads what the connections keep on disk at its start", async () => {
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+
+      await startServer(server, config);
+
+      expect(mockConnectionsLoadStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it("restores the engine although the relay is not connected", async () => {
+      mockRelayConnect.mockImplementationOnce(() => new Promise(() => {}));
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig({
+        relayEnabled: true,
+        bridgeId: "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee",
+      });
+      const server = await createServer(config);
+
+      void startServer(server, config);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(mockEngineStartPersistedAutoConnect).toHaveBeenCalledTimes(1);
     });
 
     it("does not connect relay when relayClient not attached", async () => {
@@ -704,7 +764,9 @@ describe("server", () => {
         "Received SIGTERM, shutting down gracefully..."
       );
       expect(mockEngineBeginShutdown).toHaveBeenCalled();
-      expect(mockEngineDisconnect).toHaveBeenCalled();
+      // A shutdown is not the operator's disconnect: the engine must be
+      // restored after the next start.
+      expect(mockEngineDisconnect).toHaveBeenCalledWith("shutdown");
       expect(mockRelayDisconnect).toHaveBeenCalled();
       expect(order).toEqual([
         "engine.beginShutdown",

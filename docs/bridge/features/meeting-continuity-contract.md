@@ -81,8 +81,11 @@ Verhalten fest, der Fix dreht ihn um.
 | Helfer-Absturz | Helfer +1, Ende `crashed` +1; danach dieselben Kameras offen, dieselbe Programmkamera; Bildalter bis zur Wiederherstellung, Ziel hoechstens 10 s (R8) | Neustart und Wiedereinspielen: CI, echter Code; Dauer und Teams/Zoom: nur Geraet | `meeting-helper-manager.test.ts` (Neustart nach Absturz, Wiedereinspielen samt stable keys, Ende `crashed`), `meeting-command-handler.test.ts` (der gemerkte Aufruf nennt das Geraet, auch wenn der Befehl nur einen Index trug; nach einem Satz die Programmkamera aus der Antwort); Geraet: `helper_kill` | teilweise: die Bridge startet neu und spielt die letzten Kamera-Befehle ein, seit Stufe 3b nach stable key (macOS); die Liste ist unvollstaendig (Audit MGR-7). Dauer nicht gemessen |
 | Kamera abgezogen und wieder eingesteckt | kein Umschnitt, das letzte Bild steht; beim Einstecken dieselbe Kamera per stable key +1 / +0 | Auftragsregeln: CI, echter Code; Auftrag bis zur Rueckkehr, neuer Index: CI, gemeinsame Logik; Geraeteliste und Ereignisse: nur Geraet | `camera_reopen_policy_test`, `camera_set_controller_test` (abgezogen: kein Oeffnen, der Auftrag wartet; wieder da: dieselbe Kamera unter ihrem neuen Index, das Programm folgt dem Geraet; kommt sie unter dem frueheren Index einer anderen offenen Kamera zurueck, behaelt diese ihre Sitzung); Geraet: Kamera-Labor `devices`, `observe` | macOS: ein Auftrag je Geraet (seit Stufe 1b); die zurueckgekehrte Kamera schliesst keine andere mehr (seit Stufe 3b). Am Geraet nicht geprueft. Windows: nicht gemessen |
 
-Nicht Teil des Vertrags: Bridge-Neustart oder Update. Dann endet alles, nichts kommt von selbst
-zurueck (Plan, "Ehrliche Grenzen").
+Bridge-Neustart oder Update: Alles im Helfer endet. Lief eine Kamera und hat der Bediener die
+Engine nicht gestoppt, stellt die Bridge die Sitzung bei ihrem Start wieder her (Format, Kamera,
+Keying, virtuelle Kamera; `MeetingSessionStore`, `restoreOnBoot`; ADR-0014 Stufe 8). Die Luecke
+dazwischen ist nicht Teil des Vertrags und wird nicht gezaehlt. Bildschirmfreigabe und Aufnahme
+kommen nicht von selbst zurueck.
 
 ## Messung am Geraet
 

@@ -21,7 +21,7 @@ HDMI-Ausspielweg zu.
   nur geloggt (ohne Seriennummer).
 - **Kein Adapter-interner Reconnect:** Bei Verbindungsverlust fällt der
   Adapter auf `error`; den Reconnect übernimmt der
-  `EngineConnectionSupervisor` (Backoff, Self-Heal) oberhalb des Adapters.
+  `ConnectionSupervisor` (Backoff, Self-Heal) oberhalb des Adapters.
 - **Firmware-Voraussetzungen:** Fernsteuerung (Companion/StreamDeck-Pfad) ab
   Firmware **1.0.06.748** (Dez 2024); „Video-Eingang als Overlay" ab
   **1.2.04.1163** (Aug 2025). Gerät und Bridge-Rechner müssen im selben Netz

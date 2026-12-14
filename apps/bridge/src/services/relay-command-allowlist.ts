@@ -7,6 +7,9 @@ export const RELAY_COMMAND_ALLOWLIST = [
   "list_outputs",
   // Mode-driven Studio restore – see docs/bridge/features/mode-activation.md
   "mode_activate",
+  // The bridge's connection list – see ADR-0014
+  "connections_get",
+  "connection_set_desired",
   "engine_connect",
   "engine_disconnect",
   "engine_get_status",
