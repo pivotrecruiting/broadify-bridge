@@ -38,6 +38,9 @@ void emitCameraSessionEvent(const char *type, int cameraIndex, const std::string
   emitHelperEvent(event.str());
 }
 
+constexpr const char *kCameraIndexNotAvailable = "Requested camera index is not available.";
+constexpr const char *kCameraNotAvailable = "Requested camera is not available.";
+
 // A colour of its own (FNV-1a of the key) for a device plugged in by script.
 std::array<uint8_t, 3> colorForKey(const std::string &stableKey) {
   uint32_t hash = 2166136261u;
@@ -173,6 +176,7 @@ std::vector<CameraInfo> SyntheticCameraSource::listCameras() {
   std::lock_guard<std::mutex> lock(mutex_);
   ++counters_.listCalls;
   settlePendingProgramLocked(now());
+  refreshListLocked();
   std::vector<CameraInfo> cameras;
   for (size_t index = 0; index < order_.size(); ++index) {
     const SyntheticCameraDevice &device = devices_.at(order_[index]);
@@ -185,7 +189,7 @@ std::vector<CameraInfo> SyntheticCameraSource::listCameras() {
     info.backend = "synthetic";
     info.deviceName = device.label;
     info.available = true;
-    info.active = running_ && programIndex_ == info.cameraIndex;
+    info.active = running_ && programKey_ == device.stableKey;
     info.uhdFps = device.uhdFps;
     info.hasUhdMode = device.hasUhdMode;
     cameras.push_back(std::move(info));
@@ -196,63 +200,96 @@ std::vector<CameraInfo> SyntheticCameraSource::listCameras() {
 }
 
 bool SyntheticCameraSource::selectCamera(int cameraIndex) {
+  return selectCameraDevice(CameraRef{"", cameraIndex});
+}
+
+bool SyntheticCameraSource::selectCameraDevice(const CameraRef &camera) {
   std::lock_guard<std::mutex> lock(mutex_);
   settlePendingProgramLocked(now());
-  if (listedDeviceLocked(cameraIndex) == nullptr) {
-    lastError_ = "Requested camera index is not available.";
+  refreshListLocked();
+  const std::string stableKey = resolveListedLocked(camera);
+  if (stableKey.empty()) {
+    lastError_ = camera.stableKey.empty() ? kCameraIndexNotAvailable : kCameraNotAvailable;
     return false;
   }
-  if (running_ && streams_.count(cameraIndex) == 0u) {
+  return selectListedLocked(stableKey);
+}
+
+bool SyntheticCameraSource::selectListedLocked(const std::string &stableKey) {
+  if (running_ && streams_.count(stableKey) == 0u) {
     lastError_ = "Requested camera is not open; start it instead of selecting it.";
     return false;
   }
   cancelPendingProgramLocked();
-  programIndex_ = cameraIndex;
+  selectedKey_ = stableKey;
+  programIndex_ = listIndexLocked(stableKey);
+  if (running_) {
+    programKey_ = stableKey;
+  }
   lastError_.clear();
   return true;
 }
 
 bool SyntheticCameraSource::start(int cameraIndex, uint32_t width, uint32_t height,
                                   uint32_t fps) {
-  WarmStartTarget target;
-  WarmStartAction action = WarmStartAction::OpenFresh;
-  int resolvedIndex = cameraIndex;
+  return startCameraDevice(CameraRef{"", cameraIndex}, width, height, fps);
+}
+
+bool SyntheticCameraSource::startCameraDevice(const CameraRef &camera, uint32_t width,
+                                              uint32_t height, uint32_t fps) {
+  std::string stableKey;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ++counters_.startCalls;
-    counters_.startedIndices.push_back(cameraIndex);
-    if (resolvedIndex < 0) {
-      resolvedIndex = programIndex_;
+    counters_.startedIndices.push_back(camera.cameraIndex);
+    refreshListLocked();
+    if (camera.stableKey.empty() && camera.cameraIndex < 0) {
+      // No camera named: the one selected or on air last, where its device
+      // is listed, else the camera at the index it had.
+      stableKey = resolveListedLocked(CameraRef{selectedKey_, -1});
+      if (stableKey.empty()) {
+        stableKey = resolveListedLocked(CameraRef{"", programIndex_});
+      }
+    } else {
+      stableKey = resolveListedLocked(camera);
     }
-    const SyntheticCameraDevice *device = listedDeviceLocked(resolvedIndex);
-    if (device == nullptr) {
-      lastError_ = "Requested camera index is not available.";
+    if (stableKey.empty()) {
+      lastError_ = camera.stableKey.empty() ? kCameraIndexNotAvailable : kCameraNotAvailable;
       return false;
     }
+  }
+  return startListed(stableKey, width, height, fps);
+}
+
+bool SyntheticCameraSource::startListed(const std::string &stableKey, uint32_t width,
+                                        uint32_t height, uint32_t fps) {
+  WarmStartTarget target;
+  WarmStartAction action = WarmStartAction::OpenFresh;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
     const TimePoint at = now();
     // A new start replaces a pending switch.
     settlePendingProgramLocked(at);
     cancelPendingProgramLocked();
-    const auto open = streams_.find(resolvedIndex);
+    const auto open = streams_.find(stableKey);
     if (open != streams_.end()) {
       Stream &stream = open->second;
       advanceLocked(stream, at);
       target.open = true;
-      target.isProgram = programIndex_ == resolvedIndex;
-      target.sameSize = stream.stableKey == device->stableKey && stream.width == width &&
-                        stream.height == height && stream.fps == fps;
+      target.isProgram = programKey_ == stableKey;
+      target.sameSize = stream.width == width && stream.height == height && stream.fps == fps;
       target.hasFrame = stream.frames > 0u;
       target.lastFrameNs = timePointNs(stream.lastFrameAt);
       target.starting = at < cameraStartupGraceEnd(stream.openedAt, stream.firstFrameAt);
     }
     action = decideWarmStart(running_, target, timePointNs(at));
     if (action == WarmStartAction::SwitchPointer) {
-      programIndex_ = resolvedIndex;
+      setProgramLocked(open->second);
       lastError_.clear();
       return true;
     }
     if (action == WarmStartAction::SwitchOnFrame) {
-      awaitProgramLocked(resolvedIndex, open->second);
+      awaitProgramLocked(open->second);
       lastError_.clear();
       return true;
     }
@@ -263,12 +300,12 @@ bool SyntheticCameraSource::start(int cameraIndex, uint32_t width, uint32_t heig
   }
   switch (action) {
     case WarmStartAction::OpenFresh:
-      return applySet({resolvedIndex}, width, height, fps);
+      return applySet({stableKey}, "", width, height, fps);
     case WarmStartAction::OpenAndSwap:
-      return openAndTakeProgram(resolvedIndex, width, height, fps, /*awaitFirstFrame=*/true);
+      return openAndTakeProgram(stableKey, width, height, fps, /*awaitFirstFrame=*/true);
     case WarmStartAction::CloseAndOpen:
       // Nothing to protect when the stale camera was the program itself.
-      return openAndTakeProgram(resolvedIndex, width, height, fps,
+      return openAndTakeProgram(stableKey, width, height, fps,
                                 /*awaitFirstFrame=*/!target.isProgram);
     case WarmStartAction::SwitchPointer:
     case WarmStartAction::SwitchOnFrame:
@@ -279,16 +316,46 @@ bool SyntheticCameraSource::start(int cameraIndex, uint32_t width, uint32_t heig
 
 bool SyntheticCameraSource::startSet(const std::vector<int> &cameraIndices, uint32_t width,
                                      uint32_t height, uint32_t fps) {
+  std::vector<CameraRef> cameras;
+  for (const int cameraIndex : cameraIndices) {
+    cameras.push_back(CameraRef{"", cameraIndex});
+  }
+  return startCameraDeviceSet(cameras, width, height, fps);
+}
+
+bool SyntheticCameraSource::startCameraDeviceSet(const std::vector<CameraRef> &cameras,
+                                                 uint32_t width, uint32_t height,
+                                                 uint32_t fps) {
+  std::vector<std::string> requested;
+  std::string missing;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ++counters_.startSetCalls;
-    counters_.lastStartSetIndices = cameraIndices;
+    counters_.lastStartSetIndices.clear();
+    for (const CameraRef &camera : cameras) {
+      counters_.lastStartSetIndices.push_back(camera.cameraIndex);
+    }
+    if (cameras.empty()) {
+      lastError_ = "No cameras requested.";
+      return false;
+    }
+    // Every reference is resolved to its device here, once, against one list.
+    refreshListLocked();
+    for (const CameraRef &camera : cameras) {
+      const std::string stableKey = resolveListedLocked(camera);
+      if (stableKey.empty()) {
+        missing = camera.stableKey.empty() ? kCameraIndexNotAvailable : kCameraNotAvailable;
+        continue;
+      }
+      requested.push_back(stableKey);
+    }
   }
-  return applySet(cameraIndices, width, height, fps);
+  return applySet(requested, missing, width, height, fps);
 }
 
 bool SyntheticCameraSource::reopen(uint32_t width, uint32_t height, uint32_t fps) {
-  std::vector<int> indices;
+  std::vector<std::string> requested;
+  std::string missing;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ++counters_.reopenCalls;
@@ -296,37 +363,59 @@ bool SyntheticCameraSource::reopen(uint32_t width, uint32_t height, uint32_t fps
       lastError_ = "No active camera to reopen.";
       return false;
     }
-    indices.push_back(programIndex_);
+    std::vector<std::string> stableKeys{programKey_};
     for (const auto &entry : streams_) {
-      if (entry.first != programIndex_) {
-        indices.push_back(entry.first);
+      if (entry.first != programKey_) {
+        stableKeys.push_back(entry.first);
+      }
+    }
+    refreshListLocked();
+    for (const std::string &stableKey : stableKeys) {
+      if (listIndexLocked(stableKey) >= 0) {
+        requested.push_back(stableKey);
+      } else {
+        missing = kCameraNotAvailable;
       }
     }
   }
-  return applySet(indices, width, height, fps);
+  return applySet(requested, missing, width, height, fps);
 }
 
 bool SyntheticCameraSource::recoverCamera(int cameraIndex, uint32_t width, uint32_t height,
                                           uint32_t fps) {
+  return recoverCameraDevice(CameraRef{"", cameraIndex}, width, height, fps);
+}
+
+bool SyntheticCameraSource::recoverCameraDevice(const CameraRef &camera, uint32_t width,
+                                                uint32_t height, uint32_t fps) {
   std::lock_guard<std::mutex> lock(mutex_);
   ++counters_.recoverCalls;
   // A frame before the reopen still settles a pending switch; the reopen
   // gives up one that still waits (the next read).
   settlePendingProgramLocked(now());
-  const auto open = streams_.find(cameraIndex);
-  if (!running_ || open == streams_.end()) {
+  Stream *open = streamLocked(camera);
+  if (!running_ || open == nullptr) {
     lastError_ = "Requested camera is not open.";
     return false;
   }
-  const std::string stableKey = open->second.stableKey;
-  closeStreamLocked(open->second);
-  streams_.erase(open);
+  const std::string stableKey = open->stableKey;
+  const int previousIndex = open->cameraIndex;
+  closeStreamLocked(*open);
+  streams_.erase(stableKey);
+  // The reopen finds the device where the list has it now.
+  refreshListLocked();
   std::optional<Stream> stream = openStreamLocked(stableKey, width, height, fps, now());
   if (!stream) {
     setStickyErrorLocked();
     return false;
   }
-  streams_.emplace(cameraIndex, std::move(*stream));
+  if (stream->cameraIndex < 0) {
+    stream->cameraIndex = previousIndex;
+  }
+  if (stableKey == programKey_) {
+    programIndex_ = stream->cameraIndex;
+  }
+  streams_.emplace(stableKey, std::move(*stream));
   return true;
 }
 
@@ -338,6 +427,7 @@ void SyntheticCameraSource::stop() {
   }
   streams_.clear();
   running_ = false;
+  programKey_.clear();
   stickyError_.clear();
   stickyErrorAtMs_ = 0u;
 }
@@ -357,22 +447,28 @@ std::vector<int> SyntheticCameraSource::activeCameraSet() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<int> indices;
   for (const auto &entry : streams_) {
-    indices.push_back(entry.first);
+    indices.push_back(entry.second.cameraIndex);
   }
+  std::sort(indices.begin(), indices.end());
   return indices;
 }
 
 bool SyntheticCameraSource::setProgramCamera(int cameraIndex) {
+  return setProgramCameraDevice(CameraRef{"", cameraIndex});
+}
+
+bool SyntheticCameraSource::setProgramCameraDevice(const CameraRef &camera) {
   std::lock_guard<std::mutex> lock(mutex_);
   ++counters_.programSelectCalls;
-  counters_.lastProgramSelectIndex = cameraIndex;
+  counters_.lastProgramSelectIndex = camera.cameraIndex;
   settlePendingProgramLocked(now());
-  if (streams_.count(cameraIndex) == 0u) {
+  const Stream *stream = streamLocked(camera);
+  if (stream == nullptr) {
     lastError_ = "Requested program camera is not open.";
     return false;
   }
   cancelPendingProgramLocked();
-  programIndex_ = cameraIndex;
+  setProgramLocked(*stream);
   lastError_.clear();
   return true;
 }
@@ -380,19 +476,26 @@ bool SyntheticCameraSource::setProgramCamera(int cameraIndex) {
 bool SyntheticCameraSource::copyLatestFrame(VideoFrame &frame) {
   std::lock_guard<std::mutex> lock(mutex_);
   settlePendingProgramLocked(now());
-  return copyFrameLocked(programIndex_, std::numeric_limits<uint64_t>::max(), frame);
+  return copyFrameLocked(streamLocked(CameraRef{programKey_, -1}),
+                         std::numeric_limits<uint64_t>::max(), frame);
 }
 
 bool SyntheticCameraSource::copyLatestFrameIfNew(uint64_t lastTimestampNs, VideoFrame &frame) {
   std::lock_guard<std::mutex> lock(mutex_);
   settlePendingProgramLocked(now());
-  return copyFrameLocked(programIndex_, lastTimestampNs, frame);
+  return copyFrameLocked(streamLocked(CameraRef{programKey_, -1}), lastTimestampNs, frame);
 }
 
 bool SyntheticCameraSource::copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
                                                 VideoFrame &frame) {
+  return copyLatestFrameFromDevice(CameraRef{"", cameraIndex}, lastTimestampNs, frame);
+}
+
+bool SyntheticCameraSource::copyLatestFrameFromDevice(const CameraRef &camera,
+                                                      uint64_t lastTimestampNs,
+                                                      VideoFrame &frame) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return copyFrameLocked(cameraIndex, lastTimestampNs, frame);
+  return copyFrameLocked(streamLocked(camera), lastTimestampNs, frame);
 }
 
 std::string SyntheticCameraSource::lastError() const {
@@ -413,7 +516,7 @@ uint64_t SyntheticCameraSource::stickyLastErrorAtMs() const {
 std::optional<CameraCaptureFormat> SyntheticCameraSource::programCaptureFormat() const {
   std::lock_guard<std::mutex> lock(mutex_);
   settlePendingProgramLocked(now());
-  const auto program = streams_.find(programIndex_);
+  const auto program = streams_.find(programKey_);
   if (!running_ || program == streams_.end()) {
     return std::nullopt;
   }
@@ -447,8 +550,16 @@ void SyntheticCameraSource::setAudioLevelsEnabled(bool enabled) {
 std::string SyntheticCameraSource::activeCameraStableKey() const {
   std::lock_guard<std::mutex> lock(mutex_);
   settlePendingProgramLocked(now());
-  const auto program = streams_.find(programIndex_);
-  return running_ && program != streams_.end() ? program->second.stableKey : "";
+  return running_ && streams_.count(programKey_) > 0u ? programKey_ : "";
+}
+
+CameraRef SyntheticCameraSource::programCamera() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  settlePendingProgramLocked(now());
+  if (!running_) {
+    return CameraRef{};
+  }
+  return CameraRef{streams_.count(programKey_) > 0u ? programKey_ : "", programIndex_};
 }
 
 std::vector<CameraStreamStatus> SyntheticCameraSource::openCameraStatus() const {
@@ -460,7 +571,7 @@ std::vector<CameraStreamStatus> SyntheticCameraSource::openCameraStatus() const 
     Stream &stream = entry.second;
     advanceLocked(stream, at);
     CameraStreamStatus status;
-    status.cameraIndex = entry.first;
+    status.cameraIndex = stream.cameraIndex;
     status.stableKey = stream.stableKey;
     status.frames = stream.frames;
     status.lastFrameAgeMs =
@@ -474,13 +585,26 @@ std::vector<CameraStreamStatus> SyntheticCameraSource::openCameraStatus() const 
     status.sessionStartedAt = stream.openedAt;
     result.push_back(std::move(status));
   }
+  std::sort(result.begin(), result.end(),
+            [](const CameraStreamStatus &a, const CameraStreamStatus &b) {
+              return a.cameraIndex < b.cameraIndex;
+            });
   return result;
 }
 
 int SyntheticCameraSource::pendingProgramCameraIndex() const {
+  return pendingProgramCamera().cameraIndex;
+}
+
+CameraRef SyntheticCameraSource::pendingProgramCamera() const {
   std::lock_guard<std::mutex> lock(mutex_);
   settlePendingProgramLocked(now());
-  return pendingProgram_ ? pendingProgram_->cameraIndex : -1;
+  if (!pendingProgram_) {
+    return CameraRef{};
+  }
+  const auto open = streams_.find(pendingProgram_->stableKey);
+  return CameraRef{pendingProgram_->stableKey,
+                   open == streams_.end() ? -1 : open->second.cameraIndex};
 }
 
 bool SyntheticCameraSource::cancelPendingProgramSwitch() {
@@ -500,10 +624,10 @@ std::map<int, float> SyntheticCameraSource::cameraAudioLevels() const {
   for (auto &entry : streams_) {
     Stream &stream = entry.second;
     advanceLocked(stream, at);
-    const bool awaited = pendingProgram_ && pendingProgram_->cameraIndex == entry.first;
-    if (cameraHeardByAutoDirector(running_ && entry.first == programIndex_, stream.frames > 0u,
+    const bool awaited = pendingProgram_ && pendingProgram_->stableKey == entry.first;
+    if (cameraHeardByAutoDirector(running_ && entry.first == programKey_, stream.frames > 0u,
                                   awaited)) {
-      levels[entry.first] =
+      levels[stream.cameraIndex] =
           audioLevelsEnabled_ ? devices_.at(stream.stableKey).audioLevel : 0.0f;
     }
   }
@@ -516,50 +640,88 @@ SyntheticCameraSource::TimePoint SyntheticCameraSource::now() const {
   return clock_();
 }
 
+void SyntheticCameraSource::refreshListLocked() const {
+  listed_ = order_;
+  for (auto &entry : streams_) {
+    const int index = listIndexLocked(entry.first);
+    if (index >= 0) {
+      entry.second.cameraIndex = index;
+    }
+  }
+  const int pointer = listIndexLocked(running_ ? programKey_ : selectedKey_);
+  if (pointer >= 0) {
+    programIndex_ = pointer;
+  }
+}
+
+int SyntheticCameraSource::listIndexLocked(const std::string &stableKey) const {
+  const auto listed = std::find(listed_.begin(), listed_.end(), stableKey);
+  return listed == listed_.end() ? -1 : static_cast<int>(listed - listed_.begin());
+}
+
+std::string SyntheticCameraSource::resolveListedLocked(const CameraRef &camera) const {
+  if (!camera.stableKey.empty()) {
+    return listIndexLocked(camera.stableKey) >= 0 ? camera.stableKey : "";
+  }
+  if (camera.cameraIndex < 0 || static_cast<size_t>(camera.cameraIndex) >= listed_.size()) {
+    return "";
+  }
+  return listed_[static_cast<size_t>(camera.cameraIndex)];
+}
+
+SyntheticCameraSource::Stream *SyntheticCameraSource::streamLocked(
+    const CameraRef &camera) const {
+  std::string stableKey = camera.stableKey;
+  if (stableKey.empty()) {
+    if (camera.cameraIndex < 0 || static_cast<size_t>(camera.cameraIndex) >= listed_.size()) {
+      return nullptr;
+    }
+    stableKey = listed_[static_cast<size_t>(camera.cameraIndex)];
+  }
+  const auto open = streams_.find(stableKey);
+  return open == streams_.end() ? nullptr : &open->second;
+}
+
+void SyntheticCameraSource::setProgramLocked(const Stream &stream) const {
+  programKey_ = stream.stableKey;
+  selectedKey_ = stream.stableKey;
+  programIndex_ = stream.cameraIndex;
+}
+
 // The macOS startSet (CameraSetController::openCameraSet) without devices:
-// streams whose size or device changed are closed first, the missing ones
-// are opened (one wait for the slowest), the ones no longer requested are
-// closed in every case, and the call succeeds when any requested camera is
-// open.
-bool SyntheticCameraSource::applySet(const std::vector<int> &cameraIndices, uint32_t width,
+// streams whose size changed are closed first, the missing ones are opened
+// (one wait for the slowest), the ones no longer requested are closed once a
+// requested camera runs, the program stays on its camera while that stays
+// open, and the call succeeds when any requested camera is open. A set of
+// which no requested camera runs closes nothing.
+bool SyntheticCameraSource::applySet(const std::vector<std::string> &requested,
+                                     const std::string &missing, uint32_t width,
                                      uint32_t height, uint32_t fps) {
   CameraSetPlan plan;
-  std::vector<std::pair<int, std::string>> requested;
-  std::vector<int> toOpen;
-  std::string missing;
-  int programBefore = -1;
+  std::vector<std::string> toOpen;
+  std::string programBefore;
+  bool closedForReopen = false;
   std::chrono::milliseconds delay{0};
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    // A set (or a re-plan) defines the program: it replaces a pending switch.
+    if (requested.empty()) {
+      lastError_ = missing.empty() ? "No requested camera is available." : missing;
+      return false;
+    }
+    // A set (or a re-plan) replaces a pending switch.
     settlePendingProgramLocked(now());
     cancelPendingProgramLocked();
-    if (cameraIndices.empty()) {
-      lastError_ = "No cameras requested.";
-      return false;
-    }
-    for (const int index : cameraIndices) {
-      const SyntheticCameraDevice *device = listedDeviceLocked(index);
-      if (device == nullptr) {
-        missing = "Requested camera index is not available.";
-        continue;
-      }
-      requested.emplace_back(index, device->stableKey);
-    }
-    if (requested.empty()) {
-      lastError_ = missing;
-      return false;
-    }
-    std::map<int, OpenCameraStream> openStreams;
+    std::map<std::string, OpenCameraStream> openStreams;
     for (const auto &entry : streams_) {
-      openStreams[entry.first] = OpenCameraStream{entry.second.stableKey, entry.second.width,
-                                                  entry.second.height, entry.second.fps};
+      openStreams[entry.first] =
+          OpenCameraStream{entry.second.width, entry.second.height, entry.second.fps};
     }
-    programBefore = running_ ? programIndex_ : -1;
+    programBefore = running_ ? programKey_ : "";
     plan = planCameraSet(openStreams, requested, width, height, fps);
-    for (const int index : plan.reopen) {
-      closeStreamLocked(streams_.at(index));
-      streams_.erase(index);
+    for (const std::string &stableKey : plan.reopen) {
+      closeStreamLocked(streams_.at(stableKey));
+      streams_.erase(stableKey);
+      closedForReopen = true;
     }
     toOpen = plan.reopen;
     toOpen.insert(toOpen.end(), plan.open.begin(), plan.open.end());
@@ -572,115 +734,125 @@ bool SyntheticCameraSource::applySet(const std::vector<int> &cameraIndices, uint
   std::lock_guard<std::mutex> lock(mutex_);
   const TimePoint at = now();
   std::string openError;
-  for (const int index : toOpen) {
-    const SyntheticCameraDevice *device = listedDeviceLocked(index);
-    std::optional<Stream> stream =
-        device == nullptr ? std::nullopt
-                          : openStreamLocked(device->stableKey, width, height, fps, at);
+  std::vector<Stream> opened;
+  for (const std::string &stableKey : toOpen) {
+    std::optional<Stream> stream = openStreamLocked(stableKey, width, height, fps, at);
     if (!stream) {
-      openError = device == nullptr ? "Requested camera index is not available." : lastError_;
+      openError = lastError_;
       continue;
     }
-    streams_.insert_or_assign(index, std::move(*stream));
+    opened.push_back(std::move(*stream));
   }
-  for (const int index : plan.close) {
-    const auto open = streams_.find(index);
+  std::vector<std::string> openKeys;
+  for (const auto &entry : streams_) {
+    if (std::find(plan.close.begin(), plan.close.end(), entry.first) == plan.close.end()) {
+      openKeys.push_back(entry.first);
+    }
+  }
+  for (const Stream &stream : opened) {
+    openKeys.push_back(stream.stableKey);
+  }
+  const bool anyRequestedOpen =
+      std::any_of(requested.begin(), requested.end(), [&openKeys](const std::string &key) {
+        return std::find(openKeys.begin(), openKeys.end(), key) != openKeys.end();
+      });
+  if (!anyRequestedOpen) {
+    // What runs stays as it is; only a camera this call closed to open it at
+    // another size is gone.
+    lastError_ = !openError.empty() ? openError
+                 : !missing.empty() ? missing
+                                    : "No requested camera could be opened.";
+    if (running_ && closedForReopen && streams_.empty()) {
+      running_ = false;
+    }
+    if (!running_) {
+      programKey_.clear();
+      setStickyErrorLocked();
+    }
+    return false;
+  }
+  for (const std::string &stableKey : plan.close) {
+    const auto open = streams_.find(stableKey);
     if (open != streams_.end()) {
       closeStreamLocked(open->second);
       streams_.erase(open);
     }
   }
-  std::vector<int> openIndices;
-  for (const auto &entry : streams_) {
-    openIndices.push_back(entry.first);
+  for (Stream &stream : opened) {
+    const std::string stableKey = stream.stableKey;
+    streams_.insert_or_assign(stableKey, std::move(stream));
   }
-  programIndex_ = resolveProgramIndexAfterSet(plan, openIndices, programBefore);
-  running_ = !streams_.empty();
-  const bool anyRequestedOpen =
-      std::any_of(requested.begin(), requested.end(), [this](const auto &entry) {
-        return streams_.count(entry.first) > 0u;
-      });
-  if (anyRequestedOpen) {
-    stickyError_.clear();
-    stickyErrorAtMs_ = 0u;
-    lastError_ = !openError.empty() ? openError : missing;
-  } else {
-    lastError_ = !openError.empty() ? openError
-                 : !missing.empty() ? missing
-                                    : "No requested camera could be opened.";
-    if (!running_) {
-      setStickyErrorLocked();
-    }
+  running_ = true;
+  const auto program = streams_.find(resolveProgramAfterSet(plan, openKeys, programBefore));
+  if (program != streams_.end()) {
+    setProgramLocked(program->second);
   }
-  return anyRequestedOpen;
+  stickyError_.clear();
+  stickyErrorAtMs_ = 0u;
+  lastError_ = !openError.empty() ? openError : missing;
+  return true;
 }
 
-bool SyntheticCameraSource::openAndTakeProgram(int cameraIndex, uint32_t width,
+bool SyntheticCameraSource::openAndTakeProgram(const std::string &stableKey, uint32_t width,
                                                uint32_t height, uint32_t fps,
                                                bool awaitFirstFrame) {
   std::chrono::milliseconds delay{0};
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    delay = openDelayLocked({cameraIndex});
+    delay = openDelayLocked({stableKey});
   }
   if (delay.count() > 0) {
     std::this_thread::sleep_for(delay);
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  const SyntheticCameraDevice *device = listedDeviceLocked(cameraIndex);
-  if (device == nullptr) {
-    lastError_ = "Requested camera index is not available.";
-    setStickyErrorLocked();
-    return false;
-  }
-  std::optional<Stream> stream =
-      openStreamLocked(device->stableKey, width, height, fps, now());
+  const SyntheticCameraDevice &device = devices_.at(stableKey);
+  std::optional<Stream> stream = openStreamLocked(stableKey, width, height, fps, now());
   if (!stream) {
     setStickyErrorLocked();
     return false;
   }
   // The frame the macOS switch waits for comes within its wait. A program
-  // pointer that already holds this index (the program camera's session was
+  // pointer that already holds this device (the program camera's session was
   // gone) leaves no other camera to protect: no switch to wait for.
   const bool takesProgramNow =
-      !awaitFirstFrame || programIndex_ == cameraIndex ||
-      (deliversLocked(device->stableKey) &&
-       device->firstFrameDelay <= kWarmStartFirstFrameTimeout);
-  const auto replaced = streams_.find(cameraIndex);
+      !awaitFirstFrame || programKey_ == stableKey ||
+      (deliversLocked(stableKey) && device.firstFrameDelay <= kWarmStartFirstFrameTimeout);
+  const auto replaced = streams_.find(stableKey);
   if (replaced != streams_.end()) {
     closeStreamLocked(replaced->second);
   }
-  streams_.insert_or_assign(cameraIndex, std::move(*stream));
+  streams_.insert_or_assign(stableKey, std::move(*stream));
   running_ = true;
   lastError_.clear();
   if (!takesProgramNow) {
     // Open as a standby; the program moves to it on its first frame.
-    awaitProgramLocked(cameraIndex, streams_.at(cameraIndex));
+    awaitProgramLocked(streams_.at(stableKey));
     return true;
   }
-  programIndex_ = cameraIndex;
+  setProgramLocked(streams_.at(stableKey));
   stickyError_.clear();
   stickyErrorAtMs_ = 0u;
   return true;
 }
 
-void SyntheticCameraSource::awaitProgramLocked(int cameraIndex, const Stream &stream) {
+void SyntheticCameraSource::awaitProgramLocked(const Stream &stream) {
   PendingProgram pending;
-  pending.cameraIndex = cameraIndex;
   pending.stableKey = stream.stableKey;
   pending.sessionId = stream.sessionId;
   pending.framesBefore = stream.frames;
   pending.until =
       warmSwitchDeadline(cameraStartupGraceEnd(stream.openedAt, stream.firstFrameAt), now());
   pendingProgram_ = pending;
-  emitCameraSessionEvent("camera_program_switch_pending", cameraIndex, "first_frame");
+  emitCameraSessionEvent("camera_program_switch_pending", stream.cameraIndex, "first_frame");
 }
 
 void SyntheticCameraSource::cancelPendingProgramLocked() {
   if (!pendingProgram_) {
     return;
   }
-  const int cameraIndex = pendingProgram_->cameraIndex;
+  const auto open = streams_.find(pendingProgram_->stableKey);
+  const int cameraIndex = open == streams_.end() ? listIndexLocked(pendingProgram_->stableKey)
+                                                 : open->second.cameraIndex;
   pendingProgram_.reset();
   emitCameraSessionEvent("camera_program_switch_cancelled", cameraIndex, "replaced");
 }
@@ -690,14 +862,17 @@ void SyntheticCameraSource::settlePendingProgramLocked(TimePoint at) const {
     return;
   }
   const PendingProgram pending = *pendingProgram_;
-  const auto open = streams_.find(pending.cameraIndex);
+  const auto open = streams_.find(pending.stableKey);
   const std::string label = devices_.count(pending.stableKey) > 0u
                                 ? devices_.at(pending.stableKey).label
                                 : pending.stableKey;
   if (!running_ || open == streams_.end() || open->second.sessionId != pending.sessionId) {
     // The session ended before its frame (a stall reopen after its grace).
     pendingProgram_.reset();
-    emitCameraSessionEvent("camera_first_frame_timeout", pending.cameraIndex, label);
+    emitCameraSessionEvent("camera_first_frame_timeout",
+                           open == streams_.end() ? listIndexLocked(pending.stableKey)
+                                                  : open->second.cameraIndex,
+                           label);
     return;
   }
   // Only a frame by the end of the grace moves the program.
@@ -705,19 +880,12 @@ void SyntheticCameraSource::settlePendingProgramLocked(TimePoint at) const {
   advanceLocked(stream, std::min(at, pending.until));
   if (stream.frames > pending.framesBefore) {
     pendingProgram_.reset();
-    programIndex_ = pending.cameraIndex;
-    emitCameraSessionEvent("camera_program_switched", pending.cameraIndex, "first_frame");
+    setProgramLocked(stream);
+    emitCameraSessionEvent("camera_program_switched", stream.cameraIndex, "first_frame");
   } else if (at >= pending.until) {
     pendingProgram_.reset();
-    emitCameraSessionEvent("camera_first_frame_timeout", pending.cameraIndex, label);
+    emitCameraSessionEvent("camera_first_frame_timeout", stream.cameraIndex, label);
   }
-}
-
-const SyntheticCameraDevice *SyntheticCameraSource::listedDeviceLocked(int cameraIndex) const {
-  if (cameraIndex < 0 || static_cast<size_t>(cameraIndex) >= order_.size()) {
-    return nullptr;
-  }
-  return &devices_.at(order_[static_cast<size_t>(cameraIndex)]);
 }
 
 bool SyntheticCameraSource::deliversLocked(const std::string &stableKey) const {
@@ -728,7 +896,7 @@ bool SyntheticCameraSource::deliversLocked(const std::string &stableKey) const {
 void SyntheticCameraSource::changeScriptLocked(const std::function<void()> &change) {
   const TimePoint at = now();
   settlePendingProgramLocked(at);
-  std::map<int, bool> deliveredBefore;
+  std::map<std::string, bool> deliveredBefore;
   for (auto &entry : streams_) {
     advanceLocked(entry.second, at);
     deliveredBefore[entry.first] = deliversLocked(entry.second.stableKey);
@@ -792,6 +960,7 @@ std::optional<SyntheticCameraSource::Stream> SyntheticCameraSource::openStreamLo
   }
   Stream stream;
   stream.stableKey = stableKey;
+  stream.cameraIndex = listIndexLocked(stableKey);
   stream.sessionId = ++nextSessionId_;
   stream.openedAt = at;
   stream.width = width;
@@ -807,23 +976,23 @@ void SyntheticCameraSource::closeStreamLocked(const Stream &stream) {
 }
 
 std::chrono::milliseconds SyntheticCameraSource::openDelayLocked(
-    const std::vector<int> &cameraIndices) const {
+    const std::vector<std::string> &stableKeys) const {
   std::chrono::milliseconds delay{0};
-  for (const int index : cameraIndices) {
-    if (const SyntheticCameraDevice *device = listedDeviceLocked(index)) {
-      delay = std::max(delay, device->openDelay);
+  for (const std::string &stableKey : stableKeys) {
+    const auto device = devices_.find(stableKey);
+    if (device != devices_.end()) {
+      delay = std::max(delay, device->second.openDelay);
     }
   }
   return delay;
 }
 
-bool SyntheticCameraSource::copyFrameLocked(int cameraIndex, uint64_t lastTimestampNs,
+bool SyntheticCameraSource::copyFrameLocked(Stream *open, uint64_t lastTimestampNs,
                                             VideoFrame &frame) {
-  const auto open = streams_.find(cameraIndex);
-  if (open == streams_.end()) {
+  if (open == nullptr) {
     return false;
   }
-  Stream &stream = open->second;
+  Stream &stream = *open;
   advanceLocked(stream, now());
   const uint64_t timestampNs = timePointNs(stream.lastFrameAt);
   if (stream.frames == 0u || timestampNs == lastTimestampNs) {

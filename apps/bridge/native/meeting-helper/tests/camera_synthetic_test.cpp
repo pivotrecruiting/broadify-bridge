@@ -2,7 +2,9 @@
 // requested rate, stall, a mode change, slow and failed open, list reorder
 // and hot-plug, per-session frame age, counted sessions, a slow start with
 // session ids, the fault RPC body, the end of a pending switch by an
-// explicit program choice and the start of a program camera without session.
+// explicit program choice, the start of a program camera without session,
+// and cameras by device: a cut, a frame, a set and a recovery that stay on
+// the same device when the list changes its order.
 #include "capture/camera_synthetic.h"
 #include "helper_common/helper_event_log.h"
 
@@ -27,6 +29,7 @@
 namespace {
 
 using broadify::meeting::CameraCaptureFormat;
+using broadify::meeting::CameraRef;
 using broadify::meeting::CameraStreamStatus;
 using broadify::meeting::SyntheticCameraDevice;
 using broadify::meeting::SyntheticCameraSource;
@@ -166,10 +169,11 @@ int main() {
   CHECK(camera.startSet({0, 1, 2}, 64, 36, 30));
   CHECK(steady_clock::now() - slowStart >= milliseconds(50));
   CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
-  // An unchanged set touches no session; the first camera is the program.
+  // A set touches no session it keeps and leaves the program where it is
+  // (camera b), although b is not its first camera.
   const auto beforeKeep = camera.counters();
   CHECK(camera.startSet({0, 1}, 64, 36, 30));
-  CHECK(camera.activeCameraIndex() == 0);
+  CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "b");
   CHECK(camera.counters().opens == beforeKeep.opens);
   CHECK(camera.counters().closes.at("c") == beforeKeep.closes.at("c") + 1);
 
@@ -180,34 +184,50 @@ int main() {
   CHECK(camera.startSet({0, 1}, 1920, 1080, 30));  // a opens, b does not
   CHECK((camera.activeCameraSet() == std::vector<int>{0}));
   CHECK(contains(camera.lastError(), "b failed to open at 1920x1080"));
+  // The program camera b was closed for the other size and did not come
+  // back: the first requested camera that runs has the program.
+  CHECK(camera.activeCameraIndex() == 0 && camera.activeCameraStableKey() == "a");
   CHECK(camera.startSet({0, 1}, 3840, 2160, 30));
   CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
   CHECK(camera.counters().lastOpenWidth == 3840u);
 
-  // Reorder: the list follows, the open sessions keep the index they were
-  // opened under (as the platform backends do).
+  // Reorder: the list follows, and so does the list index of every open
+  // session and of the program camera, from the next enumeration on. The
+  // sessions themselves stay with their devices.
   camera.setDeviceOrder({"b", "a", "c"});
   {
+    const auto before = camera.counters();
+    CHECK(camera.activeCameraIndex() == 0);  // The list has not been read yet.
     const auto cameras = camera.listCameras();
     CHECK(cameras[0].stableKey == "b" && cameras[1].stableKey == "a");
+    CHECK(cameras[1].active && !cameras[0].active);
     const auto streams = camera.openCameraStatus();
-    CHECK(findStream(streams, 0) != nullptr && findStream(streams, 0)->stableKey == "a");
+    CHECK(findStream(streams, 0) != nullptr && findStream(streams, 0)->stableKey == "b");
+    CHECK(findStream(streams, 1) != nullptr && findStream(streams, 1)->stableKey == "a");
+    CHECK(camera.activeCameraIndex() == 1 && camera.activeCameraStableKey() == "a");
+    CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
+    CHECK(camera.counters().opens == before.opens && camera.counters().closes == before.closes);
   }
-  // Unplug: the session of the missing device stalls. Hot-plug: a new key is
-  // listed with the default script.
+  // Unplug: the session of the missing device stalls and keeps the index it
+  // had last. Hot-plug: a new key is listed with the default script.
   camera.setDeviceOrder({"b", "c", "d"});
   {
-    const uint64_t framesBefore = findStream(camera.openCameraStatus(), 0)->frames;
+    const uint64_t framesBefore = findStream(camera.openCameraStatus(), 1)->frames;
     advance(500);
-    CHECK(findStream(camera.openCameraStatus(), 0)->frames == framesBefore);
+    CHECK(findStream(camera.openCameraStatus(), 1)->frames == framesBefore);
     const auto cameras = camera.listCameras();
     CHECK(cameras.size() == 3u && cameras[2].stableKey == "d");
+    CHECK(findStream(camera.openCameraStatus(), 1)->stableKey == "a");
+    // No index names the unplugged camera any more: index 1 is camera c now,
+    // which is not open.
+    CHECK(!camera.setProgramCamera(1));
+    CHECK(camera.activeCameraStableKey() == "a");
   }
 
   // recoverCamera closes and opens that one session at once.
   {
     const auto before = camera.counters();
-    CHECK(camera.recoverCamera(1, 3840, 2160, 30));
+    CHECK(camera.recoverCamera(0, 3840, 2160, 30));
     const auto after = camera.counters();
     CHECK(after.recoverCalls == before.recoverCalls + 1);
     CHECK(after.closes.at("b") == before.closes.at("b") + 1);
@@ -298,6 +318,7 @@ int main() {
     // An open standby in the pause after its first frame: kept, and the
     // program moves on its second frame.
     CHECK(slowCamera.startSet({0, 1}, 64, 36, 30));
+    CHECK(slowCamera.setProgramCamera(0));
     CHECK(slowCamera.activeCameraIndex() == 0);
     step(2500);
     CHECK(slowCamera.start(1, 64, 36, 30));
@@ -529,6 +550,117 @@ int main() {
     CHECK(findStream(goneCamera.openCameraStatus(), 1)->frames > 0u);
     CHECK(eventsOf(since, "camera_program_switch_pending") == 0);
     CHECK(eventsOf(since, "camera_first_frame_timeout") == 0);
+  }
+
+  // Cameras by device (rule R6): a cut, a frame, a set and a recovery name
+  // their camera by its stable key and stay on that device when the list
+  // changes its order; the index that travels along is not used then. An
+  // index alone means the device at that position of the list as last read.
+  {
+    std::atomic<int64_t> deviceMs{300'000};
+    SyntheticCameraSource deviceCamera({device("a", 200), device("b", 100), device("c", 50)},
+                                       [&deviceMs] {
+                                         return steady_clock::time_point{} +
+                                                milliseconds(deviceMs.load());
+                                       });
+    const auto redOf = [&deviceCamera](const CameraRef &ref) {
+      VideoFrame picture;
+      return deviceCamera.copyLatestFrameFromDevice(ref, 0u, picture) ? int{picture.rgba[0]} : -1;
+    };
+    CHECK(deviceCamera.startCameraDeviceSet({{"a", 0}, {"b", 1}, {"c", 2}}, 64, 36, 30));
+    CHECK(deviceCamera.activeCameraStableKey() == "a" && deviceCamera.activeCameraIndex() == 0);
+    CHECK(deviceCamera.counters().lastStartSetIndices == (std::vector<int>{0, 1, 2}));
+    deviceMs += 100;
+    const auto before = deviceCamera.counters();
+    const auto untouched = [&] {
+      return deviceCamera.counters().opens == before.opens &&
+             deviceCamera.counters().closes == before.closes;
+    };
+
+    deviceCamera.setDeviceOrder({"c", "a", "b"});
+    // A cut by stable key with the index the camera had before: camera b,
+    // not camera a, which sits at index 1 now.
+    CHECK(deviceCamera.setProgramCameraDevice({"b", 1}));
+    CHECK(deviceCamera.activeCameraStableKey() == "b");
+    CHECK(deviceCamera.programCamera().stableKey == "b");
+    CHECK(deviceCamera.counters().lastProgramSelectIndex == 1);
+    // The list has not been read since the reorder: an index alone still
+    // means the list as last read (index 0 was camera a).
+    CHECK(deviceCamera.setProgramCamera(0));
+    CHECK(deviceCamera.activeCameraStableKey() == "a");
+    // Read: indices are those of the new list.
+    (void)deviceCamera.listCameras();
+    CHECK(deviceCamera.activeCameraIndex() == 1);
+    CHECK(deviceCamera.setProgramCamera(0));
+    CHECK(deviceCamera.activeCameraStableKey() == "c" && deviceCamera.activeCameraIndex() == 0);
+    CHECK(deviceCamera.programCamera().cameraIndex == 0);
+    // A frame of one camera (picture-in-picture) by its device.
+    deviceMs += 100;
+    CHECK(redOf({"a", 0}) == 200 && redOf({"b", 0}) == 100 && redOf({"c", 1}) == 50);
+    CHECK(redOf({"", 2}) == 100);  // By index: camera b sits at index 2 now.
+    CHECK(redOf({"missing", 0}) == -1);
+    // A key that is not open or not listed is refused; the index beside it
+    // is not used.
+    CHECK(!deviceCamera.setProgramCameraDevice({"missing", 1}));
+    CHECK(deviceCamera.activeCameraStableKey() == "c");
+    CHECK(!deviceCamera.startCameraDevice({"missing", 1}, 64, 36, 30));
+    CHECK(deviceCamera.lastError() == "Requested camera is not available.");
+    CHECK(!deviceCamera.selectCameraDevice({"missing", 1}));
+    // start and select of an open camera by key: only the program moves.
+    CHECK(deviceCamera.startCameraDevice({"b", 1}, 64, 36, 30));
+    CHECK(deviceCamera.activeCameraStableKey() == "b" && deviceCamera.activeCameraIndex() == 2);
+    CHECK(deviceCamera.selectCameraDevice({"a", 0}));
+    CHECK(deviceCamera.activeCameraStableKey() == "a" && deviceCamera.activeCameraIndex() == 1);
+    CHECK(untouched());
+
+    // The set sent again with the indices of the old list and the same
+    // stable keys: every camera is kept, the program stays.
+    CHECK(deviceCamera.startCameraDeviceSet({{"a", 0}, {"b", 1}, {"c", 2}}, 64, 36, 30));
+    CHECK(untouched() && deviceCamera.activeCameraStableKey() == "a");
+    CHECK((deviceCamera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+    // The same by index only means the cameras at those positions of the
+    // current list: the same three devices, nothing to do.
+    CHECK(deviceCamera.startSet({0, 1, 2}, 64, 36, 30));
+    CHECK(untouched() && deviceCamera.activeCameraStableKey() == "a");
+
+    // A recovery by stable key after another reorder reopens that device and
+    // no other; the program camera stays the program.
+    deviceCamera.setDeviceOrder({"b", "c", "a"});
+    CHECK(deviceCamera.recoverCameraDevice({"a", 1}, 64, 36, 30));
+    {
+      const auto after = deviceCamera.counters();
+      CHECK(after.opens.at("a") == before.opens.at("a") + 1 && after.closes.at("a") == 1);
+      CHECK(after.opens.at("b") == before.opens.at("b") && after.closes.count("b") == 0u);
+      CHECK(after.opens.at("c") == before.opens.at("c") && after.closes.count("c") == 0u);
+    }
+    CHECK(deviceCamera.activeCameraStableKey() == "a" && deviceCamera.activeCameraIndex() == 2);
+    CHECK((deviceCamera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+
+    // A set of which no requested camera opens closes nothing: the cameras
+    // that run keep their sessions and the program, and no sticky error says
+    // the camera is off.
+    CHECK(deviceCamera.updateDevice("d", [](SyntheticCameraDevice &) {}) == false);
+    deviceCamera.setDeviceOrder({"b", "c", "a", "d"});
+    CHECK(deviceCamera.updateDevice("d", [](SyntheticCameraDevice &script) {
+      script.openFails = true;
+    }));
+    const auto beforeFailure = deviceCamera.counters();
+    CHECK(!deviceCamera.startCameraDeviceSet({{"d", 3}}, 64, 36, 30));
+    CHECK(contains(deviceCamera.lastError(), "d failed to open"));
+    CHECK(deviceCamera.stickyLastError().empty());
+    CHECK(deviceCamera.isRunning() && deviceCamera.activeCameraStableKey() == "a");
+    CHECK(deviceCamera.counters().closes == beforeFailure.closes);
+    CHECK((deviceCamera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+    // With a camera that opens beside the failing one the set stands: the
+    // camera it no longer asks for closes, the program stays on camera a.
+    CHECK(deviceCamera.startCameraDeviceSet({{"d", 3}, {"b", 0}, {"a", 2}}, 64, 36, 30));
+    CHECK(deviceCamera.activeCameraStableKey() == "a");
+    CHECK((deviceCamera.activeCameraSet() == std::vector<int>{0, 2}));
+    CHECK(deviceCamera.counters().closes.at("c") == 1);
+    // A set that drops the camera on air: the first requested camera that
+    // runs takes the program.
+    CHECK(deviceCamera.startCameraDeviceSet({{"c", 1}, {"b", 0}}, 64, 36, 30));
+    CHECK(deviceCamera.activeCameraStableKey() == "c" && deviceCamera.activeCameraIndex() == 1);
   }
 
   std::cout << "camera_synthetic_test passed\n";

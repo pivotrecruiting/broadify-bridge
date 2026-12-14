@@ -30,8 +30,9 @@ struct CameraDeviceSession {
 };
 
 // What the controller asks a backend to open: the device by its id, the
-// camera index it has in the enumeration of this call (events carry it) and
-// the size and rate the capture plan asks for.
+// camera index it has in the enumeration of this call (events carry it; the
+// device is never looked up by it) and the size and rate the capture plan
+// asks for.
 struct CameraSessionRequest {
   int cameraIndex = -1;
   std::string cameraId;
@@ -58,7 +59,9 @@ class CameraSessionBackend {
   virtual bool ensureAccess() = 0;
 
   // The present camera devices in enumeration order, `active` left false
-  // (the controller marks the program camera).
+  // (the controller marks the program camera). `cameraId` is the identity
+  // the controller keys everything by, and it is what the controller reports
+  // as the stable key: a backend sets `stableKey` to the same value.
   virtual std::vector<CameraInfo> listDevices() = 0;
 
   // Creates the capture session of one device, not started and delivering
@@ -103,10 +106,18 @@ void emitCameraSessionEvent(const char *type, int cameraIndex, const std::string
 // by side, platform-neutral over CameraSessionBackend: which cameras are
 // open, which one is the program, and every way that changes.
 //
+// - Cameras by device (rule R6 of the camera cleanup plan): sessions, the
+//   program camera, a pending switch and a reopen are held by device id. A
+//   list index is derived from the newest enumeration and only reported; a
+//   call that names a camera by index is resolved to the device at that
+//   position of the list, once, at its entry (the calls by CameraRef take
+//   the device and use the index only when the reference has no key).
 // - Additive set (camera_set_plan.h): cameras that run as requested stay
-//   untouched, missing ones open beside them, a camera whose size or device
-//   changed is closed first and opened again, cameras no longer requested
-//   close once the new sessions run.
+//   untouched, missing ones open beside them, a camera whose size changed is
+//   closed first and opened again, cameras no longer requested close once
+//   the set stands. A set does not move the program off a camera that stays
+//   open; a set of which no camera opens closes nothing; a set that drops
+//   the camera on air keeps it until its successor delivered a frame.
 // - Warm program switch (camera_warm_switch.h): a camera that is open and
 //   delivering only gets the program pointer; a closed one opens beside the
 //   running program camera and takes over on its first frame; a switch
@@ -130,36 +141,51 @@ class CameraSetController {
   CameraSetController &operator=(const CameraSetController &) = delete;
 
   // --- Control calls (CameraSource) -----------------------------------------
-  // A control call's enumeration: sets or clears the error it reports and
-  // marks the program camera.
+  // A control call's enumeration: sets or clears the error it reports,
+  // marks the program camera, and is the list every index refers to from
+  // then on.
   std::vector<CameraInfo> listCameras();
   // Records the program camera for the next start while nothing runs. While
   // a camera runs the pointer only moves to an OPEN camera (seamless cut);
   // the control server opens a closed one through start() instead, so the
   // program never points at a camera without a session (ADR-0012).
   bool selectCamera(int cameraIndex);
+  bool selectCameraDevice(const CameraRef &camera);
   // Warm program switch (camera_warm_switch.h). Other open cameras stay open
-  // as warm standbys.
+  // as warm standbys. A negative index: the camera selected or on air last.
   bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps);
+  bool startCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
+                         uint32_t fps);
   // Additive set; ends the reopen jobs of the present devices it does not
   // ask for.
   bool startSet(const std::vector<int> &cameraIndices, uint32_t width, uint32_t height,
                 uint32_t fps);
+  bool startCameraDeviceSet(const std::vector<CameraRef> &cameras, uint32_t width,
+                            uint32_t height, uint32_t fps);
   // Opens the set again in another size (a plan change): reopens exactly the
   // streams whose size differs, program camera first, and ends no reopen job.
   bool reopen(uint32_t width, uint32_t height, uint32_t fps);
   // Asynchronous recovery of ONE camera by its device id (a stall reported by
   // the program loop).
   bool recoverCamera(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps);
+  bool recoverCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
+                           uint32_t fps);
   void stop();
   bool setProgramCamera(int cameraIndex);
+  bool setProgramCameraDevice(const CameraRef &camera);
   bool cancelPendingProgramSwitch();
 
   // --- Status (CameraSource) ------------------------------------------------
   bool isRunning() const;
+  // List indices as of the newest enumeration; a device that is not listed
+  // any more (unplugged) keeps the index it had last.
   int activeCameraIndex() const;
   std::vector<int> activeCameraSet() const;
   std::string activeCameraStableKey() const;
+  // The program camera and the camera a pending warm switch waits for, by
+  // device and list index, each read in one step.
+  CameraRef programCamera() const;
+  CameraRef pendingProgramCamera() const;
   std::vector<CameraStreamStatus> openCameraStatus() const;
   std::vector<std::string> pendingCameraOpens() const;
   int pendingProgramCameraIndex() const;
@@ -179,6 +205,8 @@ class CameraSetController {
   bool copyLatestFrame(VideoFrame &frame);
   bool copyLatestFrameIfNew(uint64_t lastTimestampNs, VideoFrame &frame);
   bool copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs, VideoFrame &frame);
+  bool copyLatestFrameFromDevice(const CameraRef &camera, uint64_t lastTimestampNs,
+                                 VideoFrame &frame);
 
   // --- From the backend -----------------------------------------------------
   void setPermissionStatus(const std::string &status);
@@ -222,6 +250,8 @@ class CameraSetController {
   // One open camera session and what it delivered.
   struct Stream {
     uint64_t token = 0;
+    // The device's list index as of the newest enumeration that listed it
+    // (refreshListLocked); reported and carried by events, never a key.
     int cameraIndex = -1;
     std::string cameraId;
     std::string label;
@@ -286,6 +316,7 @@ class CameraSetController {
   // meanwhile; the worker goes on with the jobs of other devices.
   struct ReopenWait {
     CameraReopenJob job;
+    // The device's list index when the attempt began, for its events.
     int cameraIndex = -1;
     std::string label;
     std::shared_ptr<Stream> stream;
@@ -296,8 +327,22 @@ class CameraSetController {
   // worker's leaves it alone, so the error a control call reports is its own
   // (the worker reports through the sticky error and its events).
   std::vector<CameraInfo> enumerateCameras(bool controlCall);
-  bool openCameraSet(const std::vector<int> &cameraIndices, uint32_t width, uint32_t height,
-                     uint32_t fps, CameraSetCall call);
+  // Takes `cameras` as the list every index refers to: the list index of
+  // each open stream and of the program camera follows it.
+  void refreshListLocked(const std::vector<CameraInfo> &cameras);
+  // The committed stream a reference names: by its device, or, without a
+  // key, the device at that index of the newest enumeration.
+  std::shared_ptr<Stream> committedLocked(const CameraRef &camera) const;
+  // The program moves to the committed `stream`.
+  void setProgramLocked(const Stream &stream);
+  bool selectListedCamera(const CameraInfo &camera);
+  bool startListedCamera(const std::vector<CameraInfo> &cameras, const CameraInfo &camera,
+                         uint32_t width, uint32_t height, uint32_t fps);
+  // `requested`: the listed cameras of the request, in its order; `missing`:
+  // the error of a requested camera that is not listed, empty when all are.
+  bool openCameraSet(const std::vector<CameraInfo> &cameras,
+                     const std::vector<CameraInfo> &requested, const std::string &missing,
+                     uint32_t width, uint32_t height, uint32_t fps, CameraSetCall call);
   bool reopenWantedLocked(const std::string &cameraId) const;
   void setErrorLocked(const std::string &error);
   void setStickyErrorLocked(const std::string &error);
@@ -309,6 +354,9 @@ class CameraSetController {
   std::shared_ptr<Stream> openStream(int cameraIndex, const std::string &cameraId,
                                      uint32_t width, uint32_t height, uint32_t fps,
                                      std::string &error);
+  // Commits `stream` as the session of its device and returns the session it
+  // replaces, if any, for the caller to close.
+  std::shared_ptr<Stream> commitLocked(const std::shared_ptr<Stream> &stream);
   void startStreams(const std::vector<std::shared_ptr<Stream>> &streams);
   bool openAndTakeProgram(const CameraInfo &camera, uint32_t width, uint32_t height,
                           uint32_t fps, bool awaitFirstFrame);
@@ -344,17 +392,26 @@ class CameraSetController {
   // that waits for it answers success, not a missing frame.
   uint64_t cancelledProgramToken_ = 0;
   bool running_ = false;
-  int programIndex_ = 0;
-  // Device id of the program camera: the identity a reopen follows.
+  // Device id of the program camera: the identity every cut, set and reopen
+  // follows. It stays while the device has no session (a reopen job brings
+  // it back) and is empty while nothing runs.
   std::string programCameraId_;
+  // The camera a start without a camera opens: the program camera, or the
+  // one selectCamera recorded while nothing ran. Kept over a stop.
+  std::string selectedCameraId_;
+  // List index of that camera as of the newest enumeration that listed it.
+  int programIndex_ = 0;
+  // The devices of the newest enumeration by their list index: what an
+  // index names.
+  std::map<int, std::string> listedIds_;
   std::string lastError_;
   std::string stickyError_;
   uint64_t stickyErrorAtMs_ = 0;
   std::string permissionStatus_ = "unknown";
   bool audioLevelsEnabled_ = false;
-  // All committed cameras by index. programIndex_ selects which one feeds
-  // copyLatestFrame (the program feed).
-  std::map<int, std::shared_ptr<Stream>> streams_;
+  // All committed cameras by device id. programCameraId_ selects which one
+  // feeds copyLatestFrame (the program feed).
+  std::map<std::string, std::shared_ptr<Stream>> streams_;
   // Every live stream by token, committed and pending alike: frames are
   // published into this map.
   std::map<uint64_t, std::shared_ptr<Stream>> streamsByToken_;

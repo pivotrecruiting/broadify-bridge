@@ -875,8 +875,10 @@ if(MEETING_HELPER_BUILD_TESTS)
     target_link_libraries(frame_pipeline_loop_test PRIVATE pthread dl)
   endif()
   add_test(NAME frame_pipeline_loop_test COMMAND frame_pipeline_loop_test)
+  # About sixty seconds of wall time (stall windows and slow-start waits in
+  # real time); the timeout leaves room for a loaded machine.
   set_tests_properties(frame_pipeline_loop_test PROPERTIES
-    TIMEOUT 60
+    TIMEOUT 120
     ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0;BROADIFY_MEETING_GPU_COMPOSITOR_D3D11=0"
   )
 

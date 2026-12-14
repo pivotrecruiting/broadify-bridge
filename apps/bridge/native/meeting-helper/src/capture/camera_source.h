@@ -91,6 +91,29 @@ struct CameraStreamStatus {
   std::chrono::steady_clock::time_point sessionStartedAt{};
 };
 
+// A camera as a caller names it: its device (the stable key listCameras
+// reports) and the list index that travels along (the position the camera
+// had in the list the caller read). A backend that keys its sessions by
+// device (macOS, the test camera) goes by the key and takes the index only
+// when the key is empty; a backend that keys them by list position (Windows
+// until its package, the stub) goes by the index.
+struct CameraRef {
+  std::string stableKey;
+  int cameraIndex = -1;
+
+  // Names a camera at all.
+  bool valid() const { return !stableKey.empty() || cameraIndex >= 0; }
+};
+
+// Whether two references name the same camera: by device when both carry a
+// stable key, else by list index.
+inline bool sameCamera(const CameraRef &a, const CameraRef &b) {
+  if (!a.stableKey.empty() && !b.stableKey.empty()) {
+    return a.stableKey == b.stableKey;
+  }
+  return a.cameraIndex >= 0 && a.cameraIndex == b.cameraIndex;
+}
+
 struct VideoFrame {
   uint32_t width = 0;
   uint32_t height = 0;
@@ -198,6 +221,51 @@ class CameraSource {
   // program select, an auto-director cut and a stop end a pending switch in
   // the backend itself, with the same event. False when none was pending.
   virtual bool cancelPendingProgramSwitch() { return false; }
+
+  // --- Cameras by device (camera cleanup plan, rule R6) ----------------------
+  // The calls above name a camera by its list index; these name it by a
+  // CameraRef. The control server and the program loop use these only. The
+  // defaults go by the index, so a backend that keys its sessions by list
+  // position behaves as before; a backend that keys them by device overrides
+  // them and resolves an index-only reference once, at its entry.
+
+  // The program camera and the camera a pending warm switch waits for, each
+  // read in one step; an empty reference when there is none. A backend that
+  // does not name its devices leaves the stable key empty.
+  virtual CameraRef programCamera() const {
+    return CameraRef{activeCameraStableKey(), activeCameraIndex()};
+  }
+  virtual CameraRef pendingProgramCamera() const {
+    return CameraRef{"", pendingProgramCameraIndex()};
+  }
+  virtual bool selectCameraDevice(const CameraRef &camera) {
+    return selectCamera(camera.cameraIndex);
+  }
+  virtual bool startCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
+                                 uint32_t fps) {
+    return start(camera.cameraIndex, width, height, fps);
+  }
+  // The first camera becomes the program when no camera runs.
+  virtual bool startCameraDeviceSet(const std::vector<CameraRef> &cameras, uint32_t width,
+                                    uint32_t height, uint32_t fps) {
+    std::vector<int> indices;
+    indices.reserve(cameras.size());
+    for (const CameraRef &camera : cameras) {
+      indices.push_back(camera.cameraIndex);
+    }
+    return startSet(indices, width, height, fps);
+  }
+  virtual bool setProgramCameraDevice(const CameraRef &camera) {
+    return setProgramCamera(camera.cameraIndex);
+  }
+  virtual bool copyLatestFrameFromDevice(const CameraRef &camera, uint64_t lastTimestampNs,
+                                         VideoFrame &frame) {
+    return copyLatestFrameFrom(camera.cameraIndex, lastTimestampNs, frame);
+  }
+  virtual bool recoverCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
+                                   uint32_t fps) {
+    return recoverCamera(camera.cameraIndex, width, height, fps);
+  }
 
   // --- Recovery -------------------------------------------------------------
   // Reopen ONE camera by its stable identity after a stall, a runtime error

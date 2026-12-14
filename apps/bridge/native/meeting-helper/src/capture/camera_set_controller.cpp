@@ -29,14 +29,19 @@ const CameraInfo *findCamera(const std::vector<CameraInfo> &cameras, int cameraI
   return it == cameras.end() ? nullptr : &*it;
 }
 
+// The listed camera a device id names. A backend reports the id as its
+// stable key too (CameraSessionBackend::listDevices); both are matched.
 const CameraInfo *findCameraById(const std::vector<CameraInfo> &cameras,
                                  const std::string &cameraId) {
   const auto it = std::find_if(cameras.begin(), cameras.end(),
                                [&cameraId](const CameraInfo &info) {
-                                 return info.cameraId == cameraId;
+                                 return info.cameraId == cameraId || info.stableKey == cameraId;
                                });
   return it == cameras.end() ? nullptr : &*it;
 }
+
+constexpr const char *kCameraIndexNotAvailable = "Requested camera index is not available.";
+constexpr const char *kCameraNotAvailable = "Requested camera is not available.";
 
 }  // namespace
 
@@ -91,8 +96,9 @@ std::vector<CameraInfo> CameraSetController::enumerateCameras(bool controlCall) 
   std::vector<CameraInfo> cameras = backend_.listDevices();
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    refreshListLocked(cameras);
     for (CameraInfo &info : cameras) {
-      info.active = running_ && programIndex_ == info.cameraIndex;
+      info.active = running_ && info.cameraId == programCameraId_;
     }
   }
   if (controlCall) {
@@ -103,30 +109,147 @@ std::vector<CameraInfo> CameraSetController::enumerateCameras(bool controlCall) 
   return cameras;
 }
 
+// The list index is a property of the list, not of a session: every stream
+// and the program camera take the index their device has in `cameras`. A
+// device that is not listed (unplugged) keeps the index it had last, and no
+// index names it any more. Caller holds mutex_.
+void CameraSetController::refreshListLocked(const std::vector<CameraInfo> &cameras) {
+  listedIds_.clear();
+  for (const CameraInfo &info : cameras) {
+    listedIds_[info.cameraIndex] = info.cameraId;
+  }
+  for (const auto &entry : streamsByToken_) {
+    if (const CameraInfo *info = findCameraById(cameras, entry.second->cameraId)) {
+      entry.second->cameraIndex = info->cameraIndex;
+    }
+  }
+  const std::string &pointer = running_ ? programCameraId_ : selectedCameraId_;
+  if (const CameraInfo *info = findCameraById(cameras, pointer)) {
+    programIndex_ = info->cameraIndex;
+  }
+}
+
+std::shared_ptr<CameraSetController::Stream> CameraSetController::committedLocked(
+    const CameraRef &camera) const {
+  std::string cameraId = camera.stableKey;
+  if (cameraId.empty()) {
+    const auto listed = listedIds_.find(camera.cameraIndex);
+    if (listed == listedIds_.end()) {
+      return nullptr;
+    }
+    cameraId = listed->second;
+  }
+  const auto it = streams_.find(cameraId);
+  return it == streams_.end() ? nullptr : it->second;
+}
+
+void CameraSetController::setProgramLocked(const Stream &stream) {
+  programCameraId_ = stream.cameraId;
+  selectedCameraId_ = stream.cameraId;
+  programIndex_ = stream.cameraIndex;
+}
+
+std::shared_ptr<CameraSetController::Stream> CameraSetController::commitLocked(
+    const std::shared_ptr<Stream> &stream) {
+  std::shared_ptr<Stream> &slot = streams_[stream->cameraId];
+  std::shared_ptr<Stream> replaced = slot != stream ? slot : nullptr;
+  slot = stream;
+  return replaced;
+}
+
 bool CameraSetController::selectCamera(int cameraIndex) {
   const std::vector<CameraInfo> cameras = listCameras();
   const CameraInfo *camera = findCamera(cameras, cameraIndex);
   if (camera == nullptr) {
-    setError("Requested camera index is not available.");
+    setError(kCameraIndexNotAvailable);
     return false;
   }
+  return selectListedCamera(*camera);
+}
 
+bool CameraSetController::selectCameraDevice(const CameraRef &ref) {
+  if (ref.stableKey.empty()) {
+    return selectCamera(ref.cameraIndex);
+  }
+  const std::vector<CameraInfo> cameras = listCameras();
+  const CameraInfo *camera = findCameraById(cameras, ref.stableKey);
+  if (camera == nullptr) {
+    // Never the camera at the index that travels along: it may be another
+    // device by now.
+    setError(kCameraNotAvailable);
+    return false;
+  }
+  return selectListedCamera(*camera);
+}
+
+bool CameraSetController::selectListedCamera(const CameraInfo &camera) {
   PendingProgramEnd cancelled;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (running_ && streams_.count(camera->cameraIndex) == 0) {
+    if (running_ && streams_.count(camera.cameraId) == 0u) {
       setErrorLocked("Requested camera is not open; start it instead of selecting it.");
       return false;
     }
     cancelled = takePendingProgramLocked();
-    programIndex_ = camera->cameraIndex;
+    selectedCameraId_ = camera.cameraId;
+    programIndex_ = camera.cameraIndex;
     if (running_) {
-      programCameraId_ = streams_[programIndex_]->cameraId;
+      programCameraId_ = camera.cameraId;
     }
     lastError_.clear();
   }
   emitPendingProgramEnd(cancelled);
   return true;
+}
+
+bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height,
+                                uint32_t fps) {
+  if (!backend_.ensureAccess()) {
+    setError("Camera permission was not granted.", "denied");
+    return false;
+  }
+  const std::vector<CameraInfo> cameras = listCameras();
+  const CameraInfo *camera = nullptr;
+  if (cameraIndex < 0) {
+    // No camera named: the one selected or on air last, where its device is
+    // listed, else the camera at the index it had.
+    std::string selected;
+    int lastIndex = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      selected = selectedCameraId_;
+      lastIndex = programIndex_;
+    }
+    camera = selected.empty() ? nullptr : findCameraById(cameras, selected);
+    if (camera == nullptr) {
+      camera = findCamera(cameras, lastIndex);
+    }
+  } else {
+    camera = findCamera(cameras, cameraIndex);
+  }
+  if (camera == nullptr) {
+    setError(kCameraIndexNotAvailable);
+    return false;
+  }
+  return startListedCamera(cameras, *camera, width, height, fps);
+}
+
+bool CameraSetController::startCameraDevice(const CameraRef &ref, uint32_t width,
+                                            uint32_t height, uint32_t fps) {
+  if (ref.stableKey.empty()) {
+    return start(ref.cameraIndex, width, height, fps);
+  }
+  if (!backend_.ensureAccess()) {
+    setError("Camera permission was not granted.", "denied");
+    return false;
+  }
+  const std::vector<CameraInfo> cameras = listCameras();
+  const CameraInfo *camera = findCameraById(cameras, ref.stableKey);
+  if (camera == nullptr) {
+    setError(kCameraNotAvailable);
+    return false;
+  }
+  return startListedCamera(cameras, *camera, width, height, fps);
 }
 
 // A camera that is open and delivering only gets the program pointer; a
@@ -135,28 +258,14 @@ bool CameraSetController::selectCamera(int cameraIndex) {
 // over on its next frame; the program camera itself, when stale or at
 // another size, is closed and opened again. A camera that has not delivered
 // within the call's wait stays open and the switch stays pending.
-bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height,
-                                uint32_t fps) {
-  int resolvedIndex = cameraIndex;
-  if (resolvedIndex < 0) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    resolvedIndex = programIndex_;
-  }
-  if (!backend_.ensureAccess()) {
-    setError("Camera permission was not granted.", "denied");
-    return false;
-  }
-  const std::vector<CameraInfo> cameras = listCameras();
-  const CameraInfo *camera = findCamera(cameras, resolvedIndex);
-  if (camera == nullptr) {
-    setError("Requested camera index is not available.");
-    return false;
-  }
+bool CameraSetController::startListedCamera(const std::vector<CameraInfo> &cameras,
+                                            const CameraInfo &camera, uint32_t width,
+                                            uint32_t height, uint32_t fps) {
   // Holds this device only: a reopen attempt of another camera neither
   // delays this call nor is stopped by it. (The end of this device's own
   // attempt, once its session delivered, waits while the one reopen worker
   // opens another camera; this call waits for that end.)
-  const ControlOpen control(*this, {{camera->cameraId}, /*wholeSet=*/false});
+  const ControlOpen control(*this, {{camera.cameraId}, /*wholeSet=*/false});
 
   WarmStartTarget target;
   bool running = false;
@@ -169,14 +278,13 @@ bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height
     cancelled = takePendingProgramLocked();
     running = running_;
     generation = sessionGeneration_;
-    const auto it = streams_.find(resolvedIndex);
+    const auto it = streams_.find(camera.cameraId);
     if (it != streams_.end()) {
       const Stream &stream = *it->second;
       targetStream = it->second;
       target.open = true;
-      target.isProgram = programIndex_ == resolvedIndex;
-      target.sameSize = stream.cameraId == camera->cameraId &&
-                        stream.requestedWidth == width && stream.requestedHeight == height &&
+      target.isProgram = programCameraId_ == camera.cameraId;
+      target.sameSize = stream.requestedWidth == width && stream.requestedHeight == height &&
                         stream.requestedFps == fps;
       target.hasFrame = stream.hasFrame;
       target.lastFrameNs = stream.latestFrame.timestampNs;
@@ -186,24 +294,23 @@ bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height
   emitPendingProgramEnd(cancelled);
   switch (decideWarmStart(running, target, nowNs())) {
     case WarmStartAction::OpenFresh:
-      return startSet({resolvedIndex}, width, height, fps);
+      return openCameraSet(cameras, {camera}, "", width, height, fps, CameraSetCall::Set);
     case WarmStartAction::SwitchPointer: {
       std::lock_guard<std::mutex> lock(mutex_);
-      programIndex_ = resolvedIndex;
-      programCameraId_ = camera->cameraId;
+      setProgramLocked(*targetStream);
       lastError_.clear();
-      emitCameraSessionEvent("camera_program_switched", resolvedIndex, "warm");
+      emitCameraSessionEvent("camera_program_switched", camera.cameraIndex, "warm");
       return true;
     }
     case WarmStartAction::OpenAndSwap:
-      return openAndTakeProgram(*camera, width, height, fps, /*awaitFirstFrame=*/true);
+      return openAndTakeProgram(camera, width, height, fps, /*awaitFirstFrame=*/true);
     case WarmStartAction::SwitchOnFrame:
-      return awaitProgramSwitch(*camera, targetStream, generation);
+      return awaitProgramSwitch(camera, targetStream, generation);
     case WarmStartAction::CloseAndOpen: {
       std::shared_ptr<Stream> old;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = streams_.find(resolvedIndex);
+        const auto it = streams_.find(camera.cameraId);
         if (it != streams_.end()) {
           old = it->second;
           streams_.erase(it);
@@ -212,7 +319,7 @@ bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height
       closeStream(old);
       // Nothing to protect when the stale camera was the program itself;
       // another running program camera keeps the air until the frame.
-      return openAndTakeProgram(*camera, width, height, fps,
+      return openAndTakeProgram(camera, width, height, fps,
                                 /*awaitFirstFrame=*/!target.isProgram);
     }
   }
@@ -221,21 +328,17 @@ bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height
 
 bool CameraSetController::startSet(const std::vector<int> &cameraIndices, uint32_t width,
                                    uint32_t height, uint32_t fps) {
-  return openCameraSet(cameraIndices, width, height, fps, CameraSetCall::Set);
+  std::vector<CameraRef> cameras;
+  cameras.reserve(cameraIndices.size());
+  for (const int cameraIndex : cameraIndices) {
+    cameras.push_back(CameraRef{"", cameraIndex});
+  }
+  return startCameraDeviceSet(cameras, width, height, fps);
 }
 
-// Additive set (camera_set_plan.h): open streams that already run as
-// requested stay untouched (the program camera never stops while it stays in
-// the set), missing cameras are opened beside them, cameras that are no
-// longer requested are closed once the new sessions run, and a stream whose
-// size or device changed is closed first and opened again. New sessions
-// start in parallel, so the call takes as long as the slowest camera, not
-// the sum. A camera set (startSet) ends the reopen jobs of the present
-// devices it does not ask for; a re-plan (reopen) ends none. The jobs that
-// stay open at this call's size (CameraReopenJobs::beginCameraSet).
-bool CameraSetController::openCameraSet(const std::vector<int> &cameraIndices, uint32_t width,
-                                        uint32_t height, uint32_t fps, CameraSetCall call) {
-  if (cameraIndices.empty()) {
+bool CameraSetController::startCameraDeviceSet(const std::vector<CameraRef> &refs,
+                                               uint32_t width, uint32_t height, uint32_t fps) {
+  if (refs.empty()) {
     setError("No cameras requested.");
     return false;
   }
@@ -243,81 +346,105 @@ bool CameraSetController::openCameraSet(const std::vector<int> &cameraIndices, u
     setError("Camera permission was not granted.", "denied");
     return false;
   }
-
+  // Every reference is resolved to its device here, once, against one list.
   const std::vector<CameraInfo> cameras = listCameras();
-  std::vector<std::pair<int, std::string>> requested;
+  std::vector<CameraInfo> requested;
   std::string missing;
-  for (int requestedIndex : cameraIndices) {
-    const CameraInfo *camera = findCamera(cameras, requestedIndex);
+  for (const CameraRef &ref : refs) {
+    const CameraInfo *camera = ref.stableKey.empty() ? findCamera(cameras, ref.cameraIndex)
+                                                     : findCameraById(cameras, ref.stableKey);
     if (camera == nullptr) {
-      missing = "Requested camera index is not available.";
+      missing = ref.stableKey.empty() ? kCameraIndexNotAvailable : kCameraNotAvailable;
       continue;
     }
-    requested.emplace_back(camera->cameraIndex, camera->cameraId);
+    requested.push_back(*camera);
   }
+  return openCameraSet(cameras, requested, missing, width, height, fps, CameraSetCall::Set);
+}
+
+// Additive set (camera_set_plan.h): open streams that already run as
+// requested stay untouched (the program camera never stops while it stays in
+// the set), missing cameras are opened beside them, cameras that are no
+// longer requested are closed once the set stands, and a stream whose size
+// changed is closed first and opened again. New sessions start in parallel,
+// so the call takes as long as the slowest camera, not the sum.
+//
+// The set decides which cameras are open, not which one is on air: the
+// program stays on its camera while that camera stays open
+// (resolveProgramAfterSet). When the set drops the camera on air, that
+// camera stays on air until its successor delivered a frame, at most the
+// warm switch's wait, and is closed then. A set of which no requested camera
+// runs fails and closes nothing; its reopen jobs stay as they were.
+//
+// A camera set (startSet) ends the reopen jobs of the present devices it
+// does not ask for; a re-plan (reopen) ends none. The jobs that stay open at
+// this call's size (CameraReopenJobs::beginCameraSet).
+bool CameraSetController::openCameraSet(const std::vector<CameraInfo> &cameras,
+                                        const std::vector<CameraInfo> &requested,
+                                        const std::string &missing, uint32_t width,
+                                        uint32_t height, uint32_t fps, CameraSetCall call) {
   if (requested.empty()) {
     setError(missing.empty() ? "No requested camera is available." : missing);
     return false;
   }
   std::vector<std::string> requestedIds;
-  for (const auto &entry : requested) {
-    requestedIds.push_back(entry.second);
+  for (const CameraInfo &camera : requested) {
+    requestedIds.push_back(camera.cameraId);
   }
   const ControlOpen control(*this, {requestedIds, /*wholeSet=*/true});
 
-  std::map<int, OpenCameraStream> openStreams;
-  int programBefore = -1;
+  std::map<std::string, OpenCameraStream> openStreams;
+  std::string programBefore;
+  uint64_t generation = 0;
   PendingProgramEnd cancelled;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<std::string> presentIds;
-    for (const CameraInfo &camera : cameras) {
-      presentIds.push_back(camera.cameraId);
-    }
-    reopenJobs_.beginCameraSet(call, requestedIds, presentIds, width, height, fps);
-    // A set or a re-plan defines the program: it replaces a pending switch.
+    // A set or a re-plan replaces a pending switch.
     cancelled = takePendingProgramLocked();
     for (const auto &entry : streams_) {
       OpenCameraStream open;
-      open.cameraId = entry.second->cameraId;
       open.width = entry.second->requestedWidth;
       open.height = entry.second->requestedHeight;
       open.fps = entry.second->requestedFps;
       openStreams[entry.first] = open;
     }
-    programBefore = running_ ? programIndex_ : -1;
+    programBefore = running_ ? programCameraId_ : "";
+    generation = sessionGeneration_;
   }
   emitPendingProgramEnd(cancelled);
-  const CameraSetPlan plan = planCameraSet(openStreams, requested, width, height, fps);
+  const CameraSetPlan plan = planCameraSet(openStreams, requestedIds, width, height, fps);
 
   // Reopen: the same device must not run twice with different formats, so
   // these are closed before they are opened again.
   std::vector<std::shared_ptr<Stream>> closing;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (int index : plan.reopen) {
-      const auto it = streams_.find(index);
+    for (const std::string &cameraId : plan.reopen) {
+      const auto it = streams_.find(cameraId);
       if (it != streams_.end()) {
         closing.push_back(it->second);
         streams_.erase(it);
       }
     }
   }
+  const bool closedForReopen = !closing.empty();
   for (const auto &stream : closing) {
     closeStream(stream);
   }
   closing.clear();
 
-  std::vector<int> toOpen = plan.reopen;
+  std::vector<std::string> toOpen = plan.reopen;
   toOpen.insert(toOpen.end(), plan.open.begin(), plan.open.end());
   std::vector<std::shared_ptr<Stream>> opened;
   std::string openError;
-  for (int index : toOpen) {
-    const CameraInfo *camera = findCamera(cameras, index);
+  for (const std::string &cameraId : toOpen) {
+    const CameraInfo *camera = findCameraById(cameras, cameraId);
     std::string error;
-    auto stream = openStream(camera->cameraIndex, camera->cameraId, width, height, fps, error);
+    auto stream = camera == nullptr ? nullptr
+                                    : openStream(camera->cameraIndex, camera->cameraId, width,
+                                                 height, fps, error);
     if (stream == nullptr) {
-      openError = error;
+      openError = camera == nullptr ? kCameraNotAvailable : error;
       continue;
     }
     opened.push_back(stream);
@@ -326,48 +453,109 @@ bool CameraSetController::openCameraSet(const std::vector<int> &cameraIndices, u
 
   std::vector<std::shared_ptr<Stream>> dropped;
   bool anyRequestedOpen = false;
+  bool stopped = false;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (int index : plan.close) {
-      const auto it = streams_.find(index);
-      if (it != streams_.end()) {
-        dropped.push_back(it->second);
-        streams_.erase(it);
+    std::unique_lock<std::mutex> lock(mutex_);
+    // The cameras that run once the set stands: the committed ones it keeps
+    // and the ones it just opened.
+    std::vector<std::string> openIds;
+    for (const auto &entry : streams_) {
+      if (std::find(plan.close.begin(), plan.close.end(), entry.first) == plan.close.end()) {
+        openIds.push_back(entry.first);
       }
     }
     for (const auto &stream : opened) {
-      streams_[stream->cameraIndex] = stream;
-      reopenJobs_.end(stream->cameraId);
+      openIds.push_back(stream->cameraId);
     }
-    std::vector<int> openIndices;
-    for (const auto &entry : streams_) {
-      openIndices.push_back(entry.first);
-    }
-    programIndex_ = resolveProgramIndexAfterSet(plan, openIndices, programBefore);
-    running_ = !streams_.empty();
-    programCameraId_ = running_ ? streams_[programIndex_]->cameraId : "";
-    for (const auto &entry : requested) {
-      anyRequestedOpen = anyRequestedOpen || streams_.count(entry.first) > 0;
-    }
-    if (anyRequestedOpen) {
-      permissionStatus_ = "authorized";
-      stickyError_.clear();
-      stickyErrorAtMs_ = 0;
-      lastError_ = !openError.empty() ? openError : missing;
+    anyRequestedOpen =
+        std::any_of(requestedIds.begin(), requestedIds.end(), [&openIds](const std::string &id) {
+          return std::find(openIds.begin(), openIds.end(), id) != openIds.end();
+        });
+    stopped = sessionGeneration_ != generation;
+    if (stopped) {
+      // camera.stop beside this call closed every session, the new ones too.
+      lastError_ = "The camera was stopped before it delivered a frame.";
+    } else if (anyRequestedOpen) {
+      const std::string programAfter = resolveProgramAfterSet(plan, openIds, programBefore);
+      const auto onAir = streams_.find(programBefore);
+      if (programAfter != programBefore && onAir != streams_.end() &&
+          onAir->second->hasFrame) {
+        // The set drops the camera on air. Its successor counts as open with
+        // its first frame: until then, at most the warm switch's wait, the
+        // camera on air stays committed and keeps the program.
+        std::shared_ptr<Stream> successor;
+        for (const auto &stream : opened) {
+          if (stream->cameraId == programAfter) {
+            successor = stream;
+          }
+        }
+        if (successor == nullptr) {
+          const auto kept = streams_.find(programAfter);
+          successor = kept == streams_.end() ? nullptr : kept->second;
+        }
+        if (successor != nullptr && !successor->hasFrame) {
+          frameCv_.wait_for(lock, timing_.warmFirstFrameWait, [&] {
+            return successor->hasFrame || sessionGeneration_ != generation;
+          });
+          stopped = sessionGeneration_ != generation;
+        }
+      }
+      if (stopped) {
+        lastError_ = "The camera was stopped before it delivered a frame.";
+      } else {
+        std::vector<std::string> presentIds;
+        for (const CameraInfo &camera : cameras) {
+          presentIds.push_back(camera.cameraId);
+        }
+        reopenJobs_.beginCameraSet(call, requestedIds, presentIds, width, height, fps);
+        for (const std::string &cameraId : plan.close) {
+          const auto it = streams_.find(cameraId);
+          if (it != streams_.end()) {
+            dropped.push_back(it->second);
+            streams_.erase(it);
+          }
+        }
+        for (const auto &stream : opened) {
+          // Nothing to replace: a stream of this device at another size was
+          // closed before the open.
+          (void)commitLocked(stream);
+          reopenJobs_.end(stream->cameraId);
+        }
+        running_ = true;
+        const auto program = streams_.find(programAfter);
+        if (program != streams_.end()) {
+          setProgramLocked(*program->second);
+        }
+        permissionStatus_ = "authorized";
+        stickyError_.clear();
+        stickyErrorAtMs_ = 0;
+        lastError_ = !openError.empty() ? openError : missing;
+      }
     } else {
+      // No requested camera runs: the set fails, and what runs stays as it
+      // is. Only a camera this call itself closed to open it at another
+      // size is gone; when nothing is left, nothing runs.
       lastError_ = openError.empty()
                        ? (missing.empty() ? "No requested camera could be opened." : missing)
                        : openError;
+      if (running_ && closedForReopen && streams_.empty()) {
+        running_ = false;
+      }
       if (!running_) {
+        programCameraId_.clear();
         stickyError_ = lastError_;
         stickyErrorAtMs_ = nowNs() / 1000000ull;
+        ++sessionGeneration_;
+        reopenJobs_.clear();
+        reopenCv_.notify_all();
       }
     }
-    if (!running_) {
-      ++sessionGeneration_;
-      reopenJobs_.clear();
-      reopenCv_.notify_all();
+  }
+  if (stopped) {
+    for (const auto &stream : opened) {
+      closeStream(stream);
     }
+    return false;
   }
   for (const auto &stream : dropped) {
     closeStream(stream);
@@ -376,27 +564,42 @@ bool CameraSetController::openCameraSet(const std::vector<int> &cameraIndices, u
 }
 
 // The additive set reopens exactly the streams whose size differs and is a
-// no-op when nothing changed. Program camera first so it stays the program.
-// The set is read after a running reopen attempt ended, so a camera it just
-// brought back stays; a camera whose attempt failed has no session to
-// re-plan and keeps its job, which now opens at the new size.
+// no-op when nothing changed. Program camera first, so it takes the program
+// again when nothing else is left of it. The set is read after a running
+// reopen attempt ended, so a camera it just brought back stays; a camera
+// whose attempt failed has no session to re-plan and keeps its job, which
+// now opens at the new size.
 bool CameraSetController::reopen(uint32_t width, uint32_t height, uint32_t fps) {
   const ControlOpen control(*this, {{}, /*wholeSet=*/true});
-  std::vector<int> indices;
+  std::vector<std::string> cameraIds;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) {
       setErrorLocked("No active camera to reopen.");
       return false;
     }
-    indices.push_back(programIndex_);
+    cameraIds.push_back(programCameraId_);
     for (const auto &entry : streams_) {
-      if (entry.first != programIndex_) {
-        indices.push_back(entry.first);
+      if (entry.first != programCameraId_) {
+        cameraIds.push_back(entry.first);
       }
     }
   }
-  return openCameraSet(indices, width, height, fps, CameraSetCall::Replan);
+  if (!backend_.ensureAccess()) {
+    setError("Camera permission was not granted.", "denied");
+    return false;
+  }
+  const std::vector<CameraInfo> cameras = listCameras();
+  std::vector<CameraInfo> requested;
+  std::string missing;
+  for (const std::string &cameraId : cameraIds) {
+    if (const CameraInfo *camera = findCameraById(cameras, cameraId)) {
+      requested.push_back(*camera);
+    } else {
+      missing = kCameraNotAvailable;
+    }
+  }
+  return openCameraSet(cameras, requested, missing, width, height, fps, CameraSetCall::Replan);
 }
 
 // The same path the runtime-error and disconnect notifications take. The
@@ -405,14 +608,24 @@ bool CameraSetController::reopen(uint32_t width, uint32_t height, uint32_t fps) 
 // without one.
 bool CameraSetController::recoverCamera(int cameraIndex, uint32_t width, uint32_t height,
                                         uint32_t fps) {
+  return recoverCameraDevice(CameraRef{"", cameraIndex}, width, height, fps);
+}
+
+bool CameraSetController::recoverCameraDevice(const CameraRef &ref, uint32_t width,
+                                              uint32_t height, uint32_t fps) {
   std::string cameraId;
+  int lastIndex = ref.cameraIndex;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = streams_.find(cameraIndex);
-    if (running_ && it != streams_.end()) {
-      cameraId = it->second->cameraId;
-    } else if (running_ && cameraIndex == programIndex_) {
-      cameraId = programCameraId_;
+    if (running_) {
+      if (const std::shared_ptr<Stream> stream = committedLocked(ref)) {
+        cameraId = stream->cameraId;
+        lastIndex = stream->cameraIndex;
+      } else if (!ref.stableKey.empty() ? ref.stableKey == programCameraId_
+                                        : ref.cameraIndex == programIndex_) {
+        cameraId = programCameraId_;
+        lastIndex = programIndex_;
+      }
     }
     if (cameraId.empty()) {
       // No lastError_ here: the caller is the program loop, and this path
@@ -420,7 +633,7 @@ bool CameraSetController::recoverCamera(int cameraIndex, uint32_t width, uint32_
       return false;
     }
   }
-  scheduleReopen(cameraId, cameraIndex, width, height, fps, "stalled");
+  scheduleReopen(cameraId, lastIndex, width, height, fps, "stalled");
   return true;
 }
 
@@ -455,18 +668,21 @@ void CameraSetController::stop() {
 }
 
 bool CameraSetController::setProgramCamera(int cameraIndex) {
+  return setProgramCameraDevice(CameraRef{"", cameraIndex});
+}
+
+bool CameraSetController::setProgramCameraDevice(const CameraRef &ref) {
   PendingProgramEnd cancelled;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = streams_.find(cameraIndex);
-    if (it == streams_.end()) {
+    const std::shared_ptr<Stream> stream = committedLocked(ref);
+    if (stream == nullptr) {
       setErrorLocked("Requested program camera is not open.");
       return false;
     }
     // Seamless: all cameras are already running; only the program pointer moves.
     cancelled = takePendingProgramLocked();
-    programIndex_ = cameraIndex;
-    programCameraId_ = it->second->cameraId;
+    setProgramLocked(*stream);
     lastError_.clear();
   }
   emitPendingProgramEnd(cancelled);
@@ -500,14 +716,37 @@ std::vector<int> CameraSetController::activeCameraSet() const {
   std::vector<int> indices;
   indices.reserve(streams_.size());
   for (const auto &entry : streams_) {
-    indices.push_back(entry.first);
+    indices.push_back(entry.second->cameraIndex);
   }
+  std::sort(indices.begin(), indices.end());
   return indices;
 }
 
 std::string CameraSetController::activeCameraStableKey() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return running_ ? programCameraId_ : "";
+}
+
+CameraRef CameraSetController::programCamera() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return running_ ? CameraRef{programCameraId_, programIndex_} : CameraRef{};
+}
+
+CameraRef CameraSetController::pendingProgramCamera() const {
+  PendingProgramEnd expired;
+  CameraRef pending;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    expired = expirePendingProgramLocked(Clock::now());
+    if (pendingProgramToken_ != 0u) {
+      const auto stream = streamsByToken_.find(pendingProgramToken_);
+      if (stream != streamsByToken_.end()) {
+        pending = CameraRef{stream->second->cameraId, stream->second->cameraIndex};
+      }
+    }
+  }
+  emitPendingProgramEnd(expired);
+  return pending;
 }
 
 std::vector<CameraStreamStatus> CameraSetController::openCameraStatus() const {
@@ -530,7 +769,7 @@ std::vector<CameraStreamStatus> CameraSetController::openCameraStatus() const {
     // Its start has not been reported yet: its grace has not begun, up to
     // kCameraSessionStartBudget after the open.
     status.sessionStartedAt = graceStartLocked(stream, now);
-    const auto committed = streams_.find(stream.cameraIndex);
+    const auto committed = streams_.find(stream.cameraId);
     status.pending = committed == streams_.end() || committed->second.get() != &stream;
     result.push_back(status);
   }
@@ -550,23 +789,12 @@ std::vector<std::string> CameraSetController::pendingCameraOpens() const {
 }
 
 int CameraSetController::pendingProgramCameraIndex() const {
-  PendingProgramEnd expired;
-  int index = -1;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    expired = expirePendingProgramLocked(Clock::now());
-    if (pendingProgramToken_ != 0u) {
-      const auto stream = streamsByToken_.find(pendingProgramToken_);
-      index = stream == streamsByToken_.end() ? -1 : stream->second->cameraIndex;
-    }
-  }
-  emitPendingProgramEnd(expired);
-  return index;
+  return pendingProgramCamera().cameraIndex;
 }
 
 std::optional<CameraCaptureFormat> CameraSetController::programCaptureFormat() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = streams_.find(programIndex_);
+  const auto it = streams_.find(programCameraId_);
   if (!running_ || it == streams_.end()) {
     return std::nullopt;
   }
@@ -581,8 +809,8 @@ std::map<int, float> CameraSetController::cameraAudioLevels() const {
   for (const auto &entry : streams_) {
     const Stream &stream = *entry.second;
     const bool awaited = pendingProgramToken_ != 0u && stream.token == pendingProgramToken_;
-    if (cameraHeardByAutoDirector(entry.first == programIndex_, stream.hasFrame, awaited)) {
-      levels[entry.first] = stream.audioLevel;
+    if (cameraHeardByAutoDirector(entry.first == programCameraId_, stream.hasFrame, awaited)) {
+      levels[stream.cameraIndex] = stream.audioLevel;
     }
   }
   return levels;
@@ -612,7 +840,7 @@ std::string CameraSetController::permissionStatus() const {
 
 bool CameraSetController::copyLatestFrame(VideoFrame &frame) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = streams_.find(programIndex_);
+  const auto it = streams_.find(programCameraId_);
   if (it == streams_.end() || !it->second->hasFrame) {
     return false;
   }
@@ -624,7 +852,7 @@ bool CameraSetController::copyLatestFrame(VideoFrame &frame) {
 // 1080p) on every poll where no new frame arrived would be wasted.
 bool CameraSetController::copyLatestFrameIfNew(uint64_t lastTimestampNs, VideoFrame &frame) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = streams_.find(programIndex_);
+  const auto it = streams_.find(programCameraId_);
   if (it == streams_.end() || !it->second->hasFrame ||
       it->second->latestFrame.timestampNs == lastTimestampNs) {
     return false;
@@ -635,13 +863,19 @@ bool CameraSetController::copyLatestFrameIfNew(uint64_t lastTimestampNs, VideoFr
 
 bool CameraSetController::copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
                                               VideoFrame &frame) {
+  return copyLatestFrameFromDevice(CameraRef{"", cameraIndex}, lastTimestampNs, frame);
+}
+
+bool CameraSetController::copyLatestFrameFromDevice(const CameraRef &camera,
+                                                    uint64_t lastTimestampNs,
+                                                    VideoFrame &frame) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = streams_.find(cameraIndex);
-  if (it == streams_.end() || !it->second->hasFrame ||
-      it->second->latestFrame.timestampNs == lastTimestampNs) {
+  const std::shared_ptr<Stream> stream = committedLocked(camera);
+  if (stream == nullptr || !stream->hasFrame ||
+      stream->latestFrame.timestampNs == lastTimestampNs) {
     return false;
   }
-  frame = it->second->latestFrame;
+  frame = stream->latestFrame;
   return true;
 }
 
@@ -726,14 +960,13 @@ void CameraSetController::publishFrame(uint64_t token, VideoFrame &&frame) {
       // the switch's deadline (warmSwitchDeadline); a later one gives the
       // switch up and the program stays.
       pendingProgramToken_ = 0;
-      const auto committed = streams_.find(stream.cameraIndex);
+      const auto committed = streams_.find(stream.cameraId);
       switched = running_ && committed != streams_.end() &&
                  committed->second.get() == &stream &&
                  stream.lastFrameAt <= pendingProgramUntil_;
       givenUp = !switched;
       if (switched) {
-        programIndex_ = stream.cameraIndex;
-        programCameraId_ = stream.cameraId;
+        setProgramLocked(stream);
         stickyError_.clear();
         stickyErrorAtMs_ = 0;
       }
@@ -800,24 +1033,22 @@ std::vector<std::shared_ptr<CameraDeviceSession>> CameraSetController::sessionsW
 void CameraSetController::noteDeviceDisconnected(const std::string &cameraId,
                                                  const std::string &label) {
   std::shared_ptr<Stream> stream;
+  int cameraIndex = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto &entry : streams_) {
-      if (entry.second->cameraId == cameraId) {
-        stream = entry.second;
-        break;
-      }
+    const auto open = streams_.find(cameraId);
+    if (open == streams_.end()) {
+      return;  // Not one of ours.
     }
-  }
-  if (stream == nullptr) {
-    return;  // Not one of ours.
+    stream = open->second;
+    cameraIndex = stream->cameraIndex;
   }
   std::ostringstream event;
-  event << "{\"type\":\"camera_disconnected\",\"camera_index\":" << stream->cameraIndex
+  event << "{\"type\":\"camera_disconnected\",\"camera_index\":" << cameraIndex
         << ",\"device_name\":\"" << jsonEscape(label) << "\"}";
   emitHelperEvent(event.str());
-  scheduleReopen(cameraId, stream->cameraIndex, stream->requestedWidth,
-                 stream->requestedHeight, stream->requestedFps, "device_disconnected");
+  scheduleReopen(cameraId, cameraIndex, stream->requestedWidth, stream->requestedHeight,
+                 stream->requestedFps, "device_disconnected");
 }
 
 void CameraSetController::noteDeviceConnected(const std::string &cameraId,
@@ -845,9 +1076,7 @@ bool CameraSetController::reopenWantedLocked(const std::string &cameraId) const 
   if (running_ && programCameraId_ == cameraId) {
     return true;
   }
-  return std::any_of(streams_.begin(), streams_.end(), [&cameraId](const auto &entry) {
-    return entry.second->cameraId == cameraId;
-  });
+  return streams_.count(cameraId) > 0u;
 }
 
 void CameraSetController::setErrorLocked(const std::string &error) {
@@ -986,13 +1215,14 @@ void CameraSetController::startStreams(const std::vector<std::shared_ptr<Stream>
   if (!allStarted) {
     for (const auto &stream : streams) {
       bool started = false;
+      int cameraIndex = -1;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         started = stream->sessionStarted;
+        cameraIndex = stream->cameraIndex;
       }
       if (!started) {
-        emitCameraSessionEvent("camera_session_start_timeout", stream->cameraIndex,
-                               stream->label);
+        emitCameraSessionEvent("camera_session_start_timeout", cameraIndex, stream->label);
       }
     }
   }
@@ -1031,23 +1261,18 @@ bool CameraSetController::openAndTakeProgram(const CameraInfo &camera, uint32_t 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopped = sessionGeneration_ != generation;
-    // The program pointer already holds this index (the program camera's
+    // The program pointer already holds this device (the program camera's
     // session was gone): no other camera to protect, no switch to wait for.
-    awaitFirstFrame = awaitFirstFrame && programIndex_ != camera.cameraIndex;
+    awaitFirstFrame = awaitFirstFrame && programCameraId_ != camera.cameraId;
     if (!stopped) {
       // Committed now, also while it waits for its first frame: a session
       // that is still starting is never closed for being late.
-      const auto it = streams_.find(camera.cameraIndex);
-      if (it != streams_.end() && it->second != stream) {
-        replaced = it->second;
-      }
-      streams_[camera.cameraIndex] = stream;
+      replaced = commitLocked(stream);
       reopenJobs_.end(camera.cameraId);
       running_ = true;
       permissionStatus_ = "authorized";
       if (!awaitFirstFrame) {
-        programIndex_ = camera.cameraIndex;
-        programCameraId_ = camera.cameraId;
+        setProgramLocked(*stream);
         lastError_.clear();
         stickyError_.clear();
         stickyErrorAtMs_ = 0;
@@ -1082,7 +1307,7 @@ bool CameraSetController::awaitProgramSwitch(const CameraInfo &camera,
                                              uint64_t generation) {
   {
     std::unique_lock<std::mutex> lock(mutex_);
-    const auto committed = streams_.find(camera.cameraIndex);
+    const auto committed = streams_.find(camera.cameraId);
     if (!running_ || sessionGeneration_ != generation || committed == streams_.end() ||
         committed->second != stream) {
       lastError_ = "The camera was closed before it delivered a frame.";
@@ -1098,10 +1323,10 @@ bool CameraSetController::awaitProgramSwitch(const CameraInfo &camera,
     frameCv_.wait_for(lock, timing_.warmFirstFrameWait, [&] {
       return pendingProgramToken_ != token || sessionGeneration_ != generation;
     });
-    const auto after = streams_.find(camera.cameraIndex);
+    const auto after = streams_.find(camera.cameraId);
     const bool committedAfter = running_ && sessionGeneration_ == generation &&
                                 after != streams_.end() && after->second == stream;
-    const bool switched = committedAfter && programIndex_ == camera.cameraIndex;
+    const bool switched = committedAfter && programCameraId_ == camera.cameraId;
     if (switched) {
       lastError_.clear();
       return true;
@@ -1145,8 +1370,10 @@ void CameraSetController::closeStream(const std::shared_ptr<Stream> &stream) {
     return;
   }
   bool givenUp = false;
+  int cameraIndex = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    cameraIndex = stream->cameraIndex;
     // Counted once: stop() and a reopen job can both close one stream.
     if (streamsByToken_.erase(stream->token) > 0u) {
       ledger_.noteClosed(stream->cameraId);
@@ -1161,7 +1388,7 @@ void CameraSetController::closeStream(const std::shared_ptr<Stream> &stream) {
     }
   }
   if (givenUp) {
-    emitCameraSessionEvent("camera_first_frame_timeout", stream->cameraIndex, stream->label);
+    emitCameraSessionEvent("camera_first_frame_timeout", cameraIndex, stream->label);
   }
   backend_.closeSession(*stream->session);
 }
@@ -1304,12 +1531,8 @@ void CameraSetController::attemptReopen(const CameraReopenJob &job, uint64_t gen
   {
     // Delivering again since the job was scheduled: nothing to reopen.
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto delivering =
-        std::find_if(streams_.begin(), streams_.end(), [&job](const auto &entry) {
-          return entry.second->cameraId == job.cameraId &&
-                 cameraReopenJobObsolete(job, entry.second->lastFrameAt);
-        });
-    if (delivering != streams_.end()) {
+    const auto open = streams_.find(job.cameraId);
+    if (open != streams_.end() && cameraReopenJobObsolete(job, open->second->lastFrameAt)) {
       reopenJobs_.finishAttempt(job.cameraId, /*reopened=*/true, Clock::now());
       stickyError_.clear();
       stickyErrorAtMs_ = 0;
@@ -1333,23 +1556,18 @@ void CameraSetController::attemptReopen(const CameraReopenJob &job, uint64_t gen
 
   // The failed session of the same device goes first: the device must not
   // run twice with different formats, and a dead session holds no picture
-  // anyway. The program pointer keeps the device id, so the new session
-  // takes the program slot back (resolveCameraReopenCommit).
-  std::vector<std::shared_ptr<Stream>> previous;
+  // anyway. The program pointer keeps the device id, so the new session of
+  // the program camera is the program again once it is committed.
+  std::shared_ptr<Stream> previous;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = streams_.begin(); it != streams_.end();) {
-      if (it->second->cameraId == job.cameraId) {
-        previous.push_back(it->second);
-        it = streams_.erase(it);
-      } else {
-        ++it;
-      }
+    const auto open = streams_.find(job.cameraId);
+    if (open != streams_.end()) {
+      previous = open->second;
+      streams_.erase(open);
     }
   }
-  for (const auto &stream : previous) {
-    closeStream(stream);
-  }
+  closeStream(previous);
 
   // The new session applies the planned format again (the backend's open:
   // device format and frame rate for the job's size), so a camera another
@@ -1416,36 +1634,21 @@ void CameraSetController::finishReopenWait(const ReopenWait &wait, uint64_t gene
   }
 
   std::shared_ptr<Stream> old;
-  std::shared_ptr<Stream> stale;
+  int cameraIndex = wait.cameraIndex;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_ || sessionGeneration_ != generation) {
       old = stream;  // Stopped meanwhile: the new session goes away too.
     } else {
-      std::map<int, std::string> sessionCameraIds;
-      for (const auto &entry : streams_) {
-        sessionCameraIds[entry.first] = entry.second->cameraId;
-      }
-      // A reopened standby/PiP camera must not hijack the program cut; only
-      // the program camera (matched by device id - the index may have
-      // shifted after a replug) moves programIndex_ along.
-      const CameraReopenCommit commit = resolveCameraReopenCommit(
-          sessionCameraIds, programIndex_, programCameraId_, job.cameraId, wait.cameraIndex);
-      if (commit.staleSessionIndex >= 0) {
-        const auto staleIt = streams_.find(commit.staleSessionIndex);
-        if (staleIt != streams_.end()) {
-          stale = staleIt->second;
-          streams_.erase(staleIt);
-        }
-      }
-      const auto oldIt = streams_.find(wait.cameraIndex);
-      if (oldIt != streams_.end()) {
-        old = oldIt->second;
-      }
-      streams_[wait.cameraIndex] = stream;
-      programIndex_ = commit.newProgramIndex;
-      if (commit.becomesProgram) {
-        programCameraId_ = job.cameraId;
+      // The session is committed under its device: it replaces at most a
+      // session of the same device, never the one of another camera that
+      // had this list index before. A reopened standby or PiP camera does
+      // not take the program; the program camera is the program again,
+      // since the pointer names the device.
+      old = commitLocked(stream);
+      cameraIndex = stream->cameraIndex;
+      if (job.cameraId == programCameraId_) {
+        programIndex_ = cameraIndex;
       }
       // lastError_ stays: the reopen worker never writes it.
       stickyError_.clear();
@@ -1455,9 +1658,8 @@ void CameraSetController::finishReopenWait(const ReopenWait &wait, uint64_t gene
     reopenCv_.notify_all();
   }
   closeStream(old);
-  closeStream(stale);
   std::ostringstream success;
-  success << "{\"type\":\"camera_reopen_success\",\"camera_index\":" << wait.cameraIndex
+  success << "{\"type\":\"camera_reopen_success\",\"camera_index\":" << cameraIndex
           << ",\"device_name\":\"" << jsonEscape(wait.label) << "\"}";
   emitHelperEvent(success.str());
 }

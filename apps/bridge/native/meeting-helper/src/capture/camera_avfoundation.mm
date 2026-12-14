@@ -262,6 +262,10 @@ class AvFoundationCameraSource final : public CameraSource, private CameraSessio
 
   bool selectCamera(int cameraIndex) override { return controller_.selectCamera(cameraIndex); }
 
+  bool selectCameraDevice(const CameraRef &camera) override {
+    return controller_.selectCameraDevice(camera);
+  }
+
   bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
     @autoreleasepool {
       return controller_.start(cameraIndex, width, height, fps);
@@ -272,6 +276,21 @@ class AvFoundationCameraSource final : public CameraSource, private CameraSessio
                 uint32_t height, uint32_t fps) override {
     @autoreleasepool {
       return controller_.startSet(cameraIndices, width, height, fps);
+    }
+  }
+
+  // The same calls with the camera named by its device (CameraRef).
+  bool startCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
+                         uint32_t fps) override {
+    @autoreleasepool {
+      return controller_.startCameraDevice(camera, width, height, fps);
+    }
+  }
+
+  bool startCameraDeviceSet(const std::vector<CameraRef> &cameras, uint32_t width,
+                            uint32_t height, uint32_t fps) override {
+    @autoreleasepool {
+      return controller_.startCameraDeviceSet(cameras, width, height, fps);
     }
   }
 
@@ -286,6 +305,11 @@ class AvFoundationCameraSource final : public CameraSource, private CameraSessio
     return controller_.recoverCamera(cameraIndex, width, height, fps);
   }
 
+  bool recoverCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
+                           uint32_t fps) override {
+    return controller_.recoverCameraDevice(camera, width, height, fps);
+  }
+
   void stop() override {
     @autoreleasepool {
       controller_.stop();
@@ -295,6 +319,14 @@ class AvFoundationCameraSource final : public CameraSource, private CameraSessio
   bool setProgramCamera(int cameraIndex) override {
     return controller_.setProgramCamera(cameraIndex);
   }
+
+  bool setProgramCameraDevice(const CameraRef &camera) override {
+    return controller_.setProgramCameraDevice(camera);
+  }
+
+  CameraRef programCamera() const override { return controller_.programCamera(); }
+
+  CameraRef pendingProgramCamera() const override { return controller_.pendingProgramCamera(); }
 
   std::vector<int> activeCameraSet() const override { return controller_.activeCameraSet(); }
 
@@ -319,6 +351,11 @@ class AvFoundationCameraSource final : public CameraSource, private CameraSessio
   bool copyLatestFrameFrom(int cameraIndex, uint64_t lastTimestampNs,
                            VideoFrame &frame) override {
     return controller_.copyLatestFrameFrom(cameraIndex, lastTimestampNs, frame);
+  }
+
+  bool copyLatestFrameFromDevice(const CameraRef &camera, uint64_t lastTimestampNs,
+                                 VideoFrame &frame) override {
+    return controller_.copyLatestFrameFromDevice(camera, lastTimestampNs, frame);
   }
 
   bool isRunning() const override { return controller_.isRunning(); }

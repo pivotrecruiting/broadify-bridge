@@ -119,8 +119,9 @@ class CutAfterStartCamera : public SyntheticCameraSource {
   using SyntheticCameraSource::SyntheticCameraSource;
   std::atomic<int> cutTo{-1};
 
-  bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
-    const bool started = SyntheticCameraSource::start(cameraIndex, width, height, fps);
+  bool startCameraDevice(const broadify::meeting::CameraRef &camera, uint32_t width,
+                         uint32_t height, uint32_t fps) override {
+    const bool started = SyntheticCameraSource::startCameraDevice(camera, width, height, fps);
     const int target = cutTo.exchange(-1);
     if (started && target >= 0) {
       (void)setProgramCamera(target);
@@ -1627,91 +1628,283 @@ int main() {
       "{\"id\":\"s1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
       "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}";
 
-  // Pinned (MAC-V6, CTRL-V2, S-MULTI-4); inverted by the fix package: the
-  // same camera.open_set sent again after a cut (a reload, a second client)
-  // moves the program back to its first camera, although no device changed.
+  // --- Cameras by device (camera cleanup plan, stage 3b) --------------------
+  // Rule R6: a camera is named by its device (stable key); the list index is
+  // derived from the newest camera list, reported, and still accepted. The
+  // blocks below invert the pins MAC-V6, CTRL-10, MAC-V3 and CTRL-12 of the
+  // test-camera package. Every check runs; the test fails at the end of the
+  // section, so one run names all of them.
+  // Proof: resolving a call to a device, the answers and the state are real
+  // code (control server). Sessions by device, the program that stays over a
+  // set and the failed set that closes nothing are the test camera's replica
+  // of CameraSetController, which camera_set_controller_test holds against
+  // the class with the same calls.
+  int deviceFailures = 0;
+  const auto expectDevice = [&deviceFailures](bool ok, const char *message) {
+    if (!ok) {
+      std::cerr << "control_server_test failed: " << message << std::endl;
+      ++deviceFailures;
+    }
+  };
+  const auto threeCameras = [] {
+    return std::vector<SyntheticCameraDevice>{testCamera("camera-a-key", "Camera A"),
+                                              testCamera("camera-b-key", "Camera B"),
+                                              testCamera("camera-c-key", "Camera C")};
+  };
+  // One entry of cameras_open in state.get: {"camera_index":N,"stable_key":"K"
+  const auto openEntry = [](int cameraIndex, const std::string &stableKey) {
+    return "{\"camera_index\":" + std::to_string(cameraIndex) + ",\"stable_key\":\"" +
+           stableKey + "\"";
+  };
+
+  // The same camera.open_set sent again after a cut (a reload, a second
+  // client, the bridge's replay) leaves the program where it is.
   {
-    SyntheticCameraSource pinCamera(twoCameras());
-    DirectRpc rpc(pinCamera, landscapeOptions);
-    (void)rpc(openBoth);
-    (void)rpc("{\"id\":\"s2\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-b-key\"}");
-    if (pinCamera.activeCameraStableKey() != "camera-b-key") {
-      fail("pin MAC-V6: the cut to camera B did not happen");
-    }
-    const auto before = pinCamera.counters();
-    (void)rpc(openBoth);
-    if (pinCamera.activeCameraStableKey() != "camera-a-key" ||
-        !contains(rpc("{\"id\":\"s3\",\"method\":\"state.get\"}"),
-                  "\"active_camera_stable_key\":\"camera-a-key\"") ||
-        pinCamera.counters().opens != before.opens ||
-        pinCamera.counters().closes != before.closes) {
-      fail("pin MAC-V6: a repeated open_set kept the program on camera B "
-           "(the fix package inverts this check)");
-    }
+    SyntheticCameraSource deviceCamera(twoCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    const std::string first = rpc(openBoth);
+    expectDevice(contains(first, "\"program_index\":0") &&
+                     contains(first, "\"program_stable_key\":\"camera-a-key\"") &&
+                     contains(first,
+                              "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]"),
+                 "camera.open_set does not name the program camera and its cameras by stable key");
+    const std::string cut = rpc(
+        "{\"id\":\"s2\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-b-key\"}");
+    expectDevice(deviceCamera.activeCameraStableKey() == "camera-b-key" &&
+                     contains(cut, "\"program_index\":1") &&
+                     contains(cut, "\"stable_key\":\"camera-b-key\""),
+                 "the cut to camera B did not happen or its answer does not name the device");
+    const auto before = deviceCamera.counters();
+    const std::string again = rpc(openBoth);
+    expectDevice(deviceCamera.activeCameraStableKey() == "camera-b-key" &&
+                     contains(again, "\"program_index\":1") &&
+                     contains(again, "\"program_stable_key\":\"camera-b-key\"") &&
+                     contains(rpc("{\"id\":\"s3\",\"method\":\"state.get\"}"),
+                              "\"active_camera_stable_key\":\"camera-b-key\""),
+                 "a repeated camera.open_set moved the program off the camera on air (MAC-V6)");
+    expectDevice(deviceCamera.counters().opens == before.opens &&
+                     deviceCamera.counters().closes == before.closes,
+                 "a repeated camera.open_set opened or closed a session");
   }
 
-  // Pinned (CTRL-10, MAC-V3); inverted by the fix package: a failed
-  // camera.open_set drops the camera that runs. (a) The requested camera is
-  // listed but does not open: the running camera is closed anyway and
-  // nothing is on air. (b) No requested camera resolves: the backend keeps
-  // its camera, but the state says no camera runs.
-  // Proof: camera_running:false after a failed set is real code (control
-  // server); closing the running camera in (a) and keeping it in (b) is the
-  // copy of the macOS startSet.
+  // A camera.open_set that fails changes nothing that runs. (a) The only
+  // requested camera does not open. (b) One of two does not open: the set
+  // stands with the other, the program stays. (c) No requested camera
+  // resolves. In each case the running camera keeps its session and the
+  // program, and the state says so.
   {
-    SyntheticCameraSource pinCamera(twoCameras());
-    DirectRpc rpc(pinCamera, landscapeOptions);
-    const auto setOpenFails = [&pinCamera](bool fails) {
-      if (!pinCamera.updateDevice("camera-b-key", [fails](SyntheticCameraDevice &device) {
+    SyntheticCameraSource deviceCamera(threeCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    const auto setOpenFails = [&deviceCamera](bool fails) {
+      if (!deviceCamera.updateDevice("camera-b-key", [fails](SyntheticCameraDevice &device) {
             device.openFails = fails;
           })) {
         fail("unknown test camera");
       }
+    };
+    const auto runsOnA = [&] {
+      const std::string state = rpc("{\"id\":\"s6\",\"method\":\"state.get\"}");
+      return deviceCamera.isRunning() &&
+             deviceCamera.activeCameraStableKey() == "camera-a-key" &&
+             sessions(deviceCamera.counters().closes, "camera-a-key") == 0 &&
+             sessions(deviceCamera.counters().opens, "camera-a-key") == 1 &&
+             contains(state, "\"camera_running\":true") &&
+             contains(state, "\"active_camera_index\":0") &&
+             contains(state, "\"active_camera_stable_key\":\"camera-a-key\"") &&
+             contains(state, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\"");
     };
     (void)rpc("{\"id\":\"s4\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
     setOpenFails(true);
     const std::string failed = rpc(
         "{\"id\":\"s5\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
         "\"camera_stable_keys\":[\"camera-b-key\"]}");
-    if (!contains(failed, "\"code\":\"camera_start_failed\"") || pinCamera.isRunning() ||
-        sessions(pinCamera.counters().closes, "camera-a-key") != 1 ||
-        !contains(rpc("{\"id\":\"s6\",\"method\":\"state.get\"}"), "\"camera_running\":false")) {
-      fail("pin CTRL-10: a failed open_set kept the running camera "
-           "(the fix package inverts this check)");
-    }
-    setOpenFails(false);
-    (void)rpc("{\"id\":\"s7\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(failed, "\"code\":\"camera_start_failed\"") &&
+                     contains(failed, "Synthetic camera camera-b-key failed to open"),
+                 "a camera.open_set whose only camera does not open did not fail with its error");
+    expectDevice(runsOnA(),
+                 "a failed camera.open_set closed the running camera or reported it off (CTRL-10)");
+    const std::string partly = rpc(
+        "{\"id\":\"s7\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0,2],"
+        "\"camera_stable_keys\":[\"camera-b-key\",\"camera-a-key\",\"camera-c-key\"]}");
+    expectDevice(contains(partly, "\"ok\":true") && contains(partly, "\"program_index\":0") &&
+                     contains(partly, "\"open\":[0,2]") && runsOnA() &&
+                     sessions(deviceCamera.counters().opens, "camera-c-key") == 1,
+                 "a camera.open_set with one failing camera did not leave the program camera "
+                 "untouched and open the others");
     const std::string unresolved = rpc(
         "{\"id\":\"s8\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
         "\"camera_stable_keys\":[\"missing-key\"]}");
-    const std::string afterUnresolved = rpc("{\"id\":\"s9\",\"method\":\"state.get\"}");
-    if (!contains(unresolved, "\"code\":\"camera_start_failed\"") || !pinCamera.isRunning() ||
-        !contains(afterUnresolved, "\"camera_running\":false") ||
-        !contains(afterUnresolved, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\"")) {
-      fail("pin MAC-V3: a failed open_set no longer reports the running camera as off "
-           "(the fix package inverts this check)");
-    }
+    expectDevice(contains(unresolved, "\"code\":\"camera_start_failed\"") && runsOnA() &&
+                     sessions(deviceCamera.counters().closes, "camera-c-key") == 0,
+                 "a camera.open_set without a resolvable camera reported the running camera "
+                 "as off or closed a camera (MAC-V3)");
   }
 
-  // Pinned (CTRL-12, MAC-2; cluster "Camera identity by enumeration index");
-  // inverted by the fix package: after the device list changes order, a cut
-  // by stable key resolves to the new index, and the session under that
-  // index holds the other device. Asked for camera A, the program shows B.
-  // Proof: the stable key resolved against the new list (program_index:1)
-  // is real code (control server); sessions keyed by the index they were
-  // opened under are the copy of the macOS backend.
+  // The device list changes order (a replug, a phone camera that joins).
+  // Every call that names a device by stable key hits that device; its list
+  // index is the one of the newest list.
   {
-    SyntheticCameraSource pinCamera(twoCameras());
-    DirectRpc rpc(pinCamera, landscapeOptions);
-    (void)rpc(openBoth);  // A opened under index 0, B under index 1
-    pinCamera.setDeviceOrder({"camera-b-key", "camera-a-key"});
+    SyntheticCameraSource deviceCamera(threeCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    const std::string openAll =
+        "{\"id\":\"d1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1,2],"
+        "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\",\"camera-c-key\"]}";
+    (void)rpc(openAll);  // A, B, C listed and opened in this order
+    (void)rpc("{\"id\":\"d2\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\","
+              "\"rotation\":90}");
+    const auto before = deviceCamera.counters();
+    const auto untouched = [&] {
+      return deviceCamera.counters().opens == before.opens &&
+             deviceCamera.counters().closes == before.closes;
+    };
+    deviceCamera.setDeviceOrder({"camera-c-key", "camera-b-key", "camera-a-key"});
+
+    // A cut by stable key (pin CTRL-12 inverted): the key resolves to the new
+    // index 2, and the program shows camera A.
     const std::string cut = rpc(
-        "{\"id\":\"s10\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a-key\"}");
-    if (!contains(cut, "\"program_index\":1") ||
-        pinCamera.activeCameraStableKey() != "camera-b-key") {
-      fail("pin CTRL-12: the cut after a reorder hit the requested camera "
-           "(the fix package inverts this check)");
-    }
+        "{\"id\":\"d3\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(cut, "\"program_index\":2") &&
+                     deviceCamera.activeCameraStableKey() == "camera-a-key" && untouched(),
+                 "a cut by stable key after a reorder did not hit the requested camera (CTRL-12)");
+    const std::string stateAfterCut = rpc("{\"id\":\"d4\",\"method\":\"state.get\"}");
+    expectDevice(contains(stateAfterCut, "\"active_camera_index\":2") &&
+                     contains(stateAfterCut, "\"active_camera_stable_key\":\"camera-a-key\"") &&
+                     contains(stateAfterCut, openEntry(0, "camera-c-key")) &&
+                     contains(stateAfterCut, openEntry(1, "camera-b-key")) &&
+                     contains(stateAfterCut, openEntry(2, "camera-a-key")),
+                 "state.get does not report the open cameras under their index in the new list");
+    // The rotation stored for the device stays with it under its new index.
+    expectDevice(contains(extractObjectField(stateAfterCut, "camera_format"), "\"rotation\":90"),
+                 "the rotation of camera A was lost when its list index changed");
+
+    // An index that now points to another device, with the stable key beside
+    // it (an old index from a page that has not reloaded its list): the key
+    // wins, the device at that index is never taken.
+    const std::string staleIndex = rpc(
+        "{\"id\":\"d5\",\"method\":\"camera.program_select\",\"camera_index\":1,"
+        "\"stable_key\":\"camera-c-key\"}");
+    expectDevice(contains(staleIndex, "\"program_index\":0") &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key" && untouched(),
+                 "a cut with a stale index and a stable key went to the device at the index");
+    // A key that is not listed is refused; the index beside it is not used.
+    const std::string unknownKey = rpc(
+        "{\"id\":\"d6\",\"method\":\"camera.program_select\",\"camera_index\":1,"
+        "\"stable_key\":\"missing-key\"}");
+    expectDevice(contains(unknownKey, "\"code\":\"camera_program_select_failed\"") &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key",
+                 "a cut with an unknown stable key fell back to its index");
+    // Without a key the index means the position in the list the helper last
+    // reported (here: the list the calls above enumerated).
+    const std::string byIndex =
+        rpc("{\"id\":\"d7\",\"method\":\"camera.program_select\",\"camera_index\":1}");
+    expectDevice(contains(byIndex, "\"program_index\":1") &&
+                     contains(byIndex, "\"stable_key\":\"camera-b-key\"") &&
+                     deviceCamera.activeCameraStableKey() == "camera-b-key" && untouched(),
+                 "a cut by index did not hit the device at that position of the current list");
+
+    // camera.start of the camera on air, by stable key with its old index:
+    // the same camera, nothing opens.
+    const std::string startAgain = rpc(
+        "{\"id\":\"d8\",\"method\":\"camera.start\",\"camera_index\":1,"
+        "\"stable_key\":\"camera-b-key\"}");
+    expectDevice(contains(startAgain, "\"reopened\":false") && untouched() &&
+                     deviceCamera.activeCameraStableKey() == "camera-b-key",
+                 "camera.start of the camera on air reopened a camera after a reorder");
+    // camera.start and camera.select of an open standby by stable key: only
+    // the program moves.
+    const std::string startStandby = rpc(
+        "{\"id\":\"d9\",\"method\":\"camera.start\",\"camera_index\":0,"
+        "\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(startStandby, "\"ok\":true") &&
+                     contains(startStandby, "\"camera_index\":2") &&
+                     deviceCamera.activeCameraStableKey() == "camera-a-key" && untouched(),
+                 "camera.start of an open standby after a reorder opened or closed a session "
+                 "or took another device");
+    const std::string selectStandby = rpc(
+        "{\"id\":\"d10\",\"method\":\"camera.select\",\"camera_index\":2,"
+        "\"stable_key\":\"camera-c-key\"}");
+    expectDevice(contains(selectStandby, "\"ok\":true") &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key" && untouched(),
+                 "camera.select of an open standby after a reorder opened or closed a session "
+                 "or took another device");
+
+    // The set sent again as it was first sent (the bridge's replay, a page
+    // with its old list): old indices, the same stable keys. Nothing opens,
+    // nothing closes, the program stays.
+    const std::string replayed = rpc(openAll);
+    expectDevice(contains(replayed, "\"ok\":true") && untouched() &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key" &&
+                     contains(replayed, "\"program_index\":0") &&
+                     contains(replayed, "\"open\":[0,1,2]"),
+                 "a replayed camera.open_set after a reorder opened, closed or moved a camera");
+  }
+
+  // Picture-in-picture names its camera by stable key; the index stays
+  // accepted (-1 is off), and the answer says whether the camera is open.
+  {
+    SyntheticCameraSource deviceCamera(threeCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    (void)rpc(openBoth);  // A (program) and B open, C listed
+    const auto pipState = [&rpc] {
+      const std::string state = rpc("{\"id\":\"p0\",\"method\":\"state.get\"}");
+      return std::make_pair(extractIntField(state, "pip_camera_index", -1),
+                            extractStringField(state, "pip_camera_stable_key"));
+    };
+    expectDevice(contains(rpc("{\"id\":\"p1\",\"method\":\"state.get\"}"),
+                          "\"pip_camera_stable_key\":null"),
+                 "state.get does not report pip_camera_stable_key (null while off)");
+    const std::string byKey = rpc(
+        "{\"id\":\"p2\",\"method\":\"camera.pip_set\",\"camera_index\":1,"
+        "\"stable_key\":\"camera-b-key\"}");
+    expectDevice(contains(byKey, "\"ok\":true") && contains(byKey, "\"pip_index\":1") &&
+                     contains(byKey, "\"pip_stable_key\":\"camera-b-key\"") &&
+                     contains(byKey, "\"pip_open\":true"),
+                 "camera.pip_set by stable key did not answer with the device and that it is open");
+    expectDevice(pipState() == std::make_pair(1, std::string("camera-b-key")),
+                 "state.get does not report the PiP camera by index and stable key");
+    // The list changes order: the PiP camera is the same device, its index
+    // the one of the newest list.
+    deviceCamera.setDeviceOrder({"camera-b-key", "camera-c-key", "camera-a-key"});
+    (void)rpc("{\"id\":\"p3\",\"method\":\"camera.list\"}");
+    expectDevice(pipState() == std::make_pair(0, std::string("camera-b-key")),
+                 "the PiP camera changed its device, or kept its old index, after a reorder");
+    // A stale index beside the key: the key wins.
+    const std::string staleIndex = rpc(
+        "{\"id\":\"p4\",\"method\":\"camera.pip_set\",\"camera_index\":0,"
+        "\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(staleIndex, "\"pip_index\":2") &&
+                     pipState() == std::make_pair(2, std::string("camera-a-key")),
+                 "camera.pip_set with a stale index and a stable key took the device at the index");
+    // An unknown key is refused and changes nothing.
+    const std::string unknownKey = rpc(
+        "{\"id\":\"p5\",\"method\":\"camera.pip_set\",\"camera_index\":0,"
+        "\"stable_key\":\"missing-key\"}");
+    expectDevice(contains(unknownKey, "\"code\":\"camera_pip_set_failed\"") &&
+                     pipState() == std::make_pair(2, std::string("camera-a-key")),
+                 "camera.pip_set with an unknown stable key was not refused");
+    // A listed camera that is not open: accepted, and the answer says so.
+    const std::string notOpen = rpc(
+        "{\"id\":\"p6\",\"method\":\"camera.pip_set\",\"stable_key\":\"camera-c-key\"}");
+    expectDevice(contains(notOpen, "\"ok\":true") && contains(notOpen, "\"pip_index\":1") &&
+                     contains(notOpen, "\"pip_open\":false"),
+                 "camera.pip_set of a camera that is not open did not say so");
+    // By index only (an older web app, a Stream Deck key): the open camera
+    // at that position of the current list, held by its device from then on.
+    const std::string byIndex =
+        rpc("{\"id\":\"p7\",\"method\":\"camera.pip_set\",\"camera_index\":0}");
+    expectDevice(contains(byIndex, "\"ok\":true") && contains(byIndex, "\"pip_index\":0") &&
+                     pipState() == std::make_pair(0, std::string("camera-b-key")),
+                 "camera.pip_set by index did not take the open camera at that position");
+    const std::string off =
+        rpc("{\"id\":\"p8\",\"method\":\"camera.pip_set\",\"camera_index\":-1}");
+    const std::string offState = rpc("{\"id\":\"p9\",\"method\":\"state.get\"}");
+    expectDevice(off.find("\"ok\":true,\"pip_index\":-1") != std::string::npos &&
+                     contains(offState, "\"pip_camera_index\":null") &&
+                     contains(offState, "\"pip_camera_stable_key\":null"),
+                 "camera.pip_set -1 did not turn picture-in-picture off");
+  }
+  if (deviceFailures > 0) {
+    std::exit(1);
   }
 
   // Pinned (S-KEYER-2, S-KEYER-5, CTRL-5; cluster "Close-before-open on any

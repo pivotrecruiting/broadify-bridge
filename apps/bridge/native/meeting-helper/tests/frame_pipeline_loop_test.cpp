@@ -2,10 +2,11 @@
 // synthetic camera, the stub screen source and the stub recorder, driven
 // through handleRpc like the control server does. No device, no socket, no
 // port: the frame store the outputs read is checked directly. Runs about
-// fifty-six seconds of wall time, most of it in the stall and slow-start
+// sixty seconds of wall time, most of it in the stall and slow-start
 // checks.
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
+#include "compose/program_geometry.h"
 #include "control/control_server.h"
 #include "framebus_reader.h"
 #include "pipeline/frame_pipeline.h"
@@ -84,6 +85,38 @@ std::optional<Rgb> centerColor(const PreviewFrameStore &store) {
   const size_t offset =
       (static_cast<size_t>(frame.height / 2u) * frame.width + frame.width / 2u) * 4u;
   return Rgb{frame.rgba[offset], frame.rgba[offset + 1u], frame.rgba[offset + 2u]};
+}
+
+// Centre pixel of the picture-in-picture inset of the stored program frame
+// (cameraPipInsetGeometry for a PiP camera of the program's aspect ratio),
+// if there is a frame.
+std::optional<Rgb> pipInsetColor(const PreviewFrameStore &store) {
+  PreviewFrame frame;
+  if (!store.copyLatest(frame) || frame.width == 0u || frame.height == 0u) {
+    return std::nullopt;
+  }
+  const broadify::meeting::CameraPipInsetGeometry inset =
+      broadify::meeting::cameraPipInsetGeometry(frame.width, frame.height, frame.width,
+                                                frame.height);
+  if (!inset.visible) {
+    return std::nullopt;
+  }
+  const size_t offset = (static_cast<size_t>(inset.y + inset.height / 2u) * frame.width +
+                         inset.x + inset.width / 2u) *
+                        4u;
+  return Rgb{frame.rgba[offset], frame.rgba[offset + 1u], frame.rgba[offset + 2u]};
+}
+
+bool sameColor(const std::optional<Rgb> &color, const Rgb &expected) {
+  if (!color) {
+    return false;
+  }
+  for (size_t channel = 0; channel < 3u; ++channel) {
+    if (std::abs(static_cast<int>((*color)[channel]) - static_cast<int>(expected[channel])) > 3) {
+      return false;
+    }
+  }
+  return true;
 }
 
 int sessions(const std::map<std::string, int> &counts, const std::string &stableKey) {
@@ -637,9 +670,129 @@ void checkStalledCameraWithSessions() {
   }
 }
 
+// Cameras by device (rule R6) through the real program loop: after the
+// camera list changed its order, a cut and a picture-in-picture by stable key
+// show the device that was asked for, the stall recovery of the program
+// camera reopens that device and no other, and a PiP camera a set no longer
+// holds is not drawn any more. The calls carry an index of the old list
+// beside the key, as a page that has not read the new list sends them.
+void checkCamerasByDevice() {
+  ProgramLoop program(loopOptions(/*stallRecovery=*/true),
+                      {device("camera-a", kCameraAColor), device("camera-b", kCameraBColor),
+                       device("camera-c", kCameraCColor)});
+  PreviewFrameStore &store = program.store;
+  const auto fail = [&](const char *message) { failLoop(program, message); };
+  const auto showsWithInset = [&](const Rgb &programColor, const Rgb &insetColor) {
+    return shows(store, programColor) && sameColor(pipInsetColor(store), insetColor);
+  };
+  if (program
+          .rpc("{\"id\":\"d1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1,2],"
+               "\"camera_stable_keys\":[\"camera-a\",\"camera-b\",\"camera-c\"]}")
+          .find("\"ok\":true") == std::string::npos) {
+    fail("devices: camera.open_set was refused");
+  }
+  // Camera A in the program, camera B as picture-in-picture.
+  if (program
+          .rpc("{\"id\":\"d2\",\"method\":\"camera.pip_set\",\"camera_index\":1,"
+               "\"stable_key\":\"camera-b\"}")
+          .find("\"pip_open\":true") == std::string::npos) {
+    fail("devices: camera.pip_set by stable key did not report the open camera");
+  }
+  if (!waitUntil([&] { return showsWithInset(kCameraAColor, kCameraBColor); },
+                 milliseconds(3000))) {
+    fail("devices: the program did not show camera A with camera B as picture-in-picture");
+  }
+  const auto before = program.camera.counters();
+
+  // The list changes its order: camera A moves from index 0 to 2, camera C
+  // from 2 to 1, camera B from 1 to 0. The picture stays as it is.
+  program.camera.setDeviceOrder({"camera-b", "camera-c", "camera-a"});
+  (void)program.rpc("{\"id\":\"d3\",\"method\":\"camera.list\"}");
+  std::this_thread::sleep_for(milliseconds(200));
+  if (!showsWithInset(kCameraAColor, kCameraBColor)) {
+    fail("devices: program or picture-in-picture changed their camera when the list was reordered");
+  }
+  // A cut to camera C by stable key, with its old index 2 (camera A now).
+  (void)program.rpc("{\"id\":\"d4\",\"method\":\"camera.program_select\",\"camera_index\":2,"
+                    "\"stable_key\":\"camera-c\"}");
+  if (!waitUntil([&] { return showsWithInset(kCameraCColor, kCameraBColor); },
+                 milliseconds(2000))) {
+    fail("devices: the cut by stable key after a reorder did not show camera C");
+  }
+  // Picture-in-picture to camera A by stable key, with its old index 0
+  // (camera B now).
+  (void)program.rpc("{\"id\":\"d5\",\"method\":\"camera.pip_set\",\"camera_index\":0,"
+                    "\"stable_key\":\"camera-a\"}");
+  if (!waitUntil([&] { return showsWithInset(kCameraCColor, kCameraAColor); },
+                 milliseconds(2000))) {
+    fail("devices: picture-in-picture by stable key after a reorder did not show camera A");
+  }
+  if (program.camera.counters().opens != before.opens ||
+      program.camera.counters().closes != before.closes) {
+    fail("devices: a cut or picture-in-picture after a reorder opened or closed a session");
+  }
+
+  // The program camera C stalls: the loop's recovery reopens camera C, and
+  // only camera C, although another camera has the index C was opened under.
+  if (!program.camera.updateDevice("camera-c", [](SyntheticCameraDevice &script) {
+        script.delivering = false;
+      })) {
+    fail("devices: camera C is not scriptable");
+  }
+  if (!waitUntil([&] { return program.camera.counters().recoverCalls > before.recoverCalls; },
+                 milliseconds(6000))) {
+    fail("devices: the stalled program camera was not reopened");
+  }
+  {
+    const auto after = program.camera.counters();
+    if (sessions(after.opens, "camera-c") != sessions(before.opens, "camera-c") + 1 ||
+        sessions(after.closes, "camera-c") != sessions(before.closes, "camera-c") + 1 ||
+        sessions(after.opens, "camera-a") != sessions(before.opens, "camera-a") ||
+        sessions(after.closes, "camera-a") != sessions(before.closes, "camera-a") ||
+        sessions(after.opens, "camera-b") != sessions(before.opens, "camera-b") ||
+        sessions(after.closes, "camera-b") != sessions(before.closes, "camera-b")) {
+      fail("devices: the stall recovery after a reorder reopened another camera than camera C");
+    }
+  }
+  if (program.camera.activeCameraStableKey() != "camera-c") {
+    fail("devices: the stall recovery moved the program off camera C");
+  }
+  if (!program.camera.updateDevice("camera-c", [](SyntheticCameraDevice &script) {
+        script.delivering = true;
+      }) ||
+      !waitUntil([&] { return showsWithInset(kCameraCColor, kCameraAColor); },
+                 milliseconds(2000))) {
+    fail("devices: the recovered camera C did not come back with camera A as picture-in-picture");
+  }
+
+  // A set that no longer holds the PiP camera A: its last picture is not
+  // drawn any more (the inset shows the program), and the program stays.
+  if (program
+          .rpc("{\"id\":\"d6\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0],"
+               "\"camera_stable_keys\":[\"camera-c\",\"camera-b\"]}")
+          .find("\"ok\":true") == std::string::npos) {
+    fail("devices: the set without the PiP camera was refused");
+  }
+  if (!waitUntil([&] { return showsWithInset(kCameraCColor, kCameraCColor); },
+                 milliseconds(2000))) {
+    fail("devices: the picture-in-picture of a camera that is no longer open stayed on air");
+  }
+  // Opened again, the same device is picture-in-picture again: the choice is
+  // held by its device.
+  if (program
+          .rpc("{\"id\":\"d7\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0,2],"
+               "\"camera_stable_keys\":[\"camera-c\",\"camera-b\",\"camera-a\"]}")
+          .find("\"ok\":true") == std::string::npos ||
+      !waitUntil([&] { return showsWithInset(kCameraCColor, kCameraAColor); },
+                 milliseconds(2000))) {
+    fail("devices: the PiP camera did not come back when its device was opened again");
+  }
+}
+
 }  // namespace
 
 int main() {
+  checkCamerasByDevice();
   checkProgramFramebusFollowsOutput();
   checkFramebusOpenFailureKeepsPicture();
   checkStallRecoveryOff();
