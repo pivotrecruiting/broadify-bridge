@@ -578,12 +578,13 @@ int main() {
     };
 
     deviceCamera.setDeviceOrder({"c", "a", "b"});
-    // A cut by stable key with the index the camera had before: camera b,
-    // not camera a, which sits at index 1 now.
-    CHECK(deviceCamera.setProgramCameraDevice({"b", 1}));
+    // A cut by stable key with an index that names another camera (index 0
+    // is camera a in the list as last read, camera c in the new one): camera
+    // b, the device the key names.
+    CHECK(deviceCamera.setProgramCameraDevice({"b", 0}));
     CHECK(deviceCamera.activeCameraStableKey() == "b");
     CHECK(deviceCamera.programCamera().stableKey == "b");
-    CHECK(deviceCamera.counters().lastProgramSelectIndex == 1);
+    CHECK(deviceCamera.counters().lastProgramSelectIndex == 0);
     // The list has not been read since the reorder: an index alone still
     // means the list as last read (index 0 was camera a).
     CHECK(deviceCamera.setProgramCamera(0));

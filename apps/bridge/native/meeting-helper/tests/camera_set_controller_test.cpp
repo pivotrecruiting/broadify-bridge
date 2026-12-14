@@ -983,9 +983,10 @@ void testCamerasByDevice() {
     };
 
     rig.sessions.setOrder({"c", "a", "b"});
-    // A cut by stable key with the index the camera had before: camera b,
-    // not camera a, which sits at index 1 now.
-    CHECK(camera.setProgramCameraDevice({"b", 1}));
+    // A cut by stable key with an index that names another camera (index 0
+    // is camera a in the list as last enumerated, camera c in the new one):
+    // camera b, the device the key names.
+    CHECK(camera.setProgramCameraDevice({"b", 0}));
     CHECK(camera.activeCameraStableKey() == "b" && camera.programCamera().stableKey == "b");
     // Not enumerated since the reorder: an index alone still means the list
     // as last enumerated (index 0 was camera a).
@@ -1241,13 +1242,16 @@ void testSameAsTestCamera() {
   replica.setDeviceOrder(reordered);
   rig.sessions.setOrder(reordered);
   same(true, true);
-  same(replica.setProgramCameraDevice({"d", 3}), camera.setProgramCameraDevice({"d", 3}));
+  // The index beside each key names another camera in the list as last
+  // enumerated: only the key can be meant.
+  same(replica.setProgramCameraDevice({"d", 0}), camera.setProgramCameraDevice({"d", 0}));
   same(replica.setProgramCamera(0), camera.setProgramCamera(0));
-  same(replica.setProgramCameraDevice({"c", 2}), camera.setProgramCameraDevice({"c", 2}));
-  same(replica.startCameraDevice({"b", 1}, 64, 36, 30),
-       camera.startCameraDevice({"b", 1}, 64, 36, 30));
+  same(replica.setProgramCameraDevice({"c", 1}), camera.setProgramCameraDevice({"c", 1}));
+  same(replica.startCameraDevice({"b", 0}, 64, 36, 30),
+       camera.startCameraDevice({"b", 0}, 64, 36, 30));
   same(replica.setProgramCamera(0), camera.setProgramCamera(0));
-  same(replica.selectCameraDevice({"a", 0}), camera.selectCameraDevice({"a", 0}));
+  same(replica.setProgramCameraDevice({"a", 0}), camera.setProgramCameraDevice({"a", 0}));
+  same(replica.selectCameraDevice({"b", 1}), camera.selectCameraDevice({"b", 1}));
   same(replica.selectCameraDevice({"x", 0}), camera.selectCameraDevice({"x", 0}));
   same(replica.startCameraDeviceSet({{"a", 0}, {"b", 1}, {"d", 3}}, 64, 36, 30),
        camera.startCameraDeviceSet({{"a", 0}, {"b", 1}, {"d", 3}}, 64, 36, 30));
