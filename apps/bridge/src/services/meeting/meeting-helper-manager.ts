@@ -958,11 +958,16 @@ export class MeetingHelperManager {
   // Last successful camera calls and merged keyer patches, replayed after a
   // crash restart so the program does not come back without its camera. The
   // webapp's full push restores program sections, but nothing else re-opens
-  // the camera devices.
+  // the camera devices. Each call is kept with its place in the order the
+  // calls were asked for (nextCameraCallOrder): the record follows that
+  // order, not the order in which the calls answered.
   private readonly restorableCameraCalls = new Map<
     RestorableCameraMethodT,
-    Record<string, unknown>
+    { options: Record<string, unknown>; asked: number }
   >();
+  private cameraCallOrder = 0;
+  // The place of the newest recorded camera stop in that order.
+  private camerasStoppedAt = 0;
   private shouldRestoreVirtualCamera = false;
   private keyerRestoreConfig: Record<string, unknown> | null = null;
   // Helper processes since the bridge started (status `continuity`). The
@@ -1081,17 +1086,56 @@ export class MeetingHelperManager {
   }
 
   /**
+   * The place of a camera call in the order the calls are asked for. Taken
+   * right before the call is handed to the helper client and passed to
+   * noteCameraCall / noteCameraStopped when the call has answered.
+   *
+   * The helper goes by the order in which it was asked: a camera start does
+   * not undo a cut that was made while its camera opened. Such a start
+   * answers after the cut, so the order of the answers is not the order the
+   * record has to follow.
+   */
+  nextCameraCallOrder(): number {
+    this.cameraCallOrder += 1;
+    return this.cameraCallOrder;
+  }
+
+  /**
    * Record a successful camera call for replay after a crash restart; the
    * calls it makes stale are dropped (RESTORABLE_CAMERA_METHODS_CLEARED_BY).
+   *
+   * `asked` is the call's place in the order the calls were asked for
+   * (nextCameraCallOrder); without it the call counts as asked now. The
+   * record ends up as if the calls had answered in that order: a call drops
+   * only what was asked before it, and is itself dropped when a stop, a call
+   * of its kind or a call that makes it stale was asked after it and is
+   * recorded already. Returns whether the call was recorded.
    */
   noteCameraCall(
     method: RestorableCameraMethodT,
     options: Record<string, unknown>,
-  ): void {
-    for (const stale of RESTORABLE_CAMERA_METHODS_CLEARED_BY[method]) {
-      this.restorableCameraCalls.delete(stale);
+    asked: number = this.nextCameraCallOrder(),
+  ): boolean {
+    if (asked < this.camerasStoppedAt) {
+      return false;
     }
-    this.restorableCameraCalls.set(method, options);
+    for (const [recorded, entry] of this.restorableCameraCalls) {
+      if (
+        entry.asked > asked &&
+        (recorded === method ||
+          RESTORABLE_CAMERA_METHODS_CLEARED_BY[recorded].includes(method))
+      ) {
+        return false;
+      }
+    }
+    for (const stale of RESTORABLE_CAMERA_METHODS_CLEARED_BY[method]) {
+      const entry = this.restorableCameraCalls.get(stale);
+      if (entry && entry.asked < asked) {
+        this.restorableCameraCalls.delete(stale);
+      }
+    }
+    this.restorableCameraCalls.set(method, { options, asked });
+    return true;
   }
 
   /** The recorded replay calls, in replay order (for tests and diagnostics). */
@@ -1101,8 +1145,18 @@ export class MeetingHelperManager {
     );
   }
 
-  noteCameraStopped(): void {
-    this.restorableCameraCalls.clear();
+  /**
+   * Record a camera stop: nothing that was asked before it is replayed, also
+   * when its answer comes after the stop's (a camera start whose job was
+   * done when the stop reached the helper). `asked` as in noteCameraCall.
+   */
+  noteCameraStopped(asked: number = this.nextCameraCallOrder()): void {
+    this.camerasStoppedAt = Math.max(this.camerasStoppedAt, asked);
+    for (const [recorded, entry] of this.restorableCameraCalls) {
+      if (entry.asked < asked) {
+        this.restorableCameraCalls.delete(recorded);
+      }
+    }
   }
 
   noteVirtualCameraStarted(): void {
@@ -1146,7 +1200,7 @@ export class MeetingHelperManager {
       }
     }
     for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
-      const options = this.restorableCameraCalls.get(method);
+      const options = this.restorableCameraCalls.get(method)?.options;
       if (!options) {
         continue;
       }

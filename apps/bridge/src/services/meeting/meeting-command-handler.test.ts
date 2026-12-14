@@ -16,6 +16,9 @@ const mockNoteKeyerConfigured = jest.fn();
 const mockNotifyRecordingChanged = jest.fn();
 const mockRequestStatusPublish = jest.fn();
 const mockNoteCameraCall = jest.fn();
+const mockNoteCameraCallAsked = jest.fn();
+const mockNoteCameraStopped = jest.fn();
+const mockNextCameraCallOrder = jest.fn();
 const mockMeetingBackGraphicsConfigureOutputs = jest.fn();
 const mockMeetingFrontGraphicsConfigureOutputs = jest.fn();
 const mockMeetingBackGraphicsInvalidate = jest.fn();
@@ -48,8 +51,17 @@ jest.mock("./meeting-helper-manager.js", () => ({
       mockGetRecordingProbeState(...args),
     awaitRecordingProbe: (...args: unknown[]) =>
       mockAwaitRecordingProbe(...args),
-    noteCameraCall: (...args: unknown[]) => mockNoteCameraCall(...args),
-    noteCameraStopped: () => undefined,
+    nextCameraCallOrder: (...args: unknown[]) => mockNextCameraCallOrder(...args),
+    // The call and its options as the tests of the record's content pin
+    // them; the place in the order the commands were asked for goes to a
+    // mock of its own (with the method and the options again).
+    // Says whether the call was recorded: everything, unless a test puts
+    // the real record behind `mockNoteCameraCallAsked`.
+    noteCameraCall: (method: unknown, options: unknown, ...asked: unknown[]) => {
+      mockNoteCameraCall(method, options);
+      return mockNoteCameraCallAsked(method, options, ...asked) ?? true;
+    },
+    noteCameraStopped: (...args: unknown[]) => mockNoteCameraStopped(...args),
     noteVirtualCameraStarted: () => undefined,
     noteVirtualCameraStopped: () => undefined,
     noteKeyerConfigured: (...args: unknown[]) => mockNoteKeyerConfigured(...args),
@@ -3456,6 +3468,427 @@ describe("meeting-command-handler", () => {
         success: false,
         error: "No cameras requested.",
         errorCode: "camera_start_failed",
+      });
+    });
+
+    // A start answers after a cut that was made while its camera opened, and
+    // the helper keeps that cut. What the bridge replays after a helper
+    // restart follows the order the commands were asked for. Here with the
+    // real record of the manager behind the handler.
+    describe("the record for the replay after a helper restart", () => {
+      type RealManagerT = import("./meeting-helper-manager.js").MeetingHelperManager;
+      let RealMeetingHelperManager: typeof import("./meeting-helper-manager.js").MeetingHelperManager;
+      let record: RealManagerT;
+      beforeAll(() => {
+        ({ MeetingHelperManager: RealMeetingHelperManager } = jest.requireActual<
+          typeof import("./meeting-helper-manager.js")
+        >("./meeting-helper-manager.js"));
+      }, 60_000);
+
+      beforeEach(() => {
+        record = new RealMeetingHelperManager();
+        const real = record as unknown as {
+          nextCameraCallOrder?: () => number;
+          noteCameraCall: (...args: unknown[]) => void;
+          noteCameraStopped: (...args: unknown[]) => void;
+        };
+        mockNextCameraCallOrder.mockImplementation(() => real.nextCameraCallOrder?.());
+        mockNoteCameraCallAsked.mockImplementation((...args: unknown[]) =>
+          real.noteCameraCall(...args),
+        );
+        mockNoteCameraStopped.mockImplementation((...args: unknown[]) =>
+          real.noteCameraStopped(...args),
+        );
+      });
+
+      /** What a helper restart would replay now, in the order of the replay. */
+      const replay = async (): Promise<Array<[string, Record<string, unknown>]>> => {
+        const replayed: Array<[string, Record<string, unknown>]> = [];
+        const call = (method: string) => async (options: Record<string, unknown>) => {
+          replayed.push([method, options]);
+          return {};
+        };
+        const internals = record as unknown as {
+          client: Record<string, unknown>;
+          restoreRuntimeConfig: () => Promise<void>;
+        };
+        internals.client = {
+          cameraOpenSet: call("cameraOpenSet"),
+          cameraStart: call("cameraStart"),
+          cameraSelect: call("cameraSelect"),
+          cameraProgramSelect: call("cameraProgramSelect"),
+          cameraPipSet: call("cameraPipSet"),
+          cameraAutoDirector: call("cameraAutoDirector"),
+        };
+        await internals.restoreRuntimeConfig();
+        return replayed;
+      };
+
+      /**
+       * A helper with the cameras a and c open (a on air) that takes opens
+       * as jobs. Job 1 runs until `finish` is called.
+       */
+      const helperWithOpenInFlight = (): { finish: (status: Record<string, unknown>) => void } => {
+        let jobStatus: Record<string, unknown> = runningJob;
+        rpcSpy.mockImplementation(async (method: unknown, params: unknown) => {
+          rpcCalls.push([method as string, params as Record<string, unknown> | undefined]);
+          const options = (params ?? {}) as Record<string, unknown>;
+          switch (method) {
+            case "camera.open_set":
+              // Answered at the end, as a helper without open jobs does.
+              return {
+                ok: true,
+                program_index: 0,
+                open: [0, 2],
+                program_stable_key: "cam-a",
+                camera_stable_keys: ["cam-a", "cam-c"],
+              };
+            case "camera.start":
+            case "camera.select":
+              return pendingAnswer;
+            case "camera.open.status":
+              return jobStatus;
+            case "camera.program_select":
+              return { ok: true, program_index: options.camera_index, stable_key: options.stable_key };
+            case "camera.pip_set":
+              return { ok: true, pip_index: options.camera_index, pip_stable_key: options.stable_key, pip_open: true };
+            default:
+              return { ok: true };
+          }
+        });
+        return {
+          finish: (status) => {
+            jobStatus = status;
+          },
+        };
+      };
+
+      it("a start that ends as a standby beside a cut does not drop that cut", async () => {
+        const helper = helperWithOpenInFlight();
+        await handleMeetingCommand("meeting_camera_open_set", {
+          camera_indices: [0, 2],
+          camera_stable_keys: ["cam-a", "cam-c"],
+        });
+
+        const start = handleMeetingCommand("meeting_camera_start", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        await jest.advanceTimersByTimeAsync(200);
+        // While cam-b opens: a cut to the open camera c. The helper cuts.
+        await expect(
+          handleMeetingCommand("meeting_camera_program_select", {
+            camera_index: 2,
+            stable_key: "cam-c",
+          }),
+        ).resolves.toEqual({
+          success: true,
+          data: { ok: true, program_index: 2, stable_key: "cam-c" },
+        });
+        // The helper keeps the cut: cam-b is open as a standby, and the
+        // start answers success with the index of the camera on air next to
+        // the device it opened.
+        const started = { ok: true, camera_index: 2, backend: "native", reopened: true, stable_key: "cam-b" };
+        helper.finish({ ...runningJob, state: "done", result: started });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(start).resolves.toEqual({ success: true, data: started });
+
+        // The replay opens the set and cam-b and ends on cam-c, where the
+        // operator put the program.
+        expect(await replay()).toEqual([
+          ["cameraOpenSet", { camera_indices: [0, 2], camera_stable_keys: ["cam-a", "cam-c"] }],
+          ["cameraStart", { camera_index: 1, stable_key: "cam-b" }],
+          ["cameraProgramSelect", { camera_index: 2, stable_key: "cam-c" }],
+        ]);
+      });
+
+      it("a start that answers before the next cut is asked is followed by that cut, as before", async () => {
+        const helper = helperWithOpenInFlight();
+        await handleMeetingCommand("meeting_camera_program_select", {
+          camera_index: 0,
+          stable_key: "cam-a",
+        });
+        const start = handleMeetingCommand("meeting_camera_start", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        helper.finish({
+          ...runningJob,
+          state: "done",
+          result: { ok: true, camera_index: 1, backend: "native", reopened: true, stable_key: "cam-b" },
+        });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await start;
+        // The start dropped the cut that was asked before it.
+        expect(await replay()).toEqual([
+          ["cameraStart", { camera_index: 1, stable_key: "cam-b" }],
+        ]);
+
+        await handleMeetingCommand("meeting_camera_program_select", {
+          camera_index: 2,
+          stable_key: "cam-c",
+        });
+        expect(await replay()).toEqual([
+          ["cameraStart", { camera_index: 1, stable_key: "cam-b" }],
+          ["cameraProgramSelect", { camera_index: 2, stable_key: "cam-c" }],
+        ]);
+      });
+
+      it("a select that ends as a standby beside a cut leaves that cut as the program", async () => {
+        const helper = helperWithOpenInFlight();
+        const select = handleMeetingCommand("meeting_camera_select", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        await jest.advanceTimersByTimeAsync(200);
+        await handleMeetingCommand("meeting_camera_program_select", {
+          camera_index: 2,
+          stable_key: "cam-c",
+        });
+        helper.finish({
+          ...runningJob,
+          state: "done",
+          result: { ok: true, camera_index: 2, selection_source: "native_helper", opened: true, stable_key: "cam-b" },
+        });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(select).resolves.toMatchObject({ success: true });
+
+        expect(await replay()).toEqual([
+          ["cameraProgramSelect", { camera_index: 2, stable_key: "cam-c" }],
+        ]);
+      });
+
+      it("a start whose answer is read after a stop asked after it is not replayed", async () => {
+        const helper = helperWithOpenInFlight();
+        const start = handleMeetingCommand("meeting_camera_start", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        // Past the first status reads: the next one is 200 ms away.
+        await jest.advanceTimersByTimeAsync(180);
+        // The job is done in the helper, then the stop reaches it; the
+        // bridge reads the stop's answer before the job's.
+        helper.finish({
+          ...runningJob,
+          state: "done",
+          result: { ok: true, camera_index: 1, backend: "native", reopened: true, stable_key: "cam-b" },
+        });
+        await expect(handleMeetingCommand("meeting_camera_stop", {})).resolves.toEqual({
+          success: true,
+          data: { ok: true },
+        });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(start).resolves.toMatchObject({ success: true });
+
+        expect(await replay()).toEqual([]);
+      });
+
+      it("a picture-in-picture change asked before a stop is dropped by it, one asked after it stays", async () => {
+        helperWithOpenInFlight();
+        await handleMeetingCommand("meeting_camera_pip_set", { camera_index: 2, stable_key: "cam-c" });
+        await handleMeetingCommand("meeting_camera_auto_director", { enabled: true });
+        await handleMeetingCommand("meeting_camera_stop", {});
+        expect(await replay()).toEqual([]);
+
+        await handleMeetingCommand("meeting_camera_pip_set", { camera_index: 0, stable_key: "cam-a" });
+        expect(await replay()).toEqual([
+          ["cameraPipSet", { camera_index: 0, stable_key: "cam-a" }],
+        ]);
+      });
+
+      /** Makes the scripted helper take `camera.open_set` as job 1 too. */
+      const setAsJob = (): void => {
+        const scripted = rpcSpy.getMockImplementation() as (
+          method: unknown,
+          params: unknown,
+        ) => Promise<unknown>;
+        rpcSpy.mockImplementation(async (method: unknown, params: unknown) => {
+          if (method === "camera.open_set") {
+            rpcCalls.push([method as string, params as Record<string, unknown> | undefined]);
+            return pendingAnswer;
+          }
+          return scripted(method, params);
+        });
+      };
+      const setOfAAndC = {
+        camera_indices: [0, 2],
+        camera_stable_keys: ["cam-a", "cam-c"],
+      };
+      const setStands = (program: string): Record<string, unknown> => ({
+        ...runningJob,
+        state: "done",
+        result: {
+          ok: true,
+          program_index: program === "cam-a" ? 0 : 2,
+          open: [0, 2],
+          program_stable_key: program,
+          camera_stable_keys: ["cam-a", "cam-c"],
+        },
+      });
+
+      it("a set that closes the camera a cut beside it went to: the program of its answer is the newest choice", async () => {
+        const helper = helperWithOpenInFlight();
+        setAsJob();
+        const set = handleMeetingCommand("meeting_camera_open_set", setOfAAndC);
+        await jest.advanceTimersByTimeAsync(200);
+        // A cut to an open camera that is not in the set goes to the helper
+        // at once. The set then closes that camera, and its answer names the
+        // camera that is on air when it stands.
+        await expect(
+          handleMeetingCommand("meeting_camera_program_select", {
+            camera_index: 3,
+            stable_key: "cam-d",
+          }),
+        ).resolves.toMatchObject({ success: true });
+        helper.finish(setStands("cam-c"));
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(set).resolves.toMatchObject({ success: true });
+
+        expect(await replay()).toEqual([
+          ["cameraOpenSet", setOfAAndC],
+          ["cameraProgramSelect", { camera_index: 2, stable_key: "cam-c" }],
+        ]);
+      });
+
+      it("a set whose answer is read after a stop asked after it records nothing, not its program either", async () => {
+        const helper = helperWithOpenInFlight();
+        setAsJob();
+        const set = handleMeetingCommand("meeting_camera_open_set", setOfAAndC);
+        await jest.advanceTimersByTimeAsync(180);
+        helper.finish(setStands("cam-a"));
+        await handleMeetingCommand("meeting_camera_stop", {});
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(set).resolves.toMatchObject({ success: true });
+
+        expect(await replay()).toEqual([]);
+      });
+
+      it("a stop that waits behind older calls does not drop what was asked after it", async () => {
+        const helper = helperWithOpenInFlight();
+        const start = handleMeetingCommand("meeting_camera_start", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        await jest.advanceTimersByTimeAsync(200);
+        // A cut to the camera that opens waits for it; the stop goes to the
+        // helper at once and answers after the cut was sent.
+        const cut = handleMeetingCommand("meeting_camera_program_select", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        const stop = handleMeetingCommand("meeting_camera_stop", {});
+        // Asked after the stop, answered before it.
+        await expect(
+          handleMeetingCommand("meeting_camera_pip_set", { camera_index: 0, stable_key: "cam-a" }),
+        ).resolves.toMatchObject({ success: true });
+
+        helper.finish({
+          ...runningJob,
+          state: "failed",
+          error: {
+            code: "camera_start_failed",
+            message: "The camera was stopped before it delivered a frame.",
+          },
+        });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(start).resolves.toMatchObject({ success: false });
+        await expect(cut).resolves.toMatchObject({ success: true });
+        await expect(stop).resolves.toEqual({ success: true, data: { ok: true } });
+        expect(rpcCalls.map(([method]) => method).filter((method) => method !== "camera.open.status")).toEqual([
+          "camera.start",
+          "camera.stop",
+          "camera.pip_set",
+          "camera.program_select",
+          "camera.stop",
+        ]);
+
+        // The cut was asked before the stop, the picture-in-picture change
+        // after it.
+        expect(await replay()).toEqual([
+          ["cameraPipSet", { camera_index: 0, stable_key: "cam-a" }],
+        ]);
+      });
+
+      it("a picture-in-picture change that waited for an open a stop ended is not recorded", async () => {
+        const helper = helperWithOpenInFlight();
+        const start = handleMeetingCommand("meeting_camera_start", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        await jest.advanceTimersByTimeAsync(200);
+        const pip = handleMeetingCommand("meeting_camera_pip_set", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        await expect(handleMeetingCommand("meeting_camera_stop", {})).resolves.toEqual({
+          success: true,
+          data: { ok: true },
+        });
+        helper.finish({
+          ...runningJob,
+          state: "failed",
+          error: {
+            code: "camera_start_failed",
+            message: "The camera was stopped before it delivered a frame.",
+          },
+        });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(start).resolves.toMatchObject({ success: false });
+        // Sent after the stop and answered by the helper, but asked before it.
+        await expect(pip).resolves.toMatchObject({ success: true });
+
+        expect(await replay()).toEqual([]);
+      });
+
+      it("the auto-director asked before a stop that waits is dropped by that stop", async () => {
+        const helper = helperWithOpenInFlight();
+        const start = handleMeetingCommand("meeting_camera_start", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        await jest.advanceTimersByTimeAsync(200);
+        const cut = handleMeetingCommand("meeting_camera_program_select", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        // Asked before the stop; its answer comes after the stop was asked
+        // and before the stop has answered.
+        const autoDirector = handleMeetingCommand("meeting_camera_auto_director", { enabled: true });
+        const stop = handleMeetingCommand("meeting_camera_stop", {});
+        await expect(autoDirector).resolves.toMatchObject({ success: true });
+
+        helper.finish({
+          ...runningJob,
+          state: "failed",
+          error: {
+            code: "camera_start_failed",
+            message: "The camera was stopped before it delivered a frame.",
+          },
+        });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await start;
+        await cut;
+        await expect(stop).resolves.toMatchObject({ success: true });
+
+        expect(await replay()).toEqual([]);
+      });
+
+      it("each command takes its place before its call and records with it", async () => {
+        const helper = helperWithOpenInFlight();
+        const start = handleMeetingCommand("meeting_camera_start", { stable_key: "cam-b" });
+        await jest.advanceTimersByTimeAsync(200);
+        await handleMeetingCommand("meeting_camera_program_select", { stable_key: "cam-c" });
+        helper.finish({ ...runningJob, state: "done", result: { ok: true, stable_key: "cam-b" } });
+        await jest.advanceTimersByTimeAsync(1_000);
+        await start;
+
+        const asked = mockNextCameraCallOrder.mock.results.map((result) => result.value as number);
+        expect(asked).toHaveLength(2);
+        expect(asked[1]).toBeGreaterThan(asked[0]);
+        expect(mockNoteCameraCallAsked.mock.calls).toEqual([
+          ["cameraProgramSelect", { stable_key: "cam-c" }, asked[1]],
+          ["cameraStart", { stable_key: "cam-b" }, asked[0]],
+        ]);
       });
     });
   });
