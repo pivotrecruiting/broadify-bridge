@@ -1138,6 +1138,44 @@ export class MeetingHelperManager {
     return true;
   }
 
+  /**
+   * Record the program camera a camera set answered with, as the program
+   * choice the replay makes after that set. `setAsked` is the place of the
+   * set's call in the order the calls were asked for.
+   *
+   * The helper read that camera when the set stood. A cut that is recorded
+   * already was answered before the set, so the helper made it before the set
+   * stood: the answered camera includes it (or the set closed its camera)
+   * and replaces it, whatever its place. What the helper runs after the set
+   * is the newer choice, also when it was asked for while the set still
+   * opened: a cut to a camera of the set waits in the client until the set
+   * stands, a start or a select is the helper's next job. So the program
+   * camera takes the place of its set, not a new one: a call that was asked
+   * after the set and answers after it replaces or drops it, as it does with
+   * every choice that was asked before it.
+   *
+   * Not recorded when the set is not the recorded one (a stop or a newer set
+   * was asked after it), or when a start or a select that was asked after the
+   * set is recorded already: that call ran after the set and defines the
+   * program. Returns whether it was recorded.
+   */
+  noteCameraSetProgram(options: Record<string, unknown>, setAsked: number): boolean {
+    if (this.restorableCameraCalls.get("cameraOpenSet")?.asked !== setAsked) {
+      return false;
+    }
+    // Recording the set dropped the starts and selects that were asked
+    // before it, and one of them that answers late is refused: what is
+    // recorded of them was asked after the set.
+    if (
+      this.restorableCameraCalls.has("cameraStart") ||
+      this.restorableCameraCalls.has("cameraSelect")
+    ) {
+      return false;
+    }
+    this.restorableCameraCalls.set("cameraProgramSelect", { options, asked: setAsked });
+    return true;
+  }
+
   /** The recorded replay calls, in replay order (for tests and diagnostics). */
   restorableCameraCallMethods(): RestorableCameraMethodT[] {
     return RESTORABLE_CAMERA_METHOD_ORDER.filter((method) =>

@@ -1017,21 +1017,23 @@ export async function handleMeetingCommand(
         requireClient().cameraOpenSet(options),
       );
       if (result.success) {
-        const recorded = meetingHelperManager.noteCameraCall(
+        meetingHelperManager.noteCameraCall(
           "cameraOpenSet",
           withAnsweredSetStableKeys(options, result.data),
           asked,
         );
         // Recording the set drops the older program choices. Where the
         // helper keeps the program on the camera on air, that camera is the
-        // newest choice again. As of the answer, not of the moment the set
-        // was asked for: the helper read the program camera when the set
-        // stood, after every cut that reached it beside the set (a cut to a
-        // camera of the set waits in the client until the set has answered).
-        // Not when the set itself was dropped (a stop asked after it).
+        // program choice of the set: the helper read it when the set stood,
+        // after every cut that reached it beside the set. It is recorded
+        // with the place of the set, so what the helper runs after the set
+        // stays the newer choice (a cut to a camera of the set that waited
+        // in the client until the set stood, a start or select asked while
+        // it opened), and it replaces a cut that was answered before the
+        // set. The record drops it when the set itself was dropped.
         const program = programSelectAfterSet(result.data);
-        if (program && recorded) {
-          meetingHelperManager.noteCameraCall("cameraProgramSelect", program);
+        if (program) {
+          meetingHelperManager.noteCameraSetProgram(program, asked);
         }
         meetingHelperManager.requestStatusPublish("camera_open_set");
       }

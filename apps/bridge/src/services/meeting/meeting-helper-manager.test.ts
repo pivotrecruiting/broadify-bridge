@@ -1147,12 +1147,156 @@ describe("meeting-helper-manager", () => {
           ["cameraProgramSelect", { stable_key: "cam-d" }],
         ]);
         // What the command handler records after the set: the program camera
-        // of the set's answer, as the newest choice.
-        manager.noteCameraCall("cameraProgramSelect", { stable_key: "cam-c" });
+        // of the set's answer. The helper read it when the set stood, after
+        // the cut, which was answered before the set.
+        expect(manager.noteCameraSetProgram({ stable_key: "cam-c" }, set)).toBe(true);
         expect(await replayOf(manager)).toEqual([
           ["cameraOpenSet", { camera_stable_keys: ["cam-a", "cam-c"] }],
           ["cameraProgramSelect", { stable_key: "cam-c" }],
         ]);
+      });
+
+      // The program camera of a set's answer is the camera that was on air
+      // when the set stood. A call that was asked while the set opened and
+      // answers after the set was run by the helper after it.
+      describe("the program camera of a set's answer", () => {
+        const setOfAAndC = { camera_stable_keys: ["cam-a", "cam-c"] };
+        /** A recorded set and its place in the order. */
+        const recordedSet = (manager: MeetingHelperManager): number => {
+          const set = manager.nextCameraCallOrder();
+          manager.noteCameraCall("cameraOpenSet", setOfAAndC, set);
+          return set;
+        };
+
+        it("a cut asked while the set opened that answers after the set replaces it", async () => {
+          const manager = new MeetingHelperManager();
+          const set = manager.nextCameraCallOrder();
+          const cut = manager.nextCameraCallOrder();
+          manager.noteCameraCall("cameraOpenSet", setOfAAndC, set);
+          expect(manager.noteCameraSetProgram({ stable_key: "cam-a" }, set)).toBe(true);
+          expect(manager.noteCameraCall("cameraProgramSelect", { stable_key: "cam-c" }, cut)).toBe(true);
+          expect(await replayOf(manager)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraProgramSelect", { stable_key: "cam-c" }],
+          ]);
+        });
+
+        it("a start asked while the set opened that answers after the set drops it", async () => {
+          const manager = new MeetingHelperManager();
+          const set = manager.nextCameraCallOrder();
+          const start = manager.nextCameraCallOrder();
+          manager.noteCameraCall("cameraOpenSet", setOfAAndC, set);
+          manager.noteCameraSetProgram({ stable_key: "cam-a" }, set);
+          expect(manager.noteCameraCall("cameraStart", { stable_key: "cam-d" }, start)).toBe(true);
+          expect(await replayOf(manager)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraStart", { stable_key: "cam-d" }],
+          ]);
+        });
+
+        it("a select asked while the set opened that answers after the set is recorded and drops it", async () => {
+          const manager = new MeetingHelperManager();
+          const set = manager.nextCameraCallOrder();
+          const select = manager.nextCameraCallOrder();
+          manager.noteCameraCall("cameraOpenSet", setOfAAndC, set);
+          manager.noteCameraSetProgram({ stable_key: "cam-a" }, set);
+          expect(manager.noteCameraCall("cameraSelect", { stable_key: "cam-d" }, select)).toBe(true);
+          expect(await replayOf(manager)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraSelect", { stable_key: "cam-d" }],
+          ]);
+        });
+
+        it("is not recorded after a start or a select that was asked after the set", async () => {
+          // The start is the helper's next job; the bridge can read its
+          // answer before the set's (two jobs, two status reads).
+          const started = new MeetingHelperManager();
+          const setBeforeStart = started.nextCameraCallOrder();
+          const start = started.nextCameraCallOrder();
+          started.noteCameraCall("cameraStart", { stable_key: "cam-d" }, start);
+          started.noteCameraCall("cameraOpenSet", setOfAAndC, setBeforeStart);
+          expect(started.noteCameraSetProgram({ stable_key: "cam-a" }, setBeforeStart)).toBe(false);
+          expect(await replayOf(started)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraStart", { stable_key: "cam-d" }],
+          ]);
+
+          const selected = new MeetingHelperManager();
+          const setBeforeSelect = selected.nextCameraCallOrder();
+          const select = selected.nextCameraCallOrder();
+          selected.noteCameraCall("cameraSelect", { stable_key: "cam-d" }, select);
+          selected.noteCameraCall("cameraOpenSet", setOfAAndC, setBeforeSelect);
+          expect(selected.noteCameraSetProgram({ stable_key: "cam-a" }, setBeforeSelect)).toBe(false);
+          expect(await replayOf(selected)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraSelect", { stable_key: "cam-d" }],
+          ]);
+        });
+
+        it("is recorded after a start that the set dropped", async () => {
+          const manager = new MeetingHelperManager();
+          const start = manager.nextCameraCallOrder();
+          manager.noteCameraCall("cameraStart", { stable_key: "cam-a" }, start);
+          const set = recordedSet(manager);
+          expect(manager.noteCameraSetProgram({ stable_key: "cam-a" }, set)).toBe(true);
+          expect(await replayOf(manager)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraProgramSelect", { stable_key: "cam-a" }],
+          ]);
+        });
+
+        it("is not recorded for a set that a stop or a newer set dropped", () => {
+          const stopped = new MeetingHelperManager();
+          const setBeforeStop = stopped.nextCameraCallOrder();
+          stopped.noteCameraStopped();
+          expect(stopped.noteCameraCall("cameraOpenSet", setOfAAndC, setBeforeStop)).toBe(false);
+          expect(stopped.noteCameraSetProgram({ stable_key: "cam-a" }, setBeforeStop)).toBe(false);
+          expect(stopped.restorableCameraCallMethods()).toEqual([]);
+
+          // A stop that answers after the set was recorded drops the set;
+          // a program camera that comes after it finds no set.
+          const late = new MeetingHelperManager();
+          const lateSet = recordedSet(late);
+          late.noteCameraStopped();
+          expect(late.noteCameraSetProgram({ stable_key: "cam-a" }, lateSet)).toBe(false);
+          expect(late.restorableCameraCallMethods()).toEqual([]);
+
+          const replaced = new MeetingHelperManager();
+          const olderSet = replaced.nextCameraCallOrder();
+          const newerSet = replaced.nextCameraCallOrder();
+          replaced.noteCameraCall("cameraOpenSet", { camera_stable_keys: ["cam-b"] }, newerSet);
+          expect(replaced.noteCameraSetProgram({ stable_key: "cam-b" }, newerSet)).toBe(true);
+          expect(replaced.noteCameraCall("cameraOpenSet", setOfAAndC, olderSet)).toBe(false);
+          expect(replaced.noteCameraSetProgram({ stable_key: "cam-a" }, olderSet)).toBe(false);
+          expect(replaced.restorableCameraCallMethods()).toEqual([
+            "cameraOpenSet",
+            "cameraProgramSelect",
+          ]);
+        });
+
+        it("a newer set drops the program camera of the older one", async () => {
+          const manager = new MeetingHelperManager();
+          const olderSet = recordedSet(manager);
+          manager.noteCameraSetProgram({ stable_key: "cam-a" }, olderSet);
+          const newerSet = manager.nextCameraCallOrder();
+          manager.noteCameraCall("cameraOpenSet", { camera_stable_keys: ["cam-b"] }, newerSet);
+          expect(await replayOf(manager)).toEqual([
+            ["cameraOpenSet", { camera_stable_keys: ["cam-b"] }],
+          ]);
+        });
+
+        it("a cut asked after the set's answer replaces it, a cut asked before the set does not", async () => {
+          const manager = new MeetingHelperManager();
+          const olderCut = manager.nextCameraCallOrder();
+          const set = recordedSet(manager);
+          manager.noteCameraSetProgram({ stable_key: "cam-a" }, set);
+          expect(manager.noteCameraCall("cameraProgramSelect", { stable_key: "cam-b" }, olderCut)).toBe(false);
+          manager.noteCameraCall("cameraProgramSelect", { stable_key: "cam-c" });
+          expect(await replayOf(manager)).toEqual([
+            ["cameraOpenSet", setOfAAndC],
+            ["cameraProgramSelect", { stable_key: "cam-c" }],
+          ]);
+        });
       });
 
       it("says whether it recorded the call", () => {
