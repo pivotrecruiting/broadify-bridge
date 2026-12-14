@@ -931,6 +931,46 @@ describe("meeting-helper-manager", () => {
       });
     });
 
+    it("replays the recorded calls with their stable keys, the set before the program camera", async () => {
+      const manager = new MeetingHelperManager();
+      const client = {
+        cameraOpenSet: jest.fn(async () => ({})),
+        cameraProgramSelect: jest.fn(async () => ({})),
+        cameraPipSet: jest.fn(async () => ({})),
+      };
+      const internals = manager as unknown as {
+        client: typeof client;
+        restoreRuntimeConfig: () => Promise<void>;
+      };
+      internals.client = client;
+      // As the command handler records them (capability camera_keys): the
+      // device by its stable key, the list index travelling along.
+      manager.noteCameraCall("cameraPipSet", { camera_index: 0, stable_key: "cam-a" });
+      manager.noteCameraCall("cameraOpenSet", {
+        camera_indices: [0, 1],
+        camera_stable_keys: ["cam-a", "cam-b"],
+      });
+      manager.noteCameraCall("cameraProgramSelect", { camera_index: 1, stable_key: "cam-b" });
+
+      await internals.restoreRuntimeConfig();
+
+      expect(client.cameraOpenSet).toHaveBeenCalledWith({
+        camera_indices: [0, 1],
+        camera_stable_keys: ["cam-a", "cam-b"],
+      });
+      expect(client.cameraProgramSelect).toHaveBeenCalledWith({
+        camera_index: 1,
+        stable_key: "cam-b",
+      });
+      expect(client.cameraPipSet).toHaveBeenCalledWith({ camera_index: 0, stable_key: "cam-a" });
+      expect(client.cameraOpenSet.mock.invocationCallOrder[0]).toBeLessThan(
+        client.cameraProgramSelect.mock.invocationCallOrder[0],
+      );
+      expect(client.cameraProgramSelect.mock.invocationCallOrder[0]).toBeLessThan(
+        client.cameraPipSet.mock.invocationCallOrder[0],
+      );
+    });
+
     describe("replay list: a newer program decision drops the stale ones", () => {
       it("cameraStart drops an older select and program_select", () => {
         const manager = new MeetingHelperManager();

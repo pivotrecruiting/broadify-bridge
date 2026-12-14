@@ -706,6 +706,53 @@ export type MeetingCapabilitiesT = {
    * (also `platform` of the meeting status).
    */
   camera_set?: "additive";
+  /**
+   * Cameras are named by device, not by list position (macOS for now):
+   * - `meeting_camera_program_select` and `meeting_camera_pip_set` take
+   *   `stable_key`, `meeting_camera_open_set` takes `camera_stable_keys`
+   *   (`MeetingCameraTargetPayloadT`, `MeetingCameraOpenSetPayloadT`). The
+   *   helper goes by the key: after the camera list changed its order (a
+   *   replug, a phone camera that joined) the call still hits that device,
+   *   and a key that is not listed is refused instead of taking the camera
+   *   at the index.
+   * - The status names the program and the PiP camera by device:
+   *   `engine.active_camera_stable_key`, `engine.pip_camera_stable_key`,
+   *   `engine.cameras_open[].stable_key`. The indices beside them are those
+   *   of the newest camera list.
+   * - `meeting_camera_open_set` does not move the program off a camera that
+   *   stays open, and a set of which no camera opens closes nothing.
+   * Send the list index beside every stable key for as long as bridges
+   * without this flag exist: they read the index only (a key they do not
+   * know is ignored, and a `meeting_camera_pip_set` without an index turns
+   * picture-in-picture off there). Absent on Windows and on older bridges,
+   * where the commands go by list index as before.
+   */
+  camera_keys?: boolean;
+};
+
+/**
+ * Payload of `meeting_camera_program_select` and `meeting_camera_pip_set`.
+ * With `capabilities.meeting.camera_keys` the camera is the device
+ * `stable_key`; `camera_index` (its position in the camera list the sender
+ * read) travels along for bridges without the flag and is the camera when no
+ * key is sent. `meeting_camera_pip_set` with `camera_index: -1` and no key
+ * turns picture-in-picture off.
+ */
+export type MeetingCameraTargetPayloadT = {
+  camera_index?: number | null;
+  stable_key?: string | null;
+};
+
+/**
+ * Payload of `meeting_camera_open_set`: the cameras to hold open.
+ * `camera_stable_keys` is position-matched to `camera_indices`; an entry
+ * with an empty key goes by its index. With
+ * `capabilities.meeting.camera_keys` the first camera takes the program only
+ * when no camera runs, or when the set no longer holds the camera on air.
+ */
+export type MeetingCameraOpenSetPayloadT = {
+  camera_indices?: number[] | null;
+  camera_stable_keys?: string[] | null;
 };
 
 /**

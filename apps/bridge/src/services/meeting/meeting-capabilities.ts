@@ -175,6 +175,17 @@ export function isMeetingCameraRotationSupported(
 const MEETING_CAMERA_SET_ADDITIVE_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
 
 /**
+ * Platforms whose helper names cameras by device (camera cleanup plan, rule
+ * R6): `meeting_camera_program_select`, `meeting_camera_pip_set` and
+ * `meeting_camera_open_set` go by the stable key, the camera sessions are
+ * held by device, and the status names the program and the PiP camera by
+ * stable key (`active_camera_stable_key`, `pip_camera_stable_key`,
+ * `cameras_open`). The Windows backend still keys its sessions by list
+ * position and reports none of the three; it is added here with its package.
+ */
+const MEETING_CAMERA_KEYS_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
+
+/**
  * `capabilities.meeting.camera_uhd_portrait`: the 4K camera picture of a
  * portrait program goes the same expensive way as the 4K program (4K capture
  * session, BGRA conversion, copy and texture upload per frame), so it has the
@@ -351,6 +362,9 @@ function resolveRecordingCapability(
  * `camera_set: "additive"` says that a change of the open camera set leaves
  * the cameras that stay in it running (`MEETING_CAMERA_SET_ADDITIVE_PLATFORMS`,
  * macOS only for now).
+ *
+ * `camera_keys` says that the camera commands and the status name cameras by
+ * stable key (`MEETING_CAMERA_KEYS_PLATFORMS`, macOS only for now).
  */
 export function getMeetingCapabilities(
   deps: MeetingCapabilityDepsT = {},
@@ -383,6 +397,7 @@ export function getMeetingCapabilities(
     ...(MEETING_CAMERA_SET_ADDITIVE_PLATFORMS.includes(platform)
       ? { camera_set: "additive" as const }
       : {}),
+    ...(MEETING_CAMERA_KEYS_PLATFORMS.includes(platform) ? { camera_keys: true } : {}),
   };
 }
 

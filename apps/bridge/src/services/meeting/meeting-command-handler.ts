@@ -3,6 +3,9 @@ import {
   EmptyPayloadSchema,
 } from "../relay-command-schemas.js";
 import {
+  MeetingCameraOpenSetSchema,
+  MeetingCameraPipSetSchema,
+  MeetingCameraProgramSelectSchema,
   MeetingCameraRotationSetSchema,
   MeetingCameraSelectionSchema,
   MeetingBackgroundImageFetchSchema,
@@ -80,6 +83,11 @@ import type {
   MeetingRecordingUploadConfigureResultT,
 } from "@broadify/protocol";
 import { getMeetingCameraRotationStore } from "./meeting-camera-rotation-store.js";
+import {
+  programSelectAfterSet,
+  withAnsweredSetStableKeys,
+  withAnsweredStableKey,
+} from "./meeting-camera-keys.js";
 import { meetingRecordingContainer } from "./meeting-recording-codecs.js";
 import {
   MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE,
@@ -945,7 +953,10 @@ export async function handleMeetingCommand(
         requireClient().cameraSelect(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraSelect", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraSelect",
+          withAnsweredStableKey(options, result.data),
+        );
         meetingHelperManager.requestStatusPublish("camera_select");
       }
       return result;
@@ -961,7 +972,10 @@ export async function handleMeetingCommand(
         requireClient().cameraStart(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraStart", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraStart",
+          withAnsweredStableKey(options, result.data),
+        );
         meetingHelperManager.requestStatusPublish("camera_start");
       }
       return result;
@@ -976,9 +990,14 @@ export async function handleMeetingCommand(
       return result;
     }
 
+    // The three multi-camera commands name a camera by its stable key, with
+    // the list index travelling along (capability `camera_keys`); the payload
+    // goes to the helper as it was sent, and the helper goes by the key. The
+    // call recorded for the replay after a helper restart names the device
+    // also when the caller sent the index alone (meeting-camera-keys.ts).
     case "meeting_camera_open_set": {
       const options = parseRelayPayload(
-        MeetingPassthroughSchema,
+        MeetingCameraOpenSetSchema,
         payload ?? {},
         "Invalid payload for meeting_camera_open_set",
       );
@@ -986,7 +1005,17 @@ export async function handleMeetingCommand(
         requireClient().cameraOpenSet(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraOpenSet", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraOpenSet",
+          withAnsweredSetStableKeys(options, result.data),
+        );
+        // Recording the set drops the older program choices. Where the
+        // helper keeps the program on the camera on air, that camera is the
+        // newest choice again.
+        const program = programSelectAfterSet(result.data);
+        if (program) {
+          meetingHelperManager.noteCameraCall("cameraProgramSelect", program);
+        }
         meetingHelperManager.requestStatusPublish("camera_open_set");
       }
       return result;
@@ -994,7 +1023,7 @@ export async function handleMeetingCommand(
 
     case "meeting_camera_program_select": {
       const options = parseRelayPayload(
-        MeetingPassthroughSchema,
+        MeetingCameraProgramSelectSchema,
         payload ?? {},
         "Invalid payload for meeting_camera_program_select",
       );
@@ -1002,7 +1031,10 @@ export async function handleMeetingCommand(
         requireClient().cameraProgramSelect(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraProgramSelect", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraProgramSelect",
+          withAnsweredStableKey(options, result.data),
+        );
         meetingHelperManager.requestStatusPublish("camera_program_select");
       }
       return result;
@@ -1010,7 +1042,7 @@ export async function handleMeetingCommand(
 
     case "meeting_camera_pip_set": {
       const options = parseRelayPayload(
-        MeetingPassthroughSchema,
+        MeetingCameraPipSetSchema,
         payload ?? {},
         "Invalid payload for meeting_camera_pip_set",
       );
@@ -1018,7 +1050,10 @@ export async function handleMeetingCommand(
         requireClient().cameraPipSet(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraPipSet", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraPipSet",
+          withAnsweredStableKey(options, result.data, "pip_stable_key"),
+        );
         meetingHelperManager.requestStatusPublish("camera_pip_set");
       }
       return result;

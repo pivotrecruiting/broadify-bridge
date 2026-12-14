@@ -1,4 +1,7 @@
 import {
+  MeetingCameraOpenSetSchema,
+  MeetingCameraPipSetSchema,
+  MeetingCameraProgramSelectSchema,
   MeetingCameraRotationSetSchema,
   MeetingCameraSelectionSchema,
   MeetingEngineStartSchema,
@@ -114,6 +117,69 @@ describe("MeetingCameraSelectionSchema", () => {
     expect(() =>
       MeetingCameraSelectionSchema.parse({ stable_key: "" }),
     ).toThrow();
+  });
+});
+
+// Cameras by device (capability `camera_keys`): the three multi-camera
+// commands take a stable key beside the list index. An older web app and a
+// Stream Deck key bound before the capability send the index alone.
+describe("multi-camera command schemas (camera_keys)", () => {
+  it("accept the payloads an older web app sends: the index alone", () => {
+    expect(MeetingCameraProgramSelectSchema.parse({ camera_index: 1 })).toEqual({
+      camera_index: 1,
+    });
+    expect(MeetingCameraPipSetSchema.parse({ camera_index: 1 })).toEqual({ camera_index: 1 });
+    // Picture-in-picture off.
+    expect(MeetingCameraPipSetSchema.parse({ camera_index: -1 })).toEqual({ camera_index: -1 });
+    expect(MeetingCameraOpenSetSchema.parse({ camera_indices: [0, 1] })).toEqual({
+      camera_indices: [0, 1],
+    });
+    expect(MeetingCameraProgramSelectSchema.parse({})).toEqual({});
+    expect(MeetingCameraPipSetSchema.parse({})).toEqual({});
+    expect(MeetingCameraOpenSetSchema.parse({})).toEqual({});
+  });
+
+  it("accept a stable key beside the index, and alone", () => {
+    expect(
+      MeetingCameraProgramSelectSchema.parse({ camera_index: 1, stable_key: "cam-b" }),
+    ).toEqual({ camera_index: 1, stable_key: "cam-b" });
+    expect(MeetingCameraProgramSelectSchema.parse({ stable_key: "cam-b" })).toEqual({
+      stable_key: "cam-b",
+    });
+    expect(MeetingCameraPipSetSchema.parse({ camera_index: 1, stable_key: "cam-b" })).toEqual({
+      camera_index: 1,
+      stable_key: "cam-b",
+    });
+    expect(
+      MeetingCameraOpenSetSchema.parse({
+        camera_indices: [0, 1],
+        camera_stable_keys: ["cam-a", "cam-b"],
+      }),
+    ).toEqual({ camera_indices: [0, 1], camera_stable_keys: ["cam-a", "cam-b"] });
+    // An entry without a key goes by its index.
+    expect(
+      MeetingCameraOpenSetSchema.parse({ camera_indices: [0, 1], camera_stable_keys: ["", "cam-b"] }),
+    ).toEqual({ camera_indices: [0, 1], camera_stable_keys: ["", "cam-b"] });
+  });
+
+  it("pass future additive fields through, like before", () => {
+    expect(
+      MeetingCameraProgramSelectSchema.parse({ camera_index: 1, selection_source: "user" }),
+    ).toEqual({ camera_index: 1, selection_source: "user" });
+    expect(MeetingCameraOpenSetSchema.parse({ camera_indices: [0], program: "x" })).toEqual({
+      camera_indices: [0],
+      program: "x",
+    });
+  });
+
+  it("reject a camera that is neither an integer index nor a string key", () => {
+    expect(() => MeetingCameraProgramSelectSchema.parse({ camera_index: "1" })).toThrow();
+    expect(() => MeetingCameraProgramSelectSchema.parse({ camera_index: 1.5 })).toThrow();
+    expect(() => MeetingCameraProgramSelectSchema.parse({ stable_key: 7 })).toThrow();
+    expect(() => MeetingCameraPipSetSchema.parse({ stable_key: "x".repeat(1025) })).toThrow();
+    expect(() => MeetingCameraOpenSetSchema.parse({ camera_indices: "0,1" })).toThrow();
+    expect(() => MeetingCameraOpenSetSchema.parse({ camera_stable_keys: [1, 2] })).toThrow();
+    expect(() => MeetingCameraOpenSetSchema.parse([0, 1])).toThrow();
   });
 });
 

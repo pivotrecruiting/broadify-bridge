@@ -15,6 +15,7 @@ const mockAwaitRecordingProbe = jest.fn();
 const mockNoteKeyerConfigured = jest.fn();
 const mockNotifyRecordingChanged = jest.fn();
 const mockRequestStatusPublish = jest.fn();
+const mockNoteCameraCall = jest.fn();
 const mockMeetingBackGraphicsConfigureOutputs = jest.fn();
 const mockMeetingFrontGraphicsConfigureOutputs = jest.fn();
 const mockMeetingBackGraphicsInvalidate = jest.fn();
@@ -47,7 +48,7 @@ jest.mock("./meeting-helper-manager.js", () => ({
       mockGetRecordingProbeState(...args),
     awaitRecordingProbe: (...args: unknown[]) =>
       mockAwaitRecordingProbe(...args),
-    noteCameraCall: () => undefined,
+    noteCameraCall: (...args: unknown[]) => mockNoteCameraCall(...args),
     noteCameraStopped: () => undefined,
     noteVirtualCameraStarted: () => undefined,
     noteVirtualCameraStopped: () => undefined,
@@ -2705,6 +2706,190 @@ describe("meeting-command-handler", () => {
 
       expect(result.success).toBe(true);
       expect(mockRequestStatusPublish).toHaveBeenCalledWith(reason);
+    });
+
+    // Cameras by device (capability `camera_keys`): the commands carry the
+    // stable key beside the list index, the helper goes by the key, and the
+    // call recorded for the replay after a helper restart names the device.
+    describe("cameras by stable key", () => {
+      beforeEach(() => {
+        mockNoteCameraCall.mockClear();
+      });
+
+      it("passes stable key and index on to the helper and records both", async () => {
+        mockClient.cameraProgramSelect.mockResolvedValue({
+          ok: true,
+          program_index: 1,
+          stable_key: "cam-b",
+        });
+        mockClient.cameraPipSet.mockResolvedValue({
+          ok: true,
+          pip_index: 0,
+          pip_stable_key: "cam-a",
+          pip_open: true,
+        });
+
+        const cut = await handleMeetingCommand("meeting_camera_program_select", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        const pip = await handleMeetingCommand("meeting_camera_pip_set", {
+          camera_index: 0,
+          stable_key: "cam-a",
+        });
+
+        expect(cut.success).toBe(true);
+        expect(pip.success).toBe(true);
+        expect(mockClient.cameraProgramSelect).toHaveBeenCalledWith({
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        expect(mockClient.cameraPipSet).toHaveBeenCalledWith({
+          camera_index: 0,
+          stable_key: "cam-a",
+        });
+        expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraProgramSelect", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraPipSet", {
+          camera_index: 0,
+          stable_key: "cam-a",
+        });
+      });
+
+      it("records an index-only call with the stable key the helper answered with", async () => {
+        mockClient.cameraProgramSelect.mockResolvedValue({
+          ok: true,
+          program_index: 1,
+          stable_key: "cam-b",
+        });
+        mockClient.cameraPipSet.mockResolvedValue({
+          ok: true,
+          pip_index: 0,
+          pip_stable_key: "cam-a",
+          pip_open: true,
+        });
+        mockClient.cameraStart.mockResolvedValue({
+          ok: true,
+          camera_index: 2,
+          stable_key: "cam-c",
+        });
+        mockClient.cameraSelect.mockResolvedValue({
+          ok: true,
+          camera_index: 2,
+          stable_key: "cam-c",
+        });
+
+        // A Stream Deck key bound before the capability, an older web app.
+        await handleMeetingCommand("meeting_camera_program_select", { camera_index: 1 });
+        await handleMeetingCommand("meeting_camera_pip_set", { camera_index: 0 });
+        await handleMeetingCommand("meeting_camera_start", { camera_index: 2 });
+        await handleMeetingCommand("meeting_camera_select", { camera_index: 2 });
+
+        // The helper gets the payload as it was sent ...
+        expect(mockClient.cameraProgramSelect).toHaveBeenCalledWith({ camera_index: 1 });
+        expect(mockClient.cameraPipSet).toHaveBeenCalledWith({ camera_index: 0 });
+        expect(mockClient.cameraStart).toHaveBeenCalledWith({ camera_index: 2 });
+        expect(mockClient.cameraSelect).toHaveBeenCalledWith({ camera_index: 2 });
+        // ... and the replay names the device, with the index travelling along.
+        expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraProgramSelect", {
+          camera_index: 1,
+          stable_key: "cam-b",
+        });
+        expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraPipSet", {
+          camera_index: 0,
+          stable_key: "cam-a",
+        });
+        expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraStart", {
+          camera_index: 2,
+          stable_key: "cam-c",
+        });
+        expect(mockNoteCameraCall).toHaveBeenCalledWith("cameraSelect", {
+          camera_index: 2,
+          stable_key: "cam-c",
+        });
+      });
+
+      it("records index-only calls as they were sent when the helper names no device", async () => {
+        // An older helper, and the Windows backend: no stable key in the answer.
+        mockClient.cameraProgramSelect.mockResolvedValue({ ok: true, program_index: 1 });
+        mockClient.cameraPipSet.mockResolvedValue({ ok: true, pip_index: 1 });
+        mockClient.cameraOpenSet.mockResolvedValue({ ok: true, program_index: 0, open: [0, 1] });
+
+        await handleMeetingCommand("meeting_camera_program_select", { camera_index: 1 });
+        await handleMeetingCommand("meeting_camera_pip_set", { camera_index: 1 });
+        await handleMeetingCommand("meeting_camera_pip_set", { camera_index: -1 });
+        await handleMeetingCommand("meeting_camera_open_set", { camera_indices: [0, 1] });
+
+        expect(mockNoteCameraCall.mock.calls).toEqual([
+          ["cameraProgramSelect", { camera_index: 1 }],
+          ["cameraPipSet", { camera_index: 1 }],
+          ["cameraPipSet", { camera_index: -1 }],
+          ["cameraOpenSet", { camera_indices: [0, 1] }],
+        ]);
+      });
+
+      it("records an open set by device and the program camera the helper kept on air", async () => {
+        // The set was sent by index; the program stayed on camera B (the set
+        // does not move it), which the helper names in its answer.
+        mockClient.cameraOpenSet.mockResolvedValue({
+          ok: true,
+          program_index: 1,
+          open: [0, 1],
+          program_stable_key: "cam-b",
+          camera_stable_keys: ["cam-a", "cam-b"],
+        });
+
+        const result = await handleMeetingCommand("meeting_camera_open_set", {
+          camera_indices: [0, 1],
+        });
+
+        expect(result.success).toBe(true);
+        expect(mockClient.cameraOpenSet).toHaveBeenCalledWith({ camera_indices: [0, 1] });
+        // The set first (it drops the older program choices), then the
+        // program camera as it is after the set: the replay into a new
+        // helper, where the set's first camera takes the program, cuts back
+        // to the camera that was on air.
+        expect(mockNoteCameraCall.mock.calls).toEqual([
+          ["cameraOpenSet", { camera_indices: [0, 1], camera_stable_keys: ["cam-a", "cam-b"] }],
+          ["cameraProgramSelect", { camera_index: 1, stable_key: "cam-b" }],
+        ]);
+      });
+
+      it("keeps the stable keys a set was sent with", async () => {
+        mockClient.cameraOpenSet.mockResolvedValue({
+          ok: true,
+          program_index: 0,
+          open: [0, 1],
+          program_stable_key: "cam-a",
+          // The helper's own view (e.g. after the list changed its order).
+          camera_stable_keys: ["cam-a", "cam-b"],
+        });
+
+        await handleMeetingCommand("meeting_camera_open_set", {
+          camera_indices: [5, 6],
+          camera_stable_keys: ["cam-a", "cam-b"],
+        });
+
+        expect(mockNoteCameraCall.mock.calls[0]).toEqual([
+          "cameraOpenSet",
+          { camera_indices: [5, 6], camera_stable_keys: ["cam-a", "cam-b"] },
+        ]);
+      });
+
+      it("refuses a camera that is neither an integer index nor a string key", async () => {
+        await expect(
+          handleMeetingCommand("meeting_camera_pip_set", { camera_index: "1" }),
+        ).rejects.toThrow("Invalid payload for meeting_camera_pip_set");
+        await expect(
+          handleMeetingCommand("meeting_camera_program_select", { stable_key: 7 }),
+        ).rejects.toThrow("Invalid payload for meeting_camera_program_select");
+        await expect(
+          handleMeetingCommand("meeting_camera_open_set", { camera_stable_keys: "cam-a" }),
+        ).rejects.toThrow("Invalid payload for meeting_camera_open_set");
+        expect(mockNoteCameraCall).not.toHaveBeenCalled();
+      });
     });
 
     it("meeting_keyer_reset requests a status publish", async () => {
