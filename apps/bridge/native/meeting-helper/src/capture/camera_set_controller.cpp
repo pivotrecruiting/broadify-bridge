@@ -195,6 +195,7 @@ bool CameraSetController::selectListedCamera(const CameraInfo &camera) {
     programIndex_ = camera.cameraIndex;
     if (running_) {
       programCameraId_ = camera.cameraId;
+      ++programChoices_;
     }
     lastError_.clear();
   }
@@ -204,13 +205,35 @@ bool CameraSetController::selectListedCamera(const CameraInfo &camera) {
 
 bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height,
                                 uint32_t fps) {
+  return startResolved(CameraRef{"", cameraIndex}, width, height, fps, programChoiceCount());
+}
+
+bool CameraSetController::startCameraDevice(const CameraRef &ref, uint32_t width,
+                                            uint32_t height, uint32_t fps) {
+  return startResolved(ref, width, height, fps, programChoiceCount());
+}
+
+bool CameraSetController::startCameraDeviceAsOf(const CameraRef &ref, uint32_t width,
+                                                uint32_t height, uint32_t fps,
+                                                uint64_t programChoices) {
+  return startResolved(ref, width, height, fps, programChoices);
+}
+
+bool CameraSetController::startResolved(const CameraRef &ref, uint32_t width, uint32_t height,
+                                        uint32_t fps, uint64_t programChoices) {
   if (!backend_.ensureAccess()) {
     setError("Camera permission was not granted.", "denied");
     return false;
   }
   const std::vector<CameraInfo> cameras = listCameras();
   const CameraInfo *camera = nullptr;
-  if (cameraIndex < 0) {
+  if (!ref.stableKey.empty()) {
+    camera = findCameraById(cameras, ref.stableKey);
+    if (camera == nullptr) {
+      setError(kCameraNotAvailable);
+      return false;
+    }
+  } else if (ref.cameraIndex < 0) {
     // No camera named: the one selected or on air last, where its device is
     // listed, else the camera at the index it had.
     std::string selected;
@@ -225,31 +248,13 @@ bool CameraSetController::start(int cameraIndex, uint32_t width, uint32_t height
       camera = findCamera(cameras, lastIndex);
     }
   } else {
-    camera = findCamera(cameras, cameraIndex);
+    camera = findCamera(cameras, ref.cameraIndex);
   }
   if (camera == nullptr) {
     setError(kCameraIndexNotAvailable);
     return false;
   }
-  return startListedCamera(cameras, *camera, width, height, fps);
-}
-
-bool CameraSetController::startCameraDevice(const CameraRef &ref, uint32_t width,
-                                            uint32_t height, uint32_t fps) {
-  if (ref.stableKey.empty()) {
-    return start(ref.cameraIndex, width, height, fps);
-  }
-  if (!backend_.ensureAccess()) {
-    setError("Camera permission was not granted.", "denied");
-    return false;
-  }
-  const std::vector<CameraInfo> cameras = listCameras();
-  const CameraInfo *camera = findCameraById(cameras, ref.stableKey);
-  if (camera == nullptr) {
-    setError(kCameraNotAvailable);
-    return false;
-  }
-  return startListedCamera(cameras, *camera, width, height, fps);
+  return startListedCamera(cameras, *camera, width, height, fps, programChoices);
 }
 
 // A camera that is open and delivering only gets the program pointer; a
@@ -258,9 +263,16 @@ bool CameraSetController::startCameraDevice(const CameraRef &ref, uint32_t width
 // over on its next frame; the program camera itself, when stale or at
 // another size, is closed and opened again. A camera that has not delivered
 // within the call's wait stays open and the switch stays pending.
+//
+// `programChoices`: the count of program choices when the start was asked
+// for. After a later choice (a cut beside this call, or before a job's call
+// began) the camera opens, or stays open, as a standby and the program stays
+// where that choice put it; the pending switch that choice may have left for
+// another camera is not this call's to end.
 bool CameraSetController::startListedCamera(const std::vector<CameraInfo> &cameras,
                                             const CameraInfo &camera, uint32_t width,
-                                            uint32_t height, uint32_t fps) {
+                                            uint32_t height, uint32_t fps,
+                                            uint64_t programChoices) {
   // Holds this device only: a reopen attempt of another camera neither
   // delays this call nor is stopped by it. (The end of this device's own
   // attempt, once its session delivered, waits while the one reopen worker
@@ -269,13 +281,17 @@ bool CameraSetController::startListedCamera(const std::vector<CameraInfo> &camer
 
   WarmStartTarget target;
   bool running = false;
+  bool choiceMade = false;
   std::shared_ptr<Stream> targetStream;
   uint64_t generation = 0;
   PendingProgramEnd cancelled;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    // A new start replaces a pending warm switch.
-    cancelled = takePendingProgramLocked();
+    choiceMade = running_ && programChoices_ != programChoices;
+    if (!choiceMade) {
+      // A new start replaces a pending warm switch.
+      cancelled = takePendingProgramLocked();
+    }
     running = running_;
     generation = sessionGeneration_;
     const auto it = streams_.find(camera.cameraId);
@@ -297,15 +313,20 @@ bool CameraSetController::startListedCamera(const std::vector<CameraInfo> &camer
       return openCameraSet(cameras, {camera}, "", width, height, fps, CameraSetCall::Set);
     case WarmStartAction::SwitchPointer: {
       std::lock_guard<std::mutex> lock(mutex_);
-      setProgramLocked(*targetStream);
       lastError_.clear();
+      if (programChoices_ != programChoices) {
+        // Open already, and a later choice holds the program: nothing to do.
+        return true;
+      }
+      setProgramLocked(*targetStream);
       emitCameraSessionEvent("camera_program_switched", camera.cameraIndex, "warm");
       return true;
     }
     case WarmStartAction::OpenAndSwap:
-      return openAndTakeProgram(camera, width, height, fps, /*awaitFirstFrame=*/true);
+      return openAndTakeProgram(camera, width, height, fps, /*awaitFirstFrame=*/true,
+                                programChoices);
     case WarmStartAction::SwitchOnFrame:
-      return awaitProgramSwitch(camera, targetStream, generation);
+      return awaitProgramSwitch(camera, targetStream, generation, programChoices);
     case WarmStartAction::CloseAndOpen: {
       std::shared_ptr<Stream> old;
       {
@@ -320,7 +341,7 @@ bool CameraSetController::startListedCamera(const std::vector<CameraInfo> &camer
       // Nothing to protect when the stale camera was the program itself;
       // another running program camera keeps the air until the frame.
       return openAndTakeProgram(camera, width, height, fps,
-                                /*awaitFirstFrame=*/!target.isProgram);
+                                /*awaitFirstFrame=*/!target.isProgram, programChoices);
     }
   }
   return false;
@@ -394,7 +415,6 @@ bool CameraSetController::openCameraSet(const std::vector<CameraInfo> &cameras,
   const ControlOpen control(*this, {requestedIds, /*wholeSet=*/true});
 
   std::map<std::string, OpenCameraStream> openStreams;
-  std::string programBefore;
   uint64_t generation = 0;
   PendingProgramEnd cancelled;
   {
@@ -408,7 +428,6 @@ bool CameraSetController::openCameraSet(const std::vector<CameraInfo> &cameras,
       open.fps = entry.second->requestedFps;
       openStreams[entry.first] = open;
     }
-    programBefore = running_ ? programCameraId_ : "";
     generation = sessionGeneration_;
   }
   emitPendingProgramEnd(cancelled);
@@ -476,7 +495,10 @@ bool CameraSetController::openCameraSet(const std::vector<CameraInfo> &cameras,
       // camera.stop beside this call closed every session, the new ones too.
       lastError_ = "The camera was stopped before it delivered a frame.";
     } else if (anyRequestedOpen) {
-      const std::string programAfter = resolveProgramAfterSet(plan, openIds, programBefore);
+      // The program as it is now, not as it was when the call began: a cut
+      // beside the opens (they run without the lock) stays.
+      const std::string programBefore = running_ ? programCameraId_ : "";
+      std::string programAfter = resolveProgramAfterSet(plan, openIds, programBefore);
       const auto onAir = streams_.find(programBefore);
       if (programAfter != programBefore && onAir != streams_.end() &&
           onAir->second->hasFrame) {
@@ -498,6 +520,11 @@ bool CameraSetController::openCameraSet(const std::vector<CameraInfo> &cameras,
             return successor->hasFrame || sessionGeneration_ != generation;
           });
           stopped = sessionGeneration_ != generation;
+          if (!stopped && running_ && programCameraId_ != programBefore) {
+            // A cut during the wait: the program stays where it put it, when
+            // that camera stays open.
+            programAfter = resolveProgramAfterSet(plan, openIds, programCameraId_);
+          }
         }
       }
       if (stopped) {
@@ -683,6 +710,7 @@ bool CameraSetController::setProgramCameraDevice(const CameraRef &ref) {
     // Seamless: all cameras are already running; only the program pointer moves.
     cancelled = takePendingProgramLocked();
     setProgramLocked(*stream);
+    ++programChoices_;
     lastError_.clear();
   }
   emitPendingProgramEnd(cancelled);
@@ -704,6 +732,11 @@ bool CameraSetController::cancelPendingProgramSwitch() {
 bool CameraSetController::isRunning() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return running_;
+}
+
+uint64_t CameraSetController::programChoiceCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return programChoices_;
 }
 
 int CameraSetController::activeCameraIndex() const {
@@ -1238,10 +1271,12 @@ void CameraSetController::startStreams(const std::vector<std::shared_ptr<Stream>
 // Opens `camera` beside whatever runs and makes it the program: at once, or
 // (`awaitFirstFrame`) as an open standby that takes the program on its first
 // frame (awaitProgramSwitch); the running program camera stays on air
-// meanwhile. Other open cameras stay open as warm standbys.
+// meanwhile. Other open cameras stay open as warm standbys. After a program
+// choice later than `programChoices` the camera is only opened: it stays a
+// standby, and the call answers success.
 bool CameraSetController::openAndTakeProgram(const CameraInfo &camera, uint32_t width,
                                              uint32_t height, uint32_t fps,
-                                             bool awaitFirstFrame) {
+                                             bool awaitFirstFrame, uint64_t programChoices) {
   uint64_t generation = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1258,20 +1293,27 @@ bool CameraSetController::openAndTakeProgram(const CameraInfo &camera, uint32_t 
   startStreams({stream});
   std::shared_ptr<Stream> replaced;
   bool stopped = false;
+  bool standby = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopped = sessionGeneration_ != generation;
     // The program pointer already holds this device (the program camera's
     // session was gone): no other camera to protect, no switch to wait for.
-    awaitFirstFrame = awaitFirstFrame && programCameraId_ != camera.cameraId;
+    const bool holdsProgram = programCameraId_ == camera.cameraId;
+    awaitFirstFrame = awaitFirstFrame && !holdsProgram;
     if (!stopped) {
+      // A program choice made after this start was asked for (a cut beside
+      // the open) keeps the program: the camera is open as a standby.
+      standby = running_ && !holdsProgram && programChoices_ != programChoices;
       // Committed now, also while it waits for its first frame: a session
       // that is still starting is never closed for being late.
       replaced = commitLocked(stream);
       reopenJobs_.end(camera.cameraId);
       running_ = true;
       permissionStatus_ = "authorized";
-      if (!awaitFirstFrame) {
+      if (standby) {
+        lastError_.clear();
+      } else if (!awaitFirstFrame) {
         setProgramLocked(*stream);
         lastError_.clear();
         stickyError_.clear();
@@ -1287,11 +1329,16 @@ bool CameraSetController::openAndTakeProgram(const CameraInfo &camera, uint32_t 
     return false;
   }
   closeStream(replaced);
+  if (standby) {
+    emitCameraSessionEvent("camera_program_switch_cancelled", camera.cameraIndex,
+                           "program_choice");
+    return true;
+  }
   if (!awaitFirstFrame) {
     emitCameraSessionEvent("camera_program_switched", camera.cameraIndex, "reopened");
     return true;
   }
-  return awaitProgramSwitch(camera, stream, generation);
+  return awaitProgramSwitch(camera, stream, generation, programChoices);
 }
 
 // Moves the program to `stream`, an open (committed) standby, on its next
@@ -1300,11 +1347,12 @@ bool CameraSetController::openAndTakeProgram(const CameraInfo &camera, uint32_t 
 // stays pending until its deadline (warmSwitchDeadline), and the call
 // answers true (state: switch pending). True also when an explicit choice
 // beside it (an auto-director cut) ends the switch first: the camera is
-// open, the program is where that choice put it. False when the session or
-// the source went away meanwhile.
+// open, the program is where that choice put it; and at once, without a
+// switch, when such a choice was made after `programChoices`. False when the
+// session or the source went away meanwhile.
 bool CameraSetController::awaitProgramSwitch(const CameraInfo &camera,
                                              const std::shared_ptr<Stream> &stream,
-                                             uint64_t generation) {
+                                             uint64_t generation, uint64_t programChoices) {
   {
     std::unique_lock<std::mutex> lock(mutex_);
     const auto committed = streams_.find(camera.cameraId);
@@ -1312,6 +1360,12 @@ bool CameraSetController::awaitProgramSwitch(const CameraInfo &camera,
         committed->second != stream) {
       lastError_ = "The camera was closed before it delivered a frame.";
       return false;
+    }
+    if (programChoices_ != programChoices) {
+      // A later program choice holds the program: the camera stays an open
+      // standby and no switch waits for it.
+      lastError_.clear();
+      return true;
     }
     const uint64_t token = stream->token;
     pendingProgramToken_ = token;

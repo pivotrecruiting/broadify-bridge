@@ -294,6 +294,20 @@ class AvFoundationCameraSource final : public CameraSource, private CameraSessio
     }
   }
 
+  // Opens beside control (rule R9): the camera set logic holds no lock while
+  // a session opens or starts, and every device call below already runs on
+  // the reopen worker beside the control thread.
+  bool opensBesideControl() const override { return true; }
+
+  uint64_t programChoiceCount() const override { return controller_.programChoiceCount(); }
+
+  bool startCameraDeviceAsOf(const CameraRef &camera, uint32_t width, uint32_t height,
+                             uint32_t fps, uint64_t programChoices) override {
+    @autoreleasepool {
+      return controller_.startCameraDeviceAsOf(camera, width, height, fps, programChoices);
+    }
+  }
+
   bool reopen(uint32_t width, uint32_t height, uint32_t fps) override {
     @autoreleasepool {
       return controller_.reopen(width, height, fps);

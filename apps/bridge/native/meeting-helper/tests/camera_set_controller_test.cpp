@@ -10,8 +10,11 @@
 // per device, a control call that commits the device ends its job, a call
 // joins a running attempt), cameras by device (a cut, a frame, a set and a
 // reopen stay on their device when the list changes its order; a set that
-// drops the camera on air waits for its successor's first frame), and the
-// same call sequences on SyntheticCameraSource (session counts, set, program).
+// drops the camera on air waits for its successor's first frame), opens
+// beside control (a cut, a frame, the status and a stop are answered while a
+// start or a set waits in the backend's open, and the cut is not undone when
+// that open ends), and the same call sequences on SyntheticCameraSource
+// (session counts, set, program).
 #include "capture/camera_set_controller.h"
 #include "capture/camera_synthetic.h"
 #include "helper_common/helper_event_log.h"
@@ -1151,6 +1154,172 @@ void testSetDropsProgramCamera() {
   CHECK((camera.activeCameraSet() == std::vector<int>{0, 1}));
 }
 
+
+// How long a call that opens nothing may take while another call waits in a
+// backend open of kSlowOpen.
+const milliseconds kSlowOpen{700};
+const milliseconds kAnswerBound{300};
+
+SyntheticCameraDevice slowDevice(const std::string &key) {
+  SyntheticCameraDevice result = device(key);
+  result.openDelay = kSlowOpen;
+  return result;
+}
+
+// Opens beside control (rule R9), with the calls of the control server but
+// no job: the call that opens runs on a thread of the test, as a job's call
+// does. While it waits in the backend's open, a cut, a frame and the status
+// are answered; and the cut is not undone when the open ends: the camera
+// that was opening stays open as a standby.
+void testCutBesideAStart() {
+  Rig rig({device("a"), slowDevice("b"), device("c")});
+  CameraSetController &camera = rig.camera;
+  CHECK(camera.startSet({0, 2}, 64, 36, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u && rig.frames(2) > 0u; }));
+  CHECK(camera.activeCameraStableKey() == "a");
+
+  const uint64_t eventsBefore = latestHelperEventSeq();
+  std::atomic<bool> started{false};
+  std::atomic<bool> returned{false};
+  std::thread opener([&] {
+    started = camera.start(1, 64, 36, 30);
+    returned = true;
+  });
+  CHECK(waitFor([&] { return rig.pendingOpen("b"); }));
+
+  const auto asked = steady_clock::now();
+  CHECK(camera.setProgramCamera(2));
+  CHECK(camera.isRunning() && camera.activeCameraStableKey() == "c");
+  CHECK(camera.openCameraStatus().size() == 2u);
+  CHECK(rig.fillFrom({"c", 2}) == fillOf("c"));
+  VideoFrame program;
+  CHECK(camera.copyLatestFrame(program) && program.rgba.front() == fillOf("c"));
+  CHECK(steady_clock::now() - asked < kAnswerBound);
+  // All of that while the open still waited.
+  CHECK(!returned);
+
+  opener.join();
+  CHECK(started);
+  // The last choice wins: the program stays where the cut put it.
+  CHECK(camera.activeCameraStableKey() == "c" && camera.activeCameraIndex() == 2);
+  CHECK(camera.pendingProgramCameraIndex() == -1);
+  CHECK(rig.sessionIdOf("b") != 0u && rig.opens("b") == 1 && rig.closes("b") == 0);
+  CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+  CHECK(camera.lastError().empty() && camera.stickyLastError().empty());
+  CHECK(waitFor([&] { return rig.frames(1) > 0u; }));
+  // Its first frame moves nothing either.
+  CHECK(camera.activeCameraStableKey() == "c");
+  CHECK(countEvents(eventsBefore, "camera_program_switched") == 0);
+  CHECK(waitForEvents(eventsBefore, 1, "camera_program_switch_cancelled", "program_choice"));
+
+  // Without a cut beside it the camera takes the program as before.
+  rig.sessions.update("b", [](SyntheticCameraDevice &script) { script.openDelay = milliseconds(0); });
+  CHECK(camera.startSet({0, 2}, 64, 36, 30));
+  CHECK(camera.start(1, 64, 36, 30));
+  CHECK(camera.activeCameraStableKey() == "b");
+}
+
+// A start that was asked for before a cut and runs after it (a queued job):
+// the camera opens, or stays open, as a standby. Asked for after the cut, it
+// takes the program.
+void testStartAskedBeforeACut() {
+  Rig rig({device("a"), device("b"), device("c"), device("d")});
+  CameraSetController &camera = rig.camera;
+  CHECK(camera.startSet({0, 1, 2}, 64, 36, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u && rig.frames(1) > 0u && rig.frames(2) > 0u; }));
+
+  // An open camera: only the pointer would move.
+  uint64_t asked = camera.programChoiceCount();
+  CHECK(camera.setProgramCamera(2));
+  CHECK(camera.programChoiceCount() == asked + 1u);
+  CHECK(camera.startCameraDeviceAsOf({"b", 1}, 64, 36, 30, asked));
+  CHECK(camera.activeCameraStableKey() == "c");
+  CHECK(camera.startCameraDeviceAsOf({"b", 1}, 64, 36, 30, camera.programChoiceCount()));
+  CHECK(camera.activeCameraStableKey() == "b");
+
+  // A closed camera: it opens beside the others and waits for nothing.
+  asked = camera.programChoiceCount();
+  CHECK(camera.selectCameraDevice({"a", 0}));
+  CHECK(camera.programChoiceCount() == asked + 1u);
+  const uint64_t eventsBefore = latestHelperEventSeq();
+  CHECK(camera.startCameraDeviceAsOf({"d", 3}, 64, 36, 30, asked));
+  CHECK(camera.activeCameraStableKey() == "a" && camera.pendingProgramCameraIndex() == -1);
+  CHECK(rig.sessionIdOf("d") != 0u && rig.opens("d") == 1);
+  CHECK(countEvents(eventsBefore, "camera_program_switch_pending") == 0);
+  CHECK(waitFor([&] { return rig.frames(3) > 0u; }));
+  CHECK(camera.activeCameraStableKey() == "a");
+
+  // The cut ended a pending switch itself; a start asked before that cut
+  // does not end the switch a later call set up.
+  rig.sessions.update("c", [](SyntheticCameraDevice &script) { script.delivering = false; });
+  CHECK(camera.startSet({0, 1, 3}, 64, 36, 30));
+  asked = camera.programChoiceCount();
+  CHECK(camera.setProgramCamera(1));
+  CHECK(camera.start(2, 64, 36, 30));
+  CHECK(camera.pendingProgramCameraIndex() == 2 && camera.activeCameraStableKey() == "b");
+  CHECK(camera.startCameraDeviceAsOf({"d", 3}, 64, 36, 30, asked));
+  CHECK(camera.pendingProgramCameraIndex() == 2 && camera.activeCameraStableKey() == "b");
+
+  // Nothing runs: there is no program a choice could hold.
+  camera.stop();
+  CHECK(camera.startCameraDeviceAsOf({"a", 0}, 64, 36, 30, 0u));
+  CHECK(camera.activeCameraStableKey() == "a");
+}
+
+// A camera set that waits in the backend's open of one camera while the
+// program is cut to another: the set leaves the program where the cut put it.
+void testCutBesideASet() {
+  Rig rig({device("a"), slowDevice("b"), device("c")});
+  CameraSetController &camera = rig.camera;
+  CHECK(camera.startSet({0, 2}, 64, 36, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u && rig.frames(2) > 0u; }));
+
+  std::atomic<bool> stands{false};
+  std::atomic<bool> returned{false};
+  std::thread opener([&] {
+    stands = camera.startSet({0, 1, 2}, 64, 36, 30);
+    returned = true;
+  });
+  CHECK(waitFor([&] { return rig.pendingOpen("b"); }));
+  const auto asked = steady_clock::now();
+  CHECK(camera.setProgramCamera(2));
+  CHECK(steady_clock::now() - asked < kAnswerBound);
+  CHECK(!returned);
+  opener.join();
+  CHECK(stands);
+  CHECK(camera.activeCameraStableKey() == "c");
+  CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
+  CHECK(rig.opens("a") == 1 && rig.opens("b") == 1 && rig.opens("c") == 1);
+  CHECK(rig.closes("a") == 0 && rig.closes("c") == 0);
+}
+
+// A stop is answered while a start waits in the backend's open, and ends
+// that start: nothing runs afterwards and the session it opened is closed.
+void testStopBesideAStart() {
+  Rig rig({device("a"), slowDevice("b")});
+  CameraSetController &camera = rig.camera;
+  CHECK(camera.startSet({0}, 64, 36, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u; }));
+
+  std::atomic<bool> started{true};
+  std::atomic<bool> returned{false};
+  std::thread opener([&] {
+    started = camera.start(1, 64, 36, 30);
+    returned = true;
+  });
+  CHECK(waitFor([&] { return rig.pendingOpen("b"); }));
+  const auto asked = steady_clock::now();
+  camera.stop();
+  CHECK(!camera.isRunning());
+  CHECK(steady_clock::now() - asked < kAnswerBound);
+  CHECK(!returned);
+  opener.join();
+  CHECK(!started);
+  CHECK(camera.lastError() == "The camera was stopped before it delivered a frame.");
+  CHECK(!camera.isRunning() && camera.activeCameraSet().empty());
+  CHECK(rig.opens("a") == rig.closes("a") && rig.opens("b") == rig.closes("b"));
+}
+
 // The same control calls on the test camera (SyntheticCameraSource) and on
 // the controller give the same result, set, program camera and session
 // counts: the replica the scenario tests run on follows the real logic.
@@ -1263,6 +1432,28 @@ void testSameAsTestCamera() {
   same(replica.startCameraDevice({"x", 0}, 64, 36, 30),
        camera.startCameraDevice({"x", 0}, 64, 36, 30));
   same(replica.reopen(96, 54, 30), camera.reopen(96, 54, 30));
+  // The last program choice wins: a start asked for before a cut leaves the
+  // program where the cut put it, for an open camera and for a closed one;
+  // asked for after it, the start takes the program. (The cameras deliver
+  // before each start: a start right after an open would find no frame on
+  // the controller and one on the test camera, which has it with the open.)
+  same(replica.startCameraDeviceSet({{"a", 2}, {"d", 0}}, 96, 54, 30),
+       camera.startCameraDeviceSet({{"a", 2}, {"d", 0}}, 96, 54, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u && rig.frames(2) > 0u; }));
+  CHECK(replica.programChoiceCount() == camera.programChoiceCount());
+  const uint64_t asked = camera.programChoiceCount();
+  same(replica.setProgramCameraDevice({"a", 2}), camera.setProgramCameraDevice({"a", 2}));
+  CHECK(replica.programChoiceCount() == camera.programChoiceCount());
+  CHECK(camera.programChoiceCount() == asked + 1u);
+  same(replica.startCameraDeviceAsOf({"d", 0}, 96, 54, 30, asked),
+       camera.startCameraDeviceAsOf({"d", 0}, 96, 54, 30, asked));
+  same(replica.startCameraDeviceAsOf({"b", 3}, 96, 54, 30, asked),
+       camera.startCameraDeviceAsOf({"b", 3}, 96, 54, 30, asked));
+  CHECK(camera.activeCameraStableKey() == "a");
+  CHECK(waitFor([&] { return rig.frames(3) > 0u; }));
+  same(replica.startCameraDeviceAsOf({"d", 0}, 96, 54, 30, replica.programChoiceCount()),
+       camera.startCameraDeviceAsOf({"d", 0}, 96, 54, 30, camera.programChoiceCount()));
+  CHECK(camera.activeCameraStableKey() == "d");
   replica.stop();
   camera.stop();
   same(true, true);
@@ -1279,6 +1470,10 @@ int main() {
   testOneJobPerDevice();
   testCamerasByDevice();
   testSetDropsProgramCamera();
+  testCutBesideAStart();
+  testStartAskedBeforeACut();
+  testCutBesideASet();
+  testStopBesideAStart();
   testSameAsTestCamera();
   std::cout << "camera_set_controller_test passed\n";
   return 0;

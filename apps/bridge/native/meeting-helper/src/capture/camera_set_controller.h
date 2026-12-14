@@ -122,6 +122,12 @@ void emitCameraSessionEvent(const char *type, int cameraIndex, const std::string
 //   delivering only gets the program pointer; a closed one opens beside the
 //   running program camera and takes over on its first frame; a switch
 //   without that frame in the call's wait stays pending until its deadline.
+// - Opens beside control (rule R9): no lock is held while a backend opens,
+//   so a cut, a status read and a stop are answered while a start or a set
+//   runs on another thread. The last program choice wins: a cut made after a
+//   start was asked for keeps the program, and the camera of that start
+//   stays open as a standby; a set that ends beside a cut leaves the program
+//   where the cut put it.
 // - Reopen jobs (camera_reopen_policy.h): one job per device after a stall,
 //   a runtime error or a disconnect, attempted with backoff by one worker
 //   thread; a new session is committed on its first frame, and the program
@@ -156,6 +162,14 @@ class CameraSetController {
   bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps);
   bool startCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
                          uint32_t fps);
+  // The same for a caller that was asked when programChoiceCount() was
+  // `programChoices` (a job that runs later, camera_open_jobs.h): the camera
+  // takes the program only when no program choice was made since; else it
+  // opens, or stays open, as a standby and the program stays where that
+  // choice put it. start and startCameraDevice take the count at their entry,
+  // so a cut beside the open they wait in is not undone by its end either.
+  bool startCameraDeviceAsOf(const CameraRef &camera, uint32_t width, uint32_t height,
+                             uint32_t fps, uint64_t programChoices);
   // Additive set; ends the reopen jobs of the present devices it does not
   // ask for.
   bool startSet(const std::vector<int> &cameraIndices, uint32_t width, uint32_t height,
@@ -177,6 +191,9 @@ class CameraSetController {
 
   // --- Status (CameraSource) ------------------------------------------------
   bool isRunning() const;
+  // The program choices that open nothing, counted: a cut to an open camera
+  // (setProgramCamera, also the auto-director's) and a select of one.
+  uint64_t programChoiceCount() const;
   // List indices as of the newest enumeration; a device that is not listed
   // any more (unplugged) keeps the index it had last.
   int activeCameraIndex() const;
@@ -336,8 +353,13 @@ class CameraSetController {
   // The program moves to the committed `stream`.
   void setProgramLocked(const Stream &stream);
   bool selectListedCamera(const CameraInfo &camera);
+  // `camera`: the reference of a start; an empty one names the camera
+  // selected or on air last.
+  bool startResolved(const CameraRef &camera, uint32_t width, uint32_t height, uint32_t fps,
+                     uint64_t programChoices);
   bool startListedCamera(const std::vector<CameraInfo> &cameras, const CameraInfo &camera,
-                         uint32_t width, uint32_t height, uint32_t fps);
+                         uint32_t width, uint32_t height, uint32_t fps,
+                         uint64_t programChoices);
   // `requested`: the listed cameras of the request, in its order; `missing`:
   // the error of a requested camera that is not listed, empty when all are.
   bool openCameraSet(const std::vector<CameraInfo> &cameras,
@@ -359,9 +381,9 @@ class CameraSetController {
   std::shared_ptr<Stream> commitLocked(const std::shared_ptr<Stream> &stream);
   void startStreams(const std::vector<std::shared_ptr<Stream>> &streams);
   bool openAndTakeProgram(const CameraInfo &camera, uint32_t width, uint32_t height,
-                          uint32_t fps, bool awaitFirstFrame);
+                          uint32_t fps, bool awaitFirstFrame, uint64_t programChoices);
   bool awaitProgramSwitch(const CameraInfo &camera, const std::shared_ptr<Stream> &stream,
-                          uint64_t generation);
+                          uint64_t generation, uint64_t programChoices);
   void closeStream(const std::shared_ptr<Stream> &stream);
   void runReopenWorker(uint64_t generation);
   void finishReopenAttempt(const std::string &cameraId, bool reopened, const std::string &error);
@@ -401,6 +423,10 @@ class CameraSetController {
   std::string selectedCameraId_;
   // List index of that camera as of the newest enumeration that listed it.
   int programIndex_ = 0;
+  // Counts the program choices that open nothing (programChoiceCount). A
+  // start that was asked before the newest of them opens its camera as a
+  // standby and leaves the program where that choice put it.
+  uint64_t programChoices_ = 0;
   // The devices of the newest enumeration by their list index: what an
   // index names.
   std::map<int, std::string> listedIds_;

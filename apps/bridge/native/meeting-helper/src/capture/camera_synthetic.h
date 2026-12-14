@@ -98,6 +98,14 @@ struct SyntheticCameraCounters {
 // camera_program_switch_cancelled).
 // The auto-director hears the scripted microphone level of the cameras the
 // macOS backend reports (cameraHeardByAutoDirector).
+// It opens beside control like the macOS backend (rule R9): a slow open waits
+// without the lock, so a cut, a status read and a stop are answered while a
+// start or a set runs on another thread; a stop beside an open ends that open
+// (its session is opened and closed, the call fails); and the last program
+// choice wins (startCameraDeviceAsOf, programChoiceCount: a cut made after a
+// start was asked for keeps the program and the camera of that start stays a
+// standby; a set that ends beside a cut leaves the program where the cut put
+// it).
 // What it does not model: asynchronous reopen jobs, their first-frame wait
 // and back-off (recoverCamera reopens at once and commits the session before
 // its first frame), sessions that are still starting (no `pending` stream),
@@ -161,6 +169,10 @@ class SyntheticCameraSource : public CameraSource {
   bool selectCameraDevice(const CameraRef &camera) override;
   bool startCameraDevice(const CameraRef &camera, uint32_t width, uint32_t height,
                          uint32_t fps) override;
+  bool opensBesideControl() const override { return true; }
+  uint64_t programChoiceCount() const override;
+  bool startCameraDeviceAsOf(const CameraRef &camera, uint32_t width, uint32_t height,
+                             uint32_t fps, uint64_t programChoices) override;
   bool startCameraDeviceSet(const std::vector<CameraRef> &cameras, uint32_t width,
                             uint32_t height, uint32_t fps) override;
   bool setProgramCameraDevice(const CameraRef &camera) override;
@@ -228,8 +240,10 @@ class SyntheticCameraSource : public CameraSource {
   Stream *streamLocked(const CameraRef &camera) const;
   void setProgramLocked(const Stream &stream) const;
   bool selectListedLocked(const std::string &stableKey);
+  // `programChoices`: the count of program choices when the start was asked
+  // for (CameraSetController::startListedCamera).
   bool startListed(const std::string &stableKey, uint32_t width, uint32_t height,
-                   uint32_t fps);
+                   uint32_t fps, uint64_t programChoices);
   // `requested`: the listed devices of the request, in its order; `missing`:
   // the error of a requested camera that is not listed.
   bool applySet(const std::vector<std::string> &requested, const std::string &missing,
@@ -239,7 +253,12 @@ class SyntheticCameraSource : public CameraSource {
   // within the switch's wait takes the program at once; any other stays open
   // and the switch waits for its first frame.
   bool openAndTakeProgram(const std::string &stableKey, uint32_t width, uint32_t height,
-                          uint32_t fps, bool awaitFirstFrame);
+                          uint32_t fps, bool awaitFirstFrame, uint64_t programChoices);
+  // A stop beside a slow open (`generation` is from before its wait): the
+  // sessions of `stableKeys` that the open would have left are opened and
+  // closed at once, and the call fails as on macOS.
+  bool stoppedBesideOpenLocked(uint64_t generation, const std::vector<std::string> &stableKeys,
+                               uint32_t width, uint32_t height, uint32_t fps);
   // The program moves to the open `stream` on its next frame (a pending
   // switch).
   void awaitProgramLocked(const Stream &stream);
@@ -283,6 +302,10 @@ class SyntheticCameraSource : public CameraSource {
   // List index of that camera as of the newest list that held it.
   mutable int programIndex_ = 0;
   mutable std::optional<PendingProgram> pendingProgram_;
+  // The program choices that open nothing, counted (programChoiceCount).
+  uint64_t programChoices_ = 0;
+  // Bumped by stop(): a slow open from before gives up.
+  uint64_t stopGeneration_ = 0;
   bool running_ = false;
   std::string lastError_;
   std::string stickyError_;

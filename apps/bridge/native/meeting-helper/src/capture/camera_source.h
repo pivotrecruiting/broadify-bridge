@@ -267,6 +267,29 @@ class CameraSource {
     return recoverCamera(camera.cameraIndex, width, height, fps);
   }
 
+  // --- Opens beside control (camera cleanup plan, rule R9) -------------------
+  // Whether a call that opens cameras (a start, a set) may run on another
+  // thread while the control thread keeps cutting, reading the status and
+  // stopping: the backend holds no lock while it opens, and a stop beside an
+  // open ends that open. The control server then runs such a call as a job
+  // and answers at once (camera_open_jobs.h). False: every call stays on the
+  // control thread, as before (Windows until its package, the stub).
+  virtual bool opensBesideControl() const { return false; }
+  // Counts the program choices that do not open anything: a cut to an open
+  // camera (setProgramCameraDevice, also the auto-director's), a select of
+  // one. 0 on a backend that does not count them.
+  virtual uint64_t programChoiceCount() const { return 0; }
+  // startCameraDevice for a caller that was asked earlier, when the count
+  // was `programChoices`: the camera takes the program only when no program
+  // choice was made since; else it opens (or stays open) as a standby and
+  // the program stays where that choice put it. The last choice wins,
+  // although the open it was made beside finishes later. Success either way.
+  virtual bool startCameraDeviceAsOf(const CameraRef &camera, uint32_t width, uint32_t height,
+                                     uint32_t fps, uint64_t programChoices) {
+    (void)programChoices;
+    return startCameraDevice(camera, width, height, fps);
+  }
+
   // --- Recovery -------------------------------------------------------------
   // Reopen ONE camera by its stable identity after a stall, a runtime error
   // or a device disconnect: asynchronously with backoff where the backend has

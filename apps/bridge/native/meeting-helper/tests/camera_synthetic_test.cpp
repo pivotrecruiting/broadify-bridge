@@ -3,8 +3,10 @@
 // and hot-plug, per-session frame age, counted sessions, a slow start with
 // session ids, the fault RPC body, the end of a pending switch by an
 // explicit program choice, the start of a program camera without session,
-// and cameras by device: a cut, a frame, a set and a recovery that stay on
-// the same device when the list changes its order.
+// cameras by device: a cut, a frame, a set and a recovery that stay on
+// the same device when the list changes its order, and opens beside control
+// (real clock, real threads): a cut and a stop are answered while a start or
+// a set waits in a slow open, and the cut is not undone when the open ends.
 #include "capture/camera_synthetic.h"
 #include "helper_common/helper_event_log.h"
 
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(expr)                                                     \
@@ -662,6 +665,88 @@ int main() {
     // runs takes the program.
     CHECK(deviceCamera.startCameraDeviceSet({{"c", 1}, {"b", 0}}, 64, 36, 30));
     CHECK(deviceCamera.activeCameraStableKey() == "c" && deviceCamera.activeCameraIndex() == 1);
+  }
+
+  // Opens beside control (rule R9), as the macOS backend: a slow open waits
+  // in real time without the lock.
+  {
+    const milliseconds slowOpen{600};
+    const milliseconds answerBound{300};
+    SyntheticCameraDevice slow = device("b", 100);
+    slow.openDelay = slowOpen;
+    const std::vector<SyntheticCameraDevice> devices{device("a", 200), slow, device("c", 50)};
+    const auto beside = [&](const std::function<void()> &opens,
+                            const std::function<void()> &meanwhile) {
+      std::atomic<bool> returned{false};
+      std::thread opener([&] {
+        opens();
+        returned = true;
+      });
+      // The open has begun its wait.
+      std::this_thread::sleep_for(milliseconds(150));
+      const auto asked = steady_clock::now();
+      meanwhile();
+      CHECK(steady_clock::now() - asked < answerBound);
+      CHECK(!returned);
+      opener.join();
+    };
+
+    // A cut beside a start: the camera that was opening stays a standby.
+    {
+      SyntheticCameraSource beside1(devices);
+      CHECK(beside1.startSet({0, 2}, 64, 36, 30));
+      bool started = false;
+      beside(
+          [&] { started = beside1.start(1, 64, 36, 30); },
+          [&] {
+            CHECK(beside1.setProgramCamera(2));
+            CHECK(beside1.isRunning() && beside1.activeCameraStableKey() == "c");
+            CHECK(beside1.openCameraStatus().size() == 2u);
+            VideoFrame frame;
+            CHECK(beside1.copyLatestFrame(frame) && frame.rgba[0] == 50);
+          });
+      CHECK(started);
+      CHECK(beside1.activeCameraStableKey() == "c" && beside1.pendingProgramCameraIndex() == -1);
+      CHECK((beside1.activeCameraSet() == std::vector<int>{0, 1, 2}));
+      CHECK(beside1.counters().opens.at("b") == 1 && beside1.counters().closes.count("b") == 0u);
+      CHECK(beside1.lastError().empty());
+      // Asked for before a cut, run after it: an open camera stays a standby,
+      // a start asked for after the cut takes the program.
+      const uint64_t asked = beside1.programChoiceCount();
+      CHECK(beside1.setProgramCamera(0));
+      CHECK(beside1.programChoiceCount() == asked + 1u);
+      CHECK(beside1.startCameraDeviceAsOf({"b", 1}, 64, 36, 30, asked));
+      CHECK(beside1.activeCameraStableKey() == "a");
+      CHECK(beside1.startCameraDeviceAsOf({"b", 1}, 64, 36, 30, beside1.programChoiceCount()));
+      CHECK(beside1.activeCameraStableKey() == "b");
+    }
+    // A cut beside a set: the set leaves the program where the cut put it.
+    {
+      SyntheticCameraSource beside2(devices);
+      CHECK(beside2.startSet({0, 2}, 64, 36, 30));
+      bool stands = false;
+      beside([&] { stands = beside2.startSet({0, 1, 2}, 64, 36, 30); },
+             [&] { CHECK(beside2.setProgramCamera(2)); });
+      CHECK(stands);
+      CHECK(beside2.activeCameraStableKey() == "c");
+      CHECK((beside2.activeCameraSet() == std::vector<int>{0, 1, 2}));
+    }
+    // A stop beside a start ends it: nothing runs, and the session the open
+    // left is closed.
+    {
+      SyntheticCameraSource beside3(devices);
+      CHECK(beside3.startSet({0}, 64, 36, 30));
+      bool started = true;
+      beside([&] { started = beside3.start(1, 64, 36, 30); }, [&] {
+        beside3.stop();
+        CHECK(!beside3.isRunning());
+      });
+      CHECK(!started);
+      CHECK(beside3.lastError() == "The camera was stopped before it delivered a frame.");
+      CHECK(!beside3.isRunning() && beside3.activeCameraSet().empty());
+      CHECK(beside3.counters().opens.at("b") == 1 && beside3.counters().closes.at("b") == 1);
+      CHECK(beside3.counters().opens.at("a") == 1 && beside3.counters().closes.at("a") == 1);
+    }
   }
 
   std::cout << "camera_synthetic_test passed\n";

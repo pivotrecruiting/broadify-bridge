@@ -225,6 +225,7 @@ bool SyntheticCameraSource::selectListedLocked(const std::string &stableKey) {
   programIndex_ = listIndexLocked(stableKey);
   if (running_) {
     programKey_ = stableKey;
+    ++programChoices_;
   }
   lastError_.clear();
   return true;
@@ -237,6 +238,17 @@ bool SyntheticCameraSource::start(int cameraIndex, uint32_t width, uint32_t heig
 
 bool SyntheticCameraSource::startCameraDevice(const CameraRef &camera, uint32_t width,
                                               uint32_t height, uint32_t fps) {
+  return startCameraDeviceAsOf(camera, width, height, fps, programChoiceCount());
+}
+
+uint64_t SyntheticCameraSource::programChoiceCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return programChoices_;
+}
+
+bool SyntheticCameraSource::startCameraDeviceAsOf(const CameraRef &camera, uint32_t width,
+                                                  uint32_t height, uint32_t fps,
+                                                  uint64_t programChoices) {
   std::string stableKey;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -258,19 +270,26 @@ bool SyntheticCameraSource::startCameraDevice(const CameraRef &camera, uint32_t 
       return false;
     }
   }
-  return startListed(stableKey, width, height, fps);
+  return startListed(stableKey, width, height, fps, programChoices);
 }
 
 bool SyntheticCameraSource::startListed(const std::string &stableKey, uint32_t width,
-                                        uint32_t height, uint32_t fps) {
+                                        uint32_t height, uint32_t fps,
+                                        uint64_t programChoices) {
   WarmStartTarget target;
   WarmStartAction action = WarmStartAction::OpenFresh;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const TimePoint at = now();
-    // A new start replaces a pending switch.
     settlePendingProgramLocked(at);
-    cancelPendingProgramLocked();
+    // A program choice later than this start keeps the program: the camera
+    // opens, or stays open, as a standby, and a switch that choice may have
+    // left pending is not this call's to end.
+    const bool choiceMade = running_ && programChoices_ != programChoices;
+    if (!choiceMade) {
+      // A new start replaces a pending switch.
+      cancelPendingProgramLocked();
+    }
     const auto open = streams_.find(stableKey);
     if (open != streams_.end()) {
       Stream &stream = open->second;
@@ -284,12 +303,16 @@ bool SyntheticCameraSource::startListed(const std::string &stableKey, uint32_t w
     }
     action = decideWarmStart(running_, target, timePointNs(at));
     if (action == WarmStartAction::SwitchPointer) {
-      setProgramLocked(open->second);
+      if (!choiceMade) {
+        setProgramLocked(open->second);
+      }
       lastError_.clear();
       return true;
     }
     if (action == WarmStartAction::SwitchOnFrame) {
-      awaitProgramLocked(open->second);
+      if (!choiceMade) {
+        awaitProgramLocked(open->second);
+      }
       lastError_.clear();
       return true;
     }
@@ -302,11 +325,12 @@ bool SyntheticCameraSource::startListed(const std::string &stableKey, uint32_t w
     case WarmStartAction::OpenFresh:
       return applySet({stableKey}, "", width, height, fps);
     case WarmStartAction::OpenAndSwap:
-      return openAndTakeProgram(stableKey, width, height, fps, /*awaitFirstFrame=*/true);
+      return openAndTakeProgram(stableKey, width, height, fps, /*awaitFirstFrame=*/true,
+                                programChoices);
     case WarmStartAction::CloseAndOpen:
       // Nothing to protect when the stale camera was the program itself.
       return openAndTakeProgram(stableKey, width, height, fps,
-                                /*awaitFirstFrame=*/!target.isProgram);
+                                /*awaitFirstFrame=*/!target.isProgram, programChoices);
     case WarmStartAction::SwitchPointer:
     case WarmStartAction::SwitchOnFrame:
       break;
@@ -430,6 +454,7 @@ void SyntheticCameraSource::stop() {
   programKey_.clear();
   stickyError_.clear();
   stickyErrorAtMs_ = 0u;
+  ++stopGeneration_;
 }
 
 bool SyntheticCameraSource::isRunning() const {
@@ -469,6 +494,7 @@ bool SyntheticCameraSource::setProgramCameraDevice(const CameraRef &camera) {
   }
   cancelPendingProgramLocked();
   setProgramLocked(*stream);
+  ++programChoices_;
   lastError_.clear();
   return true;
 }
@@ -699,8 +725,8 @@ bool SyntheticCameraSource::applySet(const std::vector<std::string> &requested,
                                      uint32_t height, uint32_t fps) {
   CameraSetPlan plan;
   std::vector<std::string> toOpen;
-  std::string programBefore;
   bool closedForReopen = false;
+  uint64_t generation = 0;
   std::chrono::milliseconds delay{0};
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -716,7 +742,7 @@ bool SyntheticCameraSource::applySet(const std::vector<std::string> &requested,
       openStreams[entry.first] =
           OpenCameraStream{entry.second.width, entry.second.height, entry.second.fps};
     }
-    programBefore = running_ ? programKey_ : "";
+    generation = stopGeneration_;
     plan = planCameraSet(openStreams, requested, width, height, fps);
     for (const std::string &stableKey : plan.reopen) {
       closeStreamLocked(streams_.at(stableKey));
@@ -732,7 +758,13 @@ bool SyntheticCameraSource::applySet(const std::vector<std::string> &requested,
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (stoppedBesideOpenLocked(generation, toOpen, width, height, fps)) {
+    return false;
+  }
   const TimePoint at = now();
+  // The program as it is now, not as it was before the wait: a cut beside
+  // the open stays.
+  const std::string programBefore = running_ ? programKey_ : "";
   std::string openError;
   std::vector<Stream> opened;
   for (const std::string &stableKey : toOpen) {
@@ -795,16 +827,21 @@ bool SyntheticCameraSource::applySet(const std::vector<std::string> &requested,
 
 bool SyntheticCameraSource::openAndTakeProgram(const std::string &stableKey, uint32_t width,
                                                uint32_t height, uint32_t fps,
-                                               bool awaitFirstFrame) {
+                                               bool awaitFirstFrame, uint64_t programChoices) {
   std::chrono::milliseconds delay{0};
+  uint64_t generation = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     delay = openDelayLocked({stableKey});
+    generation = stopGeneration_;
   }
   if (delay.count() > 0) {
     std::this_thread::sleep_for(delay);
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  if (stoppedBesideOpenLocked(generation, {stableKey}, width, height, fps)) {
+    return false;
+  }
   const SyntheticCameraDevice &device = devices_.at(stableKey);
   std::optional<Stream> stream = openStreamLocked(stableKey, width, height, fps, now());
   if (!stream) {
@@ -817,6 +854,10 @@ bool SyntheticCameraSource::openAndTakeProgram(const std::string &stableKey, uin
   const bool takesProgramNow =
       !awaitFirstFrame || programKey_ == stableKey ||
       (deliversLocked(stableKey) && device.firstFrameDelay <= kWarmStartFirstFrameTimeout);
+  // A program choice made after this start was asked for (a cut beside the
+  // open) keeps the program: the camera is open as a standby.
+  const bool standby =
+      running_ && programKey_ != stableKey && programChoices_ != programChoices;
   const auto replaced = streams_.find(stableKey);
   if (replaced != streams_.end()) {
     closeStreamLocked(replaced->second);
@@ -824,6 +865,11 @@ bool SyntheticCameraSource::openAndTakeProgram(const std::string &stableKey, uin
   streams_.insert_or_assign(stableKey, std::move(*stream));
   running_ = true;
   lastError_.clear();
+  if (standby) {
+    emitCameraSessionEvent("camera_program_switch_cancelled",
+                           streams_.at(stableKey).cameraIndex, "program_choice");
+    return true;
+  }
   if (!takesProgramNow) {
     // Open as a standby; the program moves to it on its first frame.
     awaitProgramLocked(streams_.at(stableKey));
@@ -832,6 +878,23 @@ bool SyntheticCameraSource::openAndTakeProgram(const std::string &stableKey, uin
   setProgramLocked(streams_.at(stableKey));
   stickyError_.clear();
   stickyErrorAtMs_ = 0u;
+  return true;
+}
+
+bool SyntheticCameraSource::stoppedBesideOpenLocked(uint64_t generation,
+                                                    const std::vector<std::string> &stableKeys,
+                                                    uint32_t width, uint32_t height,
+                                                    uint32_t fps) {
+  if (stopGeneration_ == generation) {
+    return false;
+  }
+  for (const std::string &stableKey : stableKeys) {
+    if (const std::optional<Stream> stream =
+            openStreamLocked(stableKey, width, height, fps, now())) {
+      closeStreamLocked(*stream);
+    }
+  }
+  lastError_ = "The camera was stopped before it delivered a frame.";
   return true;
 }
 
