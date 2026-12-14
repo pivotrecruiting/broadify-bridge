@@ -7,11 +7,14 @@
 
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 
 namespace broadify::meeting {
+
+class CameraOpenJobs;
 
 // Zero-config default: "balanced" is the auto profile — the keyer chain picks
 // the best Vision tier the machine sustains and steps down on its own. Users
@@ -254,6 +257,11 @@ struct MeetingState {
   CameraRenderState cameraRender;
   // state.get continuity; lock-free, so `mutex` is not needed for it.
   ContinuityCounters continuity;
+  // The control calls that open cameras, run as jobs off the control thread
+  // (capture/camera_open_jobs.h, rule R9); created by the control server with
+  // the first one. Last member: it is destroyed first, and that waits for
+  // the job whose call still runs, which uses this state.
+  std::shared_ptr<CameraOpenJobs> cameraOpenJobs;
 };
 
 // Settles MeetingState::pendingProgramCameraPlan against the backend: once

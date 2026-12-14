@@ -1,6 +1,7 @@
 #include "control/control_server.h"
 
 #include "capture/camera_capture_plan.h"
+#include "capture/camera_open_jobs.h"
 #include "capture/camera_synthetic.h"
 #include "compose/program_geometry.h"
 #include "live/program_stream.h"
@@ -28,6 +29,8 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -568,7 +571,8 @@ bool reopenCamerasWithPlan(CameraSource &camera, MeetingState &state,
 struct ProgramCameraStart {
   bool started = false;
   bool switchPending = false;
-  std::string errorResponse;
+  // The call's error when the camera did not start.
+  CameraOpenOutcome error;
 };
 
 // `,"switch_pending":true` for an answer whose switch is pending, else
@@ -585,16 +589,23 @@ void cancelPendingProgramSwitch(CameraSource &camera, MeetingState &state) {
   state.pendingProgramCameraPlan.reset();
 }
 
-ProgramCameraStart openProgramCamera(const std::string &id, const char *failureCode,
-                                     MeetingState &state, CameraSource &camera,
-                                     const Options &options,
+// `programChoices`: set for a call that runs as a job, the backend's count of
+// program choices when it was asked for (CameraSource::startCameraDeviceAsOf):
+// after a later cut the camera opens as a standby and the program stays.
+ProgramCameraStart openProgramCamera(const char *failureCode, MeetingState &state,
+                                     CameraSource &camera, const Options &options,
                                      const std::vector<CameraInfo> &cameras,
-                                     const CameraRef &target) {
+                                     const CameraRef &target,
+                                     std::optional<uint64_t> programChoices) {
   // Capture size from the plan (planCameraCapture): the program size in
   // landscape; in portrait 1920x1080, or 3840x2160 from an upright camera
   // with 4K at the program rate where the host allows it.
   const CameraCapturePlan plan = planProgramCamera(state, options, cameras, target.cameraIndex);
-  const bool started = camera.startCameraDevice(target, plan.width, plan.height, options.fps);
+  const bool started =
+      programChoices
+          ? camera.startCameraDeviceAsOf(target, plan.width, plan.height, options.fps,
+                                         *programChoices)
+          : camera.startCameraDevice(target, plan.width, plan.height, options.fps);
   // The pending camera first, then the program (as the loop settles them),
   // so a switch made between the two reads still counts as made.
   const CameraRef pending = started ? camera.pendingProgramCamera() : CameraRef{};
@@ -608,9 +619,10 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
   } else if (onAir) {
     rememberProgramCameraPlan(state, plan);
   } else if (started) {
-    // Opened, but an explicit choice beside this call (an auto-director cut
-    // of the program loop) ended the switch and holds the program: the plan
-    // of the camera on air stays, and no switch waits any more.
+    // Opened, but an explicit choice beside this call (a cut on the control
+    // thread while this call opened, an auto-director cut of the program
+    // loop) holds the program: the plan of the camera on air stays, and no
+    // switch waits any more.
     std::lock_guard<std::mutex> lock(state.mutex);
     state.pendingProgramCameraPlan.reset();
   }
@@ -632,7 +644,7 @@ ProgramCameraStart openProgramCamera(const std::string &id, const char *failureC
     const std::string code = permissionStatus == "denied" || permissionStatus == "restricted"
         ? "camera_permission_denied"
         : failureCode;
-    result.errorResponse = errorResponse(id, code, camera.lastError());
+    result.error = CameraOpenOutcome::failure(code, camera.lastError());
   }
   return result;
 }
@@ -941,6 +953,441 @@ std::string recordingStatusResponse(MeetingRecorder &recorder) {
   return recordingStatusJson(recorder.status());
 }
 
+
+// --- Opens beside control (camera cleanup plan, rule R9) ---------------------
+//
+// A call that opens cameras (camera.start, camera.select, camera.open_set)
+// can take seconds: the device open, the stream start, the wait for a first
+// frame. On the control thread it kept every other call waiting. Sent with
+// `open_async: true` to a backend that opens beside its control calls
+// (CameraSource::opensBesideControl), the call runs as a job
+// (camera_open_jobs.h) and is answered at once with `open_pending`; its
+// outcome is in camera.open.status and in `camera_opens` of state.get, as
+// the result or the error the call would have answered with. Without the
+// field, and on any other backend, the call runs on the control thread and
+// answers at the end, as before.
+
+// The text a camera call fails with when camera.stop ended it (the backend's
+// text for a stop beside an open).
+constexpr const char *kCameraStoppedBeforeFrame =
+    "The camera was stopped before it delivered a frame.";
+
+// A flat JSON array of integers ("field":[0,1,2]); entries that are no
+// number are left out.
+std::vector<int> intArrayField(const std::string &line, const std::string &field) {
+  std::vector<int> values;
+  const size_t keyPos = line.find("\"" + field + "\"");
+  if (keyPos == std::string::npos) {
+    return values;
+  }
+  const size_t open = line.find('[', keyPos);
+  const size_t close = open == std::string::npos ? std::string::npos : line.find(']', open);
+  if (open == std::string::npos || close == std::string::npos) {
+    return values;
+  }
+  std::stringstream entries(line.substr(open + 1, close - open - 1));
+  std::string token;
+  while (std::getline(entries, token, ',')) {
+    try {
+      values.push_back(std::stoi(token));
+    } catch (...) {
+    }
+  }
+  return values;
+}
+
+// The open jobs of this helper, created with the first job.
+CameraOpenJobs &cameraOpenJobs(MeetingState &state) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (!state.cameraOpenJobs) {
+    state.cameraOpenJobs = std::make_shared<CameraOpenJobs>();
+  }
+  return *state.cameraOpenJobs;
+}
+
+// The same without creating them: null while no call ever ran as a job.
+std::shared_ptr<CameraOpenJobs> existingCameraOpenJobs(MeetingState &state) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return state.cameraOpenJobs;
+}
+
+// For a control call that opens, closes or re-plans cameras on the control
+// thread itself (a call without `open_async`, keying on, a rotation): it
+// waits for the job whose call runs and keeps the next one waiting, so two
+// calls never open at the same time. Nothing to wait for while no job ever
+// ran (every backend that does not open beside control).
+std::unique_lock<std::mutex> exclusiveCameraControl(MeetingState &state) {
+  const std::shared_ptr<CameraOpenJobs> jobs = existingCameraOpenJobs(state);
+  return jobs ? jobs->exclusive() : std::unique_lock<std::mutex>();
+}
+
+// camera.stop: no camera is wanted from here on, the cameras close, and the
+// stored frame of the camera that was on air is retired. Also the end of a
+// job whose call opened a camera after the stop was asked for.
+void stopCameras(MeetingState &state, CameraSource &camera, PreviewFrameStore &previewFrames) {
+  {
+    // No camera is wanted from here on, also while the backend blocks in
+    // its stop (MeetingState::cameraStopping).
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.cameraWanted = false;
+    state.cameraStopping = true;
+  }
+  camera.stop();
+  // The stored frame shows the camera that was just stopped: retire it at
+  // once, whoever reads the store. The pipeline renders the program without
+  // the camera on its next tick and publishes it, also when no consumer is
+  // connected (PreviewPublishGate), so a later reader starts on that frame.
+  previewFrames.clear();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.cameraStopping = false;
+  state.cameraRunning = false;
+  state.activeCameraIndex = -1;
+  markProgramDirty(state);
+}
+
+// What jobs of the same kind replace each other by: the call and the camera
+// it names (its device, else its list index); the camera set as a whole.
+std::string cameraOpenJobKey(const std::string &method, const std::string &line) {
+  if (method == "camera.open_set") {
+    return method;
+  }
+  const std::string stableKey = extractStringField(line, "stable_key");
+  if (!stableKey.empty()) {
+    return method + "|key:" + stableKey;
+  }
+  return hasField(line, "camera_index")
+             ? method + "|index:" + std::to_string(extractIntField(line, "camera_index", -1))
+             : method + "|default";
+}
+
+// How the call named its cameras, as JSON members for the job's status.
+std::string cameraOpenJobTarget(const std::string &method, const std::string &line) {
+  std::string target;
+  const auto add = [&target](const std::string &member) {
+    target += (target.empty() ? "" : ",") + member;
+  };
+  if (method == "camera.open_set") {
+    if (hasField(line, "camera_indices")) {
+      std::string indices;
+      for (const int index : intArrayField(line, "camera_indices")) {
+        indices += (indices.empty() ? "" : ",") + std::to_string(index);
+      }
+      add("\"camera_indices\":[" + indices + "]");
+    }
+    const std::vector<std::string> stableKeys =
+        extractStringArrayField(line, "camera_stable_keys");
+    if (!stableKeys.empty()) {
+      std::string keys;
+      for (const std::string &stableKey : stableKeys) {
+        keys += (keys.empty() ? "" : ",") + ("\"" + jsonEscape(stableKey) + "\"");
+      }
+      add("\"camera_stable_keys\":[" + keys + "]");
+    }
+    return target;
+  }
+  const std::string stableKey = extractStringField(line, "stable_key");
+  if (!stableKey.empty()) {
+    add("\"stable_key\":\"" + jsonEscape(stableKey) + "\"");
+  }
+  if (hasField(line, "camera_index")) {
+    add("\"camera_index\":" + std::to_string(extractIntField(line, "camera_index", -1)));
+  }
+  return target;
+}
+
+// camera.select: records the program camera while nothing runs; while a
+// camera runs the pointer moves to an open camera, and a closed one is opened
+// (warm switch).
+CameraOpenOutcome cameraSelectCall(const std::string &line, MeetingState &state,
+                                   CameraSource &camera, const Options &options,
+                                   std::optional<uint64_t> programChoices) {
+  const std::string stableKey = extractStringField(line, "stable_key");
+  CameraListOnce listed(camera);
+  const CameraRef target =
+      resolveCameraRef(listed, stableKey, extractIntField(line, "camera_index", 0));
+  if (!target.valid()) {
+    return CameraOpenOutcome::failure("camera_select_failed",
+                                      "Requested camera stable_key is not available.");
+  }
+  if (!camera.isRunning()) {
+    // Nothing on air: record the program camera for the next camera.start.
+    const bool selected = camera.selectCameraDevice(target);
+    if (!selected) {
+      return CameraOpenOutcome::failure("camera_select_failed", camera.lastError());
+    }
+    return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" + std::to_string(target.cameraIndex) +
+                                      ",\"selection_source\":\"native_helper\",\"opened\":false" +
+                                      stableKeyField("stable_key", target.stableKey) + "}");
+  }
+  // A camera runs: the program pointer only ever moves to an open camera
+  // (ADR-0012), so a closed one is opened on demand - warm on macOS (the
+  // running camera stays on air until the new one delivers its first frame).
+  if (activeCameraMatches(camera, listed, target)) {
+    // The camera on air is the operator's choice: a pending switch to
+    // another camera ends, its first frame no longer moves the program.
+    cancelPendingProgramSwitch(camera, state);
+    return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" + std::to_string(target.cameraIndex) +
+                                      ",\"selection_source\":\"native_helper\",\"opened\":false" +
+                                      stableKeyField("stable_key", addressedStableKey(camera, target)) +
+                                      "}");
+  }
+  // The camera a pending switch already waits for: it is open and takes
+  // the program on its next frame; opening it again would restart it.
+  if (sameCamera(camera.pendingProgramCamera(), target)) {
+    return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" +
+                                      std::to_string(camera.activeCameraIndex()) +
+                                      ",\"selection_source\":\"native_helper\",\"opened\":false" +
+                                      switchPendingField(true) +
+                                      stableKeyField("stable_key", addressedStableKey(camera, target)) +
+                                      "}");
+  }
+  const ProgramCameraStart opened = openProgramCamera(
+      "camera_select_failed", state, camera, options, listed.get(), target, programChoices);
+  if (!opened.started) {
+    return opened.error;
+  }
+  return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) +
+                                    ",\"selection_source\":\"native_helper\",\"opened\":true" +
+                                    switchPendingField(opened.switchPending) +
+                                    stableKeyField("stable_key", addressedStableKey(camera, target)) +
+                                    "}");
+}
+
+// camera.start: the camera on air again answers without an open (unless it
+// is stalled, or `recapture` finds another plan); any other camera is opened
+// as the program camera (warm switch while a camera runs).
+CameraOpenOutcome cameraStartCall(const std::string &line, MeetingState &state,
+                                  CameraSource &camera, const Options &options,
+                                  std::optional<uint64_t> programChoices) {
+  const std::string stableKey = extractStringField(line, "stable_key");
+  CameraListOnce listed(camera);
+  CameraRef target = resolveCameraRef(
+      listed, stableKey, extractIntField(line, "camera_index", camera.activeCameraIndex()));
+  if (!target.valid() && stableKey.empty()) {
+    // Defensive fallback for an index-less start: a fresh machine's setup
+    // page can issue camera.start before any camera is selected
+    // (activeCameraIndex() is -1 when nothing runs), which used to fail to a
+    // black preview. Degrade to the first available camera (the built-in on
+    // most machines) instead of camera_start_failed. A concrete stable_key
+    // that does not resolve is still a hard error (below) — never silently
+    // open a different camera than the one that was asked for.
+    const std::vector<CameraInfo> &cameras = listed.get();
+    const auto firstAvailable = std::find_if(
+        cameras.begin(), cameras.end(),
+        [](const CameraInfo &info) { return info.available; });
+    if (firstAvailable != cameras.end()) {
+      target = CameraRef{firstAvailable->stableKey, firstAvailable->cameraIndex};
+      std::cout << "{\"type\":\"meeting_camera\",\"event\":"
+                   "\"camera_start_default_fallback\",\"camera_index\":"
+                << target.cameraIndex << "}" << std::endl;
+    }
+  }
+  if (!target.valid()) {
+    return CameraOpenOutcome::failure("camera_start_failed",
+                                      "Requested camera stable_key is not available.");
+  }
+  // A stalled program camera (the program loop's flag, set until it
+  // delivers a frame again) is opened again: camera.start is the restart.
+  // Not while its session is starting: a restart answers before the new
+  // session's first frame, the flag of a stall before that session stays
+  // until a frame comes, and a repeated camera.start (other clients'
+  // connection flows) must not restart the session it waits for. Starting
+  // means within one stall window of a control call's open (before the
+  // loop has seen the new session) and, where the backend reports its
+  // sessions (macOS), while the loop reports the session's startup grace,
+  // also for a session a reopen opened.
+  bool cameraStalled = false;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto openedFor = std::chrono::steady_clock::now() - state.programCameraOpenedAt;
+    cameraStalled = state.cameraStalled && !state.programCameraStarting &&
+                    openedFor >= kCameraStallWindow;
+  }
+  if (!cameraStalled && activeCameraMatches(camera, listed, target)) {
+    // Same camera again: no reopen (connection flows of other clients
+    // start it repeatedly), and no enumeration for the plan either.
+    // `recapture` (e.g. "Restart camera" after keying was turned off) opens
+    // it again when the plan asks for another size. Like camera.select of
+    // it, the choice ends a pending switch to another camera.
+    cancelPendingProgramSwitch(camera, state);
+    const std::string addressed =
+        stableKeyField("stable_key", addressedStableKey(camera, target));
+    if (extractBoolField(line, "recapture", false)) {
+      const CameraCapturePlan plan =
+          planProgramCamera(state, options, listed.get(), target.cameraIndex);
+      if (programCameraPlanChanges(state, plan)) {
+        if (!reopenCamerasWithPlan(camera, state, plan, options.fps)) {
+          return CameraOpenOutcome::failure("camera_start_failed", camera.lastError());
+        }
+        rememberCameraPlanReasons(state, options, camera, listed.get());
+        refreshCameraRotationIndex(state, listed.get());
+        return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true" + addressed + "}");
+      }
+    }
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.cameraRunning = true;
+    state.activeCameraIndex = target.cameraIndex;
+    return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" + std::to_string(target.cameraIndex) + ",\"backend\":\"native\",\"reopened\":false" + addressed + "}");
+  }
+  // The camera a pending switch already waits for (camera.select opened
+  // it): it takes the program on its next frame; no second open.
+  if (sameCamera(camera.pendingProgramCamera(), target)) {
+    return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" +
+                                      std::to_string(camera.activeCameraIndex()) +
+                                      ",\"backend\":\"native\",\"reopened\":false" +
+                                      switchPendingField(true) +
+                                      stableKeyField("stable_key", addressedStableKey(camera, target)) +
+                                      "}");
+  }
+  const ProgramCameraStart opened = openProgramCamera(
+      "camera_start_failed", state, camera, options, listed.get(), target, programChoices);
+  if (!opened.started) {
+    return opened.error;
+  }
+  return CameraOpenOutcome::success("{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true" + switchPendingField(opened.switchPending) + stableKeyField("stable_key", addressedStableKey(camera, target)) + "}");
+}
+
+// camera.open_set: the additive camera set. It names no program camera, so
+// it needs no count of program choices: the backend keeps the program where
+// it is when the set stands.
+CameraOpenOutcome cameraOpenSetCall(const std::string &line, MeetingState &state,
+                                    CameraSource &camera, const Options &options,
+                                    std::optional<uint64_t> programChoices) {
+  (void)programChoices;
+  CameraListOnce listed(camera);
+  const std::vector<int> indices = intArrayField(line, "camera_indices");
+  // Each camera of the set by its device where the call names it
+  // (camera_stable_keys, position-matched to camera_indices): a stable key
+  // survives a list that changed its order, a positional index does not.
+  // An entry without a key goes by its index; a key that is not listed is
+  // dropped, never replaced by the index beside it.
+  const std::vector<std::string> stableKeys =
+      extractStringArrayField(line, "camera_stable_keys");
+  std::vector<CameraRef> requested;
+  // With keys the request has as many entries as keys; without, the
+  // indices as they came.
+  const size_t requestedCount = stableKeys.empty() ? indices.size() : stableKeys.size();
+  const auto requestedEntry = [&](size_t i) {
+    return resolveCameraRef(listed, i < stableKeys.size() ? stableKeys[i] : "",
+                            i < indices.size() ? indices[i] : -1);
+  };
+  requested.reserve(requestedCount);
+  for (size_t i = 0; i < requestedCount; ++i) {
+    const CameraRef entry = requestedEntry(i);
+    if (entry.valid() || stableKeys.empty()) {
+      requested.push_back(entry);
+    }
+  }
+  // One size for the whole set, planned for its first camera.
+  const std::vector<CameraInfo> &cameras = listed.get();
+  const CameraCapturePlan plan = planProgramCamera(
+      state, options, cameras, requested.empty() ? -1 : requested.front().cameraIndex);
+  // The set is additive: a program camera it keeps running was not opened
+  // by this call, so its stall stays judged by camera.start (a user
+  // restart right after the set is not swallowed).
+  const std::map<std::string, CameraSessionCounts> sessionsBefore = camera.cameraSessions();
+  const bool started = camera.startCameraDeviceSet(requested, plan.width, plan.height, options.fps);
+  if (started) {
+    rememberProgramCameraPlan(state, plan, programCameraSessionChanged(camera, sessionsBefore));
+    rememberCameraPlanReasons(state, options, camera, cameras);
+    refreshCameraRotationIndex(state, cameras);
+  }
+  {
+    // The state follows the backend: a set that failed leaves what ran
+    // before on air where the backend keeps it (macOS, the test camera).
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.cameraRunning = camera.isRunning();
+    state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
+    markProgramDirty(state);
+  }
+  if (!started) {
+    const std::string permissionStatus = camera.cameraPermissionStatus();
+    const std::string code =
+        permissionStatus == "denied" || permissionStatus == "restricted"
+            ? "camera_permission_denied"
+            : "camera_start_failed";
+    return CameraOpenOutcome::failure(code, camera.lastError());
+  }
+  const std::vector<int> openSet = camera.activeCameraSet();
+  std::ostringstream result;
+  result << "{\"ok\":true,\"program_index\":" << camera.activeCameraIndex()
+         << ",\"open\":[";
+  for (size_t i = 0; i < openSet.size(); ++i) {
+    result << (i ? "," : "") << openSet[i];
+  }
+  result << "]";
+  // Additive, where the backend names its cameras by device: the program
+  // camera after the set, and the device each requested entry resolved to
+  // (position-matched to the request, "" for an entry that named no listed
+  // camera), so a caller that sent indices can repeat the set by device.
+  const std::string programStableKey = camera.activeCameraStableKey();
+  if (!programStableKey.empty()) {
+    result << stableKeyField("program_stable_key", programStableKey)
+           << ",\"camera_stable_keys\":[";
+    for (size_t i = 0; i < requestedCount; ++i) {
+      const CameraRef entry = requestedEntry(i);
+      const CameraInfo *info = entry.valid() ? findCameraByRef(cameras, entry) : nullptr;
+      result << (i ? "," : "") << "\""
+             << jsonEscape(info == nullptr ? std::string() : info->stableKey) << "\"";
+    }
+    result << "]";
+  }
+  result << "}";
+  return CameraOpenOutcome::success(result.str());
+}
+
+std::string outcomeResponse(const std::string &id, const CameraOpenOutcome &outcome) {
+  return outcome.ok ? okResponse(id, outcome.result)
+                    : errorResponse(id, outcome.errorCode, outcome.errorMessage);
+}
+
+using CameraOpenCall = CameraOpenOutcome (*)(const std::string &line, MeetingState &state,
+                                             CameraSource &camera, const Options &options,
+                                             std::optional<uint64_t> programChoices);
+
+// Answers a call that may open cameras: at the end, from the control thread,
+// or at once with a job that runs it (see above).
+std::string answerCameraOpenCall(const std::string &id, const std::string &line,
+                                 const char *method, const char *failureCode,
+                                 CameraOpenCall call, MeetingState &state,
+                                 CameraSource &camera, const Options &options,
+                                 PreviewFrameStore &previewFrames) {
+  if (!extractBoolField(line, "open_async", false) || !camera.opensBesideControl()) {
+    const std::unique_lock<std::mutex> exclusive = exclusiveCameraControl(state);
+    return outcomeResponse(id, call(line, state, camera, options, std::nullopt));
+  }
+  CameraOpenJobs::Request request;
+  request.method = method;
+  request.key = cameraOpenJobKey(method, line);
+  request.target = cameraOpenJobTarget(method, line);
+  request.whenStopped = CameraOpenOutcome::failure(failureCode, kCameraStoppedBeforeFrame);
+  // The program choices as of now: a cut made from here on, also before the
+  // job's call begins, is later than this call and keeps the program.
+  const uint64_t programChoices = camera.programChoiceCount();
+  request.work = [line, call, failureCode, programChoices, &state, &camera, &options,
+                  &previewFrames](const CameraOpenRun &run) {
+    CameraOpenOutcome outcome = call(line, state, camera, options, programChoices);
+    if (run.stopped() && camera.isRunning()) {
+      // camera.stop came while this call ran, and the call opened a camera
+      // after it: that camera goes again.
+      stopCameras(state, camera, previewFrames);
+      return CameraOpenOutcome::failure(failureCode, kCameraStoppedBeforeFrame);
+    }
+    if (!outcome.ok && outcome.errorMessage.empty()) {
+      // The backend's error text is the one of its last control call: a
+      // call on the control thread can have cleared it in between.
+      outcome.errorMessage = "The camera could not be opened.";
+    }
+    return outcome;
+  };
+  const std::string target = request.target;
+  const CameraOpenJobStatus job = cameraOpenJobs(state).submit(std::move(request));
+  return okResponse(id, "{\"ok\":true,\"open_pending\":true,\"open_job\":" +
+                            std::to_string(job.id) + ",\"state\":\"" +
+                            cameraOpenJobStateName(job.state) + "\"" +
+                            (target.empty() ? std::string() : "," + target) + "}");
+}
+
 }  // namespace
 
 std::string handleRpc(const std::string &line,
@@ -1011,6 +1458,10 @@ std::string handleRpc(const std::string &line,
       state.framebusRunning = false;
       state.vcamRawRunning = false;
     }
+    if (const std::shared_ptr<CameraOpenJobs> openJobs = existingCameraOpenJobs(state)) {
+      // No queued camera open starts while the helper goes down.
+      openJobs->stop();
+    }
     stopVirtualCamera();
     // Finalize an in-flight recording while the RPC caller is still waiting:
     // the main() exit path also stops the recorder, but only after this
@@ -1029,6 +1480,11 @@ std::string handleRpc(const std::string &line,
     const uint64_t screenLastErrorAtMs = screen.stickyLastErrorAtMs();
     const std::string continuity = continuityJson(camera, state.continuity);
     const std::vector<CameraStreamStatus> camerasOpen = camera.openCameraStatus();
+    // The calls that open cameras as jobs: pending ones and those that ended
+    // in the last seconds, with their outcome (additive; [] where none ran).
+    const std::shared_ptr<CameraOpenJobs> openJobs = existingCameraOpenJobs(state);
+    const std::string cameraOpens =
+        openJobs ? cameraOpenJobsJson(openJobs->shown()) : std::string("[]");
     std::lock_guard<std::mutex> lock(state.mutex);
     // The PiP camera's list index follows its device: the index its open
     // stream has in the newest camera list, else the one camera.pip_set
@@ -1059,6 +1515,7 @@ std::string handleRpc(const std::string &line,
            // from and every open stream with its frame counters (additive).
            << "\"active_camera_stable_key\":" << nullableJsonString(camera.activeCameraStableKey()) << ","
            << "\"cameras_open\":" << cameraStreamStatusToJson(camerasOpen) << ","
+           << "\"camera_opens\":" << cameraOpens << ","
            << "\"continuity\":" << continuity << ","
            << "\"auto_director_enabled\":" << (state.autoDirectorEnabled ? "true" : "false") << ","
            << "\"keyer_enabled\":" << (state.keyerEnabled ? "true" : "false") << ","
@@ -1130,145 +1587,13 @@ std::string handleRpc(const std::string &line,
   }
 
   if (method == "camera.select") {
-    const std::string stableKey = extractStringField(line, "stable_key");
-    CameraListOnce listed(camera);
-    const CameraRef target =
-        resolveCameraRef(listed, stableKey, extractIntField(line, "camera_index", 0));
-    if (!target.valid()) {
-      return errorResponse(id, "camera_select_failed",
-                           "Requested camera stable_key is not available.");
-    }
-    if (!camera.isRunning()) {
-      // Nothing on air: record the program camera for the next camera.start.
-      const bool selected = camera.selectCameraDevice(target);
-      if (!selected) {
-        return errorResponse(id, "camera_select_failed", camera.lastError());
-      }
-      return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(target.cameraIndex) +
-                                ",\"selection_source\":\"native_helper\",\"opened\":false" +
-                                stableKeyField("stable_key", target.stableKey) + "}");
-    }
-    // A camera runs: the program pointer only ever moves to an open camera
-    // (ADR-0012), so a closed one is opened on demand - warm on macOS (the
-    // running camera stays on air until the new one delivers its first frame).
-    if (activeCameraMatches(camera, listed, target)) {
-      // The camera on air is the operator's choice: a pending switch to
-      // another camera ends, its first frame no longer moves the program.
-      cancelPendingProgramSwitch(camera, state);
-      return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(target.cameraIndex) +
-                                ",\"selection_source\":\"native_helper\",\"opened\":false" +
-                                stableKeyField("stable_key", addressedStableKey(camera, target)) +
-                                "}");
-    }
-    // The camera a pending switch already waits for: it is open and takes
-    // the program on its next frame; opening it again would restart it.
-    if (sameCamera(camera.pendingProgramCamera(), target)) {
-      return okResponse(id, "{\"ok\":true,\"camera_index\":" +
-                                std::to_string(camera.activeCameraIndex()) +
-                                ",\"selection_source\":\"native_helper\",\"opened\":false" +
-                                switchPendingField(true) +
-                                stableKeyField("stable_key", addressedStableKey(camera, target)) +
-                                "}");
-    }
-    const ProgramCameraStart opened = openProgramCamera(
-        id, "camera_select_failed", state, camera, options, listed.get(), target);
-    if (!opened.started) {
-      return opened.errorResponse;
-    }
-    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) +
-                              ",\"selection_source\":\"native_helper\",\"opened\":true" +
-                              switchPendingField(opened.switchPending) +
-                              stableKeyField("stable_key", addressedStableKey(camera, target)) +
-                              "}");
+    return answerCameraOpenCall(id, line, "camera.select", "camera_select_failed",
+                                &cameraSelectCall, state, camera, options, previewFrames);
   }
 
   if (method == "camera.start") {
-    const std::string stableKey = extractStringField(line, "stable_key");
-    CameraListOnce listed(camera);
-    CameraRef target = resolveCameraRef(
-        listed, stableKey, extractIntField(line, "camera_index", camera.activeCameraIndex()));
-    if (!target.valid() && stableKey.empty()) {
-      // Defensive fallback for an index-less start: a fresh machine's setup
-      // page can issue camera.start before any camera is selected
-      // (activeCameraIndex() is -1 when nothing runs), which used to fail to a
-      // black preview. Degrade to the first available camera (the built-in on
-      // most machines) instead of camera_start_failed. A concrete stable_key
-      // that does not resolve is still a hard error (below) — never silently
-      // open a different camera than the one that was asked for.
-      const std::vector<CameraInfo> &cameras = listed.get();
-      const auto firstAvailable = std::find_if(
-          cameras.begin(), cameras.end(),
-          [](const CameraInfo &info) { return info.available; });
-      if (firstAvailable != cameras.end()) {
-        target = CameraRef{firstAvailable->stableKey, firstAvailable->cameraIndex};
-        std::cout << "{\"type\":\"meeting_camera\",\"event\":"
-                     "\"camera_start_default_fallback\",\"camera_index\":"
-                  << target.cameraIndex << "}" << std::endl;
-      }
-    }
-    if (!target.valid()) {
-      return errorResponse(id, "camera_start_failed",
-                           "Requested camera stable_key is not available.");
-    }
-    // A stalled program camera (the program loop's flag, set until it
-    // delivers a frame again) is opened again: camera.start is the restart.
-    // Not while its session is starting: a restart answers before the new
-    // session's first frame, the flag of a stall before that session stays
-    // until a frame comes, and a repeated camera.start (other clients'
-    // connection flows) must not restart the session it waits for. Starting
-    // means within one stall window of a control call's open (before the
-    // loop has seen the new session) and, where the backend reports its
-    // sessions (macOS), while the loop reports the session's startup grace,
-    // also for a session a reopen opened.
-    bool cameraStalled = false;
-    {
-      std::lock_guard<std::mutex> lock(state.mutex);
-      const auto openedFor = std::chrono::steady_clock::now() - state.programCameraOpenedAt;
-      cameraStalled = state.cameraStalled && !state.programCameraStarting &&
-                      openedFor >= kCameraStallWindow;
-    }
-    if (!cameraStalled && activeCameraMatches(camera, listed, target)) {
-      // Same camera again: no reopen (connection flows of other clients
-      // start it repeatedly), and no enumeration for the plan either.
-      // `recapture` (e.g. "Restart camera" after keying was turned off) opens
-      // it again when the plan asks for another size. Like camera.select of
-      // it, the choice ends a pending switch to another camera.
-      cancelPendingProgramSwitch(camera, state);
-      const std::string addressed =
-          stableKeyField("stable_key", addressedStableKey(camera, target));
-      if (extractBoolField(line, "recapture", false)) {
-        const CameraCapturePlan plan =
-            planProgramCamera(state, options, listed.get(), target.cameraIndex);
-        if (programCameraPlanChanges(state, plan)) {
-          if (!reopenCamerasWithPlan(camera, state, plan, options.fps)) {
-            return errorResponse(id, "camera_start_failed", camera.lastError());
-          }
-          rememberCameraPlanReasons(state, options, camera, listed.get());
-          refreshCameraRotationIndex(state, listed.get());
-          return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true" + addressed + "}");
-        }
-      }
-      std::lock_guard<std::mutex> lock(state.mutex);
-      state.cameraRunning = true;
-      state.activeCameraIndex = target.cameraIndex;
-      return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(target.cameraIndex) + ",\"backend\":\"native\",\"reopened\":false" + addressed + "}");
-    }
-    // The camera a pending switch already waits for (camera.select opened
-    // it): it takes the program on its next frame; no second open.
-    if (sameCamera(camera.pendingProgramCamera(), target)) {
-      return okResponse(id, "{\"ok\":true,\"camera_index\":" +
-                                std::to_string(camera.activeCameraIndex()) +
-                                ",\"backend\":\"native\",\"reopened\":false" +
-                                switchPendingField(true) +
-                                stableKeyField("stable_key", addressedStableKey(camera, target)) +
-                                "}");
-    }
-    const ProgramCameraStart opened = openProgramCamera(
-        id, "camera_start_failed", state, camera, options, listed.get(), target);
-    if (!opened.started) {
-      return opened.errorResponse;
-    }
-    return okResponse(id, "{\"ok\":true,\"camera_index\":" + std::to_string(camera.activeCameraIndex()) + ",\"backend\":\"native\",\"reopened\":true" + switchPendingField(opened.switchPending) + stableKeyField("stable_key", addressedStableKey(camera, target)) + "}");
+    return answerCameraOpenCall(id, line, "camera.start", "camera_start_failed",
+                                &cameraStartCall, state, camera, options, previewFrames);
   }
 
   // The machine woke or was unlocked (the desktop app's power hook). No
@@ -1311,6 +1636,8 @@ std::string handleRpc(const std::string &line,
       markProgramDirty(state);
     }
     bool reopened = false;
+    // May open the program camera again: not beside a job's call.
+    const std::unique_lock<std::mutex> exclusive = exclusiveCameraControl(state);
     // Without a running camera only the map changes: the bridge replays every
     // stored rotation into a new helper before it reports it running, and an
     // enumeration there could wait on the camera permission prompt (macOS,
@@ -1339,25 +1666,30 @@ std::string handleRpc(const std::string &line,
   }
 
   if (method == "camera.stop") {
-    {
-      // No camera is wanted from here on, also while the backend blocks in
-      // its stop (MeetingState::cameraStopping).
-      std::lock_guard<std::mutex> lock(state.mutex);
-      state.cameraWanted = false;
-      state.cameraStopping = true;
+    // Not behind an open: the queued open jobs end here, the one whose call
+    // runs is ended by the backend's stop (and stops again, should its call
+    // open a camera after it).
+    if (const std::shared_ptr<CameraOpenJobs> openJobs = existingCameraOpenJobs(state)) {
+      openJobs->stop();
     }
-    camera.stop();
-    // The stored frame shows the camera that was just stopped: retire it at
-    // once, whoever reads the store. The pipeline renders the program without
-    // the camera on its next tick and publishes it, also when no consumer is
-    // connected (PreviewPublishGate), so a later reader starts on that frame.
-    previewFrames.clear();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.cameraStopping = false;
-    state.cameraRunning = false;
-    state.activeCameraIndex = -1;
-    markProgramDirty(state);
+    stopCameras(state, camera, previewFrames);
     return okResponse(id, "{\"ok\":true}");
+  }
+
+  // The outcome of a call that runs as a job (`open_pending` in its answer):
+  // queued, running, done with the result the call answers with, failed with
+  // its error, or replaced by a newer job for the same camera.
+  if (method == "camera.open.status") {
+    const std::shared_ptr<CameraOpenJobs> openJobs = existingCameraOpenJobs(state);
+    const int requested = extractIntField(line, "open_job", 0);
+    const std::optional<CameraOpenJobStatus> job =
+        openJobs && requested > 0 ? openJobs->status(static_cast<uint64_t>(requested))
+                                  : std::nullopt;
+    if (!job) {
+      return errorResponse(id, "camera_open_job_unknown",
+                           "No camera open job with this id.");
+    }
+    return okResponse(id, cameraOpenJobJson(*job));
   }
 
   if (method == "screen.list") {
@@ -1528,105 +1860,8 @@ std::string handleRpc(const std::string &line,
   // stays. The others stay running so program_select can cut between them
   // with no reopen.
   if (method == "camera.open_set") {
-    CameraListOnce listed(camera);
-    std::vector<int> indices;
-    const std::string key = "\"camera_indices\"";
-    const size_t keyPos = line.find(key);
-    if (keyPos != std::string::npos) {
-      const size_t open = line.find('[', keyPos);
-      const size_t close = open == std::string::npos
-                               ? std::string::npos
-                               : line.find(']', open);
-      if (open != std::string::npos && close != std::string::npos) {
-        const std::string inner = line.substr(open + 1, close - open - 1);
-        std::stringstream ss(inner);
-        std::string token;
-        while (std::getline(ss, token, ',')) {
-          try {
-            indices.push_back(std::stoi(token));
-          } catch (...) {
-          }
-        }
-      }
-    }
-    // Each camera of the set by its device where the call names it
-    // (camera_stable_keys, position-matched to camera_indices): a stable key
-    // survives a list that changed its order, a positional index does not.
-    // An entry without a key goes by its index; a key that is not listed is
-    // dropped, never replaced by the index beside it.
-    const std::vector<std::string> stableKeys =
-        extractStringArrayField(line, "camera_stable_keys");
-    std::vector<CameraRef> requested;
-    // With keys the request has as many entries as keys; without, the
-    // indices as they came.
-    const size_t requestedCount = stableKeys.empty() ? indices.size() : stableKeys.size();
-    const auto requestedEntry = [&](size_t i) {
-      return resolveCameraRef(listed, i < stableKeys.size() ? stableKeys[i] : "",
-                              i < indices.size() ? indices[i] : -1);
-    };
-    requested.reserve(requestedCount);
-    for (size_t i = 0; i < requestedCount; ++i) {
-      const CameraRef entry = requestedEntry(i);
-      if (entry.valid() || stableKeys.empty()) {
-        requested.push_back(entry);
-      }
-    }
-    // One size for the whole set, planned for its first camera.
-    const std::vector<CameraInfo> &cameras = listed.get();
-    const CameraCapturePlan plan = planProgramCamera(
-        state, options, cameras, requested.empty() ? -1 : requested.front().cameraIndex);
-    // The set is additive: a program camera it keeps running was not opened
-    // by this call, so its stall stays judged by camera.start (a user
-    // restart right after the set is not swallowed).
-    const std::map<std::string, CameraSessionCounts> sessionsBefore = camera.cameraSessions();
-    const bool started = camera.startCameraDeviceSet(requested, plan.width, plan.height, options.fps);
-    if (started) {
-      rememberProgramCameraPlan(state, plan, programCameraSessionChanged(camera, sessionsBefore));
-      rememberCameraPlanReasons(state, options, camera, cameras);
-      refreshCameraRotationIndex(state, cameras);
-    }
-    {
-      // The state follows the backend: a set that failed leaves what ran
-      // before on air where the backend keeps it (macOS, the test camera).
-      std::lock_guard<std::mutex> lock(state.mutex);
-      state.cameraRunning = camera.isRunning();
-      state.activeCameraIndex = state.cameraRunning ? camera.activeCameraIndex() : -1;
-      markProgramDirty(state);
-    }
-    if (!started) {
-      const std::string permissionStatus = camera.cameraPermissionStatus();
-      const std::string code =
-          permissionStatus == "denied" || permissionStatus == "restricted"
-              ? "camera_permission_denied"
-              : "camera_start_failed";
-      return errorResponse(id, code, camera.lastError());
-    }
-    const std::vector<int> openSet = camera.activeCameraSet();
-    std::ostringstream result;
-    result << "{\"ok\":true,\"program_index\":" << camera.activeCameraIndex()
-           << ",\"open\":[";
-    for (size_t i = 0; i < openSet.size(); ++i) {
-      result << (i ? "," : "") << openSet[i];
-    }
-    result << "]";
-    // Additive, where the backend names its cameras by device: the program
-    // camera after the set, and the device each requested entry resolved to
-    // (position-matched to the request, "" for an entry that named no listed
-    // camera), so a caller that sent indices can repeat the set by device.
-    const std::string programStableKey = camera.activeCameraStableKey();
-    if (!programStableKey.empty()) {
-      result << stableKeyField("program_stable_key", programStableKey)
-             << ",\"camera_stable_keys\":[";
-      for (size_t i = 0; i < requestedCount; ++i) {
-        const CameraRef entry = requestedEntry(i);
-        const CameraInfo *info = entry.valid() ? findCameraByRef(cameras, entry) : nullptr;
-        result << (i ? "," : "") << "\""
-               << jsonEscape(info == nullptr ? std::string() : info->stableKey) << "\"";
-      }
-      result << "]";
-    }
-    result << "}";
-    return okResponse(id, result.str());
+    return answerCameraOpenCall(id, line, "camera.open_set", "camera_start_failed",
+                                &cameraOpenSetCall, state, camera, options, previewFrames);
   }
 
   // Conference: cut the program feed to an already-open camera (seamless).
@@ -1767,6 +2002,12 @@ std::string handleRpc(const std::string &line,
     // (camera_program_switch_cancelled); the camera on air stays.
     bool cameraReopened = false;
     bool cameraAboveKeyerSize = false;
+    // Turning keying on may open the cameras again: not beside a job's call
+    // (the plan it has to look at is the one that call leaves).
+    const std::unique_lock<std::mutex> exclusive =
+        hasField(line, "enabled") && extractBoolField(line, "enabled", false)
+            ? exclusiveCameraControl(state)
+            : std::unique_lock<std::mutex>();
     {
       // Only a camera opened above 1080 lines can need it; this keeps the
       // device enumeration off every other (idempotent) keyer patch.

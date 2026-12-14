@@ -83,6 +83,7 @@ set(MEETING_HELPER_SOURCES
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
   src/capture/camera_capture_plan.cpp
+  src/capture/camera_open_jobs.cpp
   src/capture/camera_synthetic.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
@@ -516,6 +517,13 @@ if(MEETING_HELPER_BUILD_TESTS)
     src/capture/camera_set_controller.cpp
     src/capture/camera_synthetic.cpp
   )
+  # The control calls that open cameras as jobs off the control thread
+  # (CameraOpenJobs: one pending job per key, stop, the lock a call runs
+  # under); no camera, a job is a function.
+  add_executable(camera_open_jobs_test
+    tests/camera_open_jobs_test.cpp
+    src/capture/camera_open_jobs.cpp
+  )
   # The scriptable test camera (also the helper's --synthetic-cameras mode).
   add_executable(camera_synthetic_test
     tests/camera_synthetic_test.cpp
@@ -663,6 +671,7 @@ if(MEETING_HELPER_BUILD_TESTS)
   set(CONTROL_SERVER_TEST_SOURCES
     tests/control_server_test.cpp
     src/capture/camera_capture_plan.cpp
+    src/capture/camera_open_jobs.cpp
     src/common/options.cpp
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
@@ -733,6 +742,7 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_set_plan_test
     camera_warm_switch_test
     camera_set_controller_test
+    camera_open_jobs_test
     camera_synthetic_test
     camera_lab_test
     continuity_counters_test
@@ -799,6 +809,10 @@ if(MEETING_HELPER_BUILD_TESTS)
     endif()
     if(NOT WIN32 AND (helper_test STREQUAL "liveness_watchdog_test" OR
                       helper_test STREQUAL "camera_set_controller_test" OR
+                      helper_test STREQUAL "camera_open_jobs_test" OR
+                      helper_test STREQUAL "camera_synthetic_test" OR
+                      helper_test STREQUAL "control_server_test" OR
+                      helper_test STREQUAL "program_stream_rpc_test" OR
                       helper_test STREQUAL "recorder_frame_mailbox_test"))
       target_link_libraries(${helper_test} PRIVATE pthread)
     endif()
