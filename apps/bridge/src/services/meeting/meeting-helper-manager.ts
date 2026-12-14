@@ -1145,35 +1145,29 @@ export class MeetingHelperManager {
    *
    * The helper read that camera when the set stood. A cut that is recorded
    * already was answered before the set, so the helper made it before the set
-   * stood: the answered camera includes it (or the set closed its camera)
-   * and replaces it, whatever its place. What the helper runs after the set
-   * is the newer choice, also when it was asked for while the set still
-   * opened: a cut to a camera of the set waits in the client until the set
-   * stands, a start or a select is the helper's next job. So the program
-   * camera takes the place of its set, not a new one: a call that was asked
-   * after the set and answers after it replaces or drops it, as it does with
-   * every choice that was asked before it.
+   * stood: the answered camera is the program as of that cut and the set (it
+   * is the cut's camera, or the set closed that camera). It replaces the cut
+   * and takes its place, or the place of the set when no cut was made beside
+   * it, never a new one. What the helper runs after the set stays the newer
+   * choice that way, also when it was asked for while the set still opened:
+   * a cut to a camera of the set waits in the client until the set stands, a
+   * start or a select is the helper's next job. A start among them takes the
+   * program in the helper only when no cut was made since it was asked for,
+   * which is what the place of the replaced cut says here.
    *
    * Not recorded when the set is not the recorded one (a stop or a newer set
-   * was asked after it), or when a start or a select that was asked after the
-   * set is recorded already: that call ran after the set and defines the
-   * program. Returns whether it was recorded.
+   * was asked after it), or when a start or a select with a later place is
+   * recorded already: it ran after the set and defines the program. Returns
+   * whether it was recorded.
    */
   noteCameraSetProgram(options: Record<string, unknown>, setAsked: number): boolean {
     if (this.restorableCameraCalls.get("cameraOpenSet")?.asked !== setAsked) {
       return false;
     }
-    // Recording the set dropped the starts and selects that were asked
-    // before it, and one of them that answers late is refused: what is
-    // recorded of them was asked after the set.
-    if (
-      this.restorableCameraCalls.has("cameraStart") ||
-      this.restorableCameraCalls.has("cameraSelect")
-    ) {
-      return false;
-    }
-    this.restorableCameraCalls.set("cameraProgramSelect", { options, asked: setAsked });
-    return true;
+    // Recording the set dropped the cuts that were asked before it: a cut
+    // that is recorded was asked after the set.
+    const cut = this.restorableCameraCalls.get("cameraProgramSelect");
+    return this.noteCameraCall("cameraProgramSelect", options, cut?.asked ?? setAsked);
   }
 
   /** The recorded replay calls, in replay order (for tests and diagnostics). */

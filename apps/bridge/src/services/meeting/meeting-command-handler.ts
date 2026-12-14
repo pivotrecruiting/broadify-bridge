@@ -1026,11 +1026,12 @@ export async function handleMeetingCommand(
         // helper keeps the program on the camera on air, that camera is the
         // program choice of the set: the helper read it when the set stood,
         // after every cut that reached it beside the set. It is recorded
-        // with the place of the set, so what the helper runs after the set
-        // stays the newer choice (a cut to a camera of the set that waited
-        // in the client until the set stood, a start or select asked while
-        // it opened), and it replaces a cut that was answered before the
-        // set. The record drops it when the set itself was dropped.
+        // by the place of the set, not as a call asked now: what the helper
+        // runs after the set stays the newer choice (a cut to a camera of
+        // the set that waited in the client until the set stood, a start or
+        // select asked while it opened). It replaces a cut that was
+        // answered before the set, and the record drops it when the set
+        // itself was dropped (noteCameraSetProgram).
         const program = programSelectAfterSet(result.data);
         if (program) {
           meetingHelperManager.noteCameraSetProgram(program, asked);
