@@ -1260,6 +1260,19 @@ void testStartAskedBeforeACut() {
   CHECK(camera.startCameraDeviceAsOf({"d", 3}, 64, 36, 30, asked));
   CHECK(camera.pendingProgramCameraIndex() == 2 && camera.activeCameraStableKey() == "b");
 
+  // An open standby that has no frame yet (it is still starting): asked for
+  // before a cut, it gets no pending switch; asked for after it, it does.
+  camera.stop();
+  rig.sessions.update("d", [](SyntheticCameraDevice &script) { script.delivering = false; });
+  CHECK(camera.startSet({0, 1, 3}, 64, 36, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u && rig.frames(1) > 0u; }));
+  asked = camera.programChoiceCount();
+  CHECK(camera.setProgramCamera(1));
+  CHECK(camera.startCameraDeviceAsOf({"d", 3}, 64, 36, 30, asked));
+  CHECK(camera.pendingProgramCameraIndex() == -1 && camera.activeCameraStableKey() == "b");
+  CHECK(camera.startCameraDeviceAsOf({"d", 3}, 64, 36, 30, camera.programChoiceCount()));
+  CHECK(camera.pendingProgramCameraIndex() == 3 && camera.activeCameraStableKey() == "b");
+
   // Nothing runs: there is no program a choice could hold.
   camera.stop();
   CHECK(camera.startCameraDeviceAsOf({"a", 0}, 64, 36, 30, 0u));
@@ -1291,6 +1304,38 @@ void testCutBesideASet() {
   CHECK((camera.activeCameraSet() == std::vector<int>{0, 1, 2}));
   CHECK(rig.opens("a") == 1 && rig.opens("b") == 1 && rig.opens("c") == 1);
   CHECK(rig.closes("a") == 0 && rig.closes("c") == 0);
+}
+
+// A set that drops the camera on air waits for its successor's first frame.
+// A cut during that wait to a camera that stays open keeps the program: the
+// set does not move it to the successor it was waiting for.
+void testCutWhileASetWaitsForItsSuccessor() {
+  CameraSetTiming timing = testTiming();
+  timing.warmFirstFrameWait = milliseconds(600);
+  Rig rig({device("a"), silentDevice("b"), device("c")}, timing);
+  CameraSetController &camera = rig.camera;
+  CHECK(camera.startSet({0, 2}, 64, 36, 30));
+  CHECK(waitFor([&] { return rig.frames(0) > 0u && rig.frames(2) > 0u; }));
+  CHECK(camera.activeCameraStableKey() == "a");
+
+  std::atomic<bool> stands{false};
+  std::atomic<bool> returned{false};
+  std::thread opener([&] {
+    // Without camera a: its successor is b, the first camera asked for, and
+    // b delivers nothing.
+    stands = camera.startSet({1, 2}, 64, 36, 30);
+    returned = true;
+  });
+  // The set has opened b and waits for its frame; a is still on air.
+  CHECK(waitFor([&] { return rig.opens("b") == 1; }));
+  std::this_thread::sleep_for(milliseconds(100));
+  CHECK(!returned && camera.activeCameraStableKey() == "a");
+  CHECK(camera.setProgramCamera(2));
+  opener.join();
+  CHECK(stands);
+  CHECK(camera.activeCameraStableKey() == "c");
+  CHECK((camera.activeCameraSet() == std::vector<int>{1, 2}));
+  CHECK(rig.closes("a") == 1 && rig.closes("c") == 0);
 }
 
 // A stop is answered while a start waits in the backend's open, and ends
@@ -1473,6 +1518,7 @@ int main() {
   testCutBesideAStart();
   testStartAskedBeforeACut();
   testCutBesideASet();
+  testCutWhileASetWaitsForItsSuccessor();
   testStopBesideAStart();
   testSameAsTestCamera();
   std::cout << "camera_set_controller_test passed\n";

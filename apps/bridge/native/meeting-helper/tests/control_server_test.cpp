@@ -657,6 +657,42 @@ void testOpensBesideControl() {
     }
   }
 
+  // A call that opens its camera only after camera.stop was asked for (the
+  // stop came while the call had not reached the backend yet): the job
+  // closes that camera again and reports the stop.
+  {
+    class LateOpenCamera : public SyntheticCameraSource {
+     public:
+      using SyntheticCameraSource::SyntheticCameraSource;
+      bool startCameraDeviceAsOf(const broadify::meeting::CameraRef &camera, uint32_t width,
+                                 uint32_t height, uint32_t fps,
+                                 uint64_t programChoices) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        return SyntheticCameraSource::startCameraDeviceAsOf(camera, width, height, fps,
+                                                            programChoices);
+      }
+    };
+    LateOpenCamera camera(threeCameras(std::chrono::milliseconds(0)));
+    OpenRig rpc(camera);
+    (void)rpc(kOpenAAndC);
+    (void)rpc.prompt(kStartBAsync, "camera.start with open_async");
+    rpc.waitRunning(1);
+    const std::string stopped = rpc.prompt("{\"id\":\"l1\",\"method\":\"camera.stop\"}",
+                                           "camera.stop");
+    const std::string late = rpc.waitJob(1);
+    const std::string after = rpc.stateGet();
+    const auto counters = camera.counters();
+    if (!contains(stopped, "\"ok\":true") || !contains(late, "\"state\":\"failed\"") ||
+        !contains(late, "The camera was stopped before it delivered a frame.") ||
+        camera.isRunning() || !camera.activeCameraSet().empty() ||
+        !contains(after, "\"camera_running\":false") ||
+        sessions(counters.opens, "camera-b-key") != 1 ||
+        sessions(counters.closes, "camera-b-key") != 1) {
+      std::cerr << stopped << late << after << std::endl;
+      fail("a camera that a job opened after camera.stop kept running");
+    }
+  }
+
   // A camera set as a job: a cut beside it stays, and a start asked for
   // before a cut that runs after it (a queued job) leaves the program too.
   {
