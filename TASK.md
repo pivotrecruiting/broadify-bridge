@@ -67,6 +67,13 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
 11. Docs: continuity contract, status contract, camera lifecycle, ADR-0013 addendum.
 12. `npm run lint`, `npm run test:meeting-helper-native`, `npm run test:jest`, `npm run test:release-contracts`
     pass.
+13. (Review round 2) The order asked for holds in the bridge: a call never reaches the helper before a call
+    that was asked before it and still waits for an open. Cut to the opening camera, then cut to another: the
+    last cut is the last one the helper gets; picture-in-picture on the opening camera, then off: off is last;
+    a start, select or set asked after a waiting cut is sent after it. A stop still goes to the helper at once.
+14. (Review round 2) The record for the replay after a helper restart follows the order the commands were
+    asked for: a start that ends as a standby beside a cut does not drop that cut; nothing that was asked
+    before a stop is replayed, whenever its answer is read.
 
 ## Plan
 1. Tests first, red against the unchanged production code where they can build against it:
@@ -117,7 +124,25 @@ Bridge (`apps/bridge/src`, `packages/protocol`):
   (`camera_open_pending`). `status-publish-policy.ts`: `age_ms` and `run_ms` are volatile.
 - `meeting-capabilities.ts`: `camera_opens: true` on macOS. `packages/protocol`: `camera_opens`,
   `MeetingCameraOpenJobT`; `dist` rebuilt with `npm run build:protocol`.
-- The command handler is unchanged: it gets the final result or the error from the client as before.
+- The command handler gets the final result or the error from the client as before (round 1: unchanged;
+  round 2: it takes each camera command's place in the order asked for, see below).
+
+Review round 2 (bridge only; no native file, no protocol field, no payload changed):
+- `meeting-helper-client.ts`: `cameraCallInOrder`. A call may go past an open in flight (the helper settles
+  that order), never past a call that was asked before it and still waits for an open. Two orders that do not
+  hold each other up, since the helper keeps program and picture-in-picture apart: program
+  (`cameraProgramSelect`, `cameraStart`, `cameraSelect`, `cameraOpenSet`, `cameraStop`) and picture-in-picture
+  (`cameraPipSet`). With nothing waiting, every call goes to the helper at once, as in round 1. `cameraStop`
+  goes to the helper at once in every case; when calls of the program order wait, a second `camera.stop`
+  follows them and its answer is the call's answer.
+- `meeting-helper-manager.ts`: `nextCameraCallOrder()`; `noteCameraCall(method, options, asked?)` and
+  `noteCameraStopped(asked?)` keep the record as if the calls had answered in the order they were asked for
+  (a call drops only what was asked before it; it is not recorded when a stop, a call of its kind or a call
+  that makes it stale was asked after it). Without `asked` a call counts as asked now, which is the behaviour
+  before. `noteCameraCall` says whether it recorded.
+- `meeting-command-handler.ts`: every camera command takes its place before its call is handed to the client
+  and records with it. The program camera of a set's answer is recorded as the newest choice, as before, and
+  only when the set itself was recorded.
 
 Docs: `meeting-camera-lifecycle.md` (new section "Kamera-Oeffnen blockiert nichts"),
 `meeting-continuity-contract.md` (four new rows), `meeting-status-contract.md`, `relay-protocol.md`, ADR-0013
@@ -135,9 +160,39 @@ Not built, on purpose:
 - "A camera counts as open only after its first frame" for a cut to a standby without a frame (audit MAC-9).
 
 ## Review
-- Round: 1/3
-- Verdict: PASS for the Mac part as far as ctest and jest can show it; no device was opened.
+- Round: 2/3
+- Verdict: round 1 PASS by the implementer; the independent review returned two must-fix items on the bridge
+  side. Both are fixed in round 2 (below); ctest and jest pass; no device was opened.
 - Must-fix (open): none.
+- Must-fix of the independent review, fixed in round 2:
+  1. `meeting-helper-client.ts`: a cut or picture-in-picture change waited for the open of the camera it
+     names, and a later call went to the helper at once, so the older call arrived last and won (cut to the
+     opening camera B, cut back to A: B on air; picture-in-picture on B, then off: on; a start asked after a
+     waiting cut lost the program to it). Confirmed with tests against the unchanged code (9 red). Fixed:
+     calls that wait keep the order they were asked in (`cameraCallInOrder`, commit 3cd62b05).
+  2. `meeting-command-handler.ts` / `meeting-helper-manager.ts`: the replay record was written in the order
+     the commands answered; a start that answered after a cut made beside it dropped that cut, and a replay
+     after a helper crash put the started camera on air. Confirmed with tests through the handler, the real
+     client and the real record (red). Fixed: the record follows the order asked for (commit 51e7513d).
+     Found with it, same cause: a start (or set) whose answer the bridge reads after a stop that was asked
+     after it was recorded although every camera was stopped; a replay would have opened it. Fixed by the
+     same rule, with tests.
+- Decisions taken in round 2 (ADR-0013 addendum, "Die Reihenfolge, in der verlangt wurde"):
+  - Order kept, not "newest call drops the waiting one": the bridge would have had to invent an answer the
+    helper never gave for the dropped cut.
+  - The stop is sent at once and a second one follows the waiting calls, instead of the stop waiting in the
+    order: it would have waited as long as the open the other calls wait for.
+  - The record goes by the order asked for instead of a new field in the helper's start and select answers:
+    no native file and no shared control server code changes, and nothing depends on the helper's version.
+  - The program camera of a set's answer keeps counting as the newest choice (as of the answer). Taking it
+    as of the moment the set was asked for would have kept a cut to a camera the set then closed.
+- Changed in an existing test (round 2), `meeting-helper-client.test.ts`, "a cut or picture-in-picture to the
+  camera that is being opened waits for that open": the cut to another camera is now asked before the calls
+  that wait (asked after them it keeps its place behind them, which is finding 1), and the order of the three
+  calls sent after the open is asserted per kind (the two cuts in order, the picture-in-picture change) instead
+  of across kinds. No other existing assertion changed. In `meeting-command-handler.test.ts` the mock of the
+  manager passes method and options to the existing `mockNoteCameraCall` and the place in the order to a mock
+  of its own, so the existing assertions on the recorded calls stand as they were.
 - Found and fixed in the round:
   - A cut made while a camera opened was undone when the open finished (the start took the program, a set
     put it back on the camera that was on air when it began). Without the fix the cut that now answers at once
@@ -155,6 +210,15 @@ Not built, on purpose:
     starting standby with a stale count, a cut during a set's wait for its successor); tests added, and the
     mutations M4, M8 and M10 are caught by them.
 - Notes (non-blocking):
+  - Round 2: a cut to another open camera waits in one case, as it did before this package: when a cut to
+    the camera that is opening was asked before it. The same holds for picture-in-picture among
+    picture-in-picture changes.
+  - Round 2: with calls waiting, a start asked before a stop is sent between the two stops. The helper may
+    begin to open that camera before the second stop ends it; the end state is "no camera runs". Not seen
+    on a device.
+  - Round 2: the reviewer's other notes (thread safety of `closeSession` beside a job, the shared
+    `lastError`, the "same camera again" race, a job id after a helper restart, the 80 s worst case, the
+    relay lane, keying and rotation on the control thread) were context, not a work order, and are unchanged.
   - "The last choice wins" also holds for the auto-director: its cut during an open keeps the program, as it
     already ended a pending switch. With the auto-director on, a camera started by hand can therefore end as
     a standby.
@@ -238,6 +302,41 @@ machine (wall times match the test times).
 - [x] `npm run lint`: exit 0, no finding.
 - [x] `npm run test:release-contracts`: 143 passed, 0 failed.
 - [x] `npx tsc -p apps/bridge/tsconfig.build.json --noEmit`: exit 0 (not a project gate).
+- [x] Review round 2 (2026-12-14, same day; commits 3cd62b05, 51e7513d; no run crossed a sleep, wall times
+  match the test times). Only bridge TypeScript, tests and docs changed; no native file.
+  - Red before green: the new tests against the three production files of 8be625cd
+    (`meeting-helper-client.ts`, `meeting-helper-manager.ts`, `meeting-command-handler.ts` checked out from
+    it, restored afterwards; type diagnostics off for this run only, since the tests name a method the old
+    manager does not have): 28 failed, 372 passed of 400 in the 3 suites.
+    - Client, 9 red, each for the behaviour: the later cut, the picture-in-picture off, the later start,
+      select and set had resolved while the older call still waited; the calls reached the helper in the
+      wrong order; one stop instead of two.
+    - Handler with the real client and the real record, 8 red, each for the behaviour: the replay lacked
+      the cut (finding 2 as reported), contained the start after a stop, contained what was asked before a
+      stop that waited.
+    - Manager, 11 red with `nextCameraCallOrder is not a function`: these name the new method and cannot
+      fail for the behaviour on the old class. They are shown red by mutation instead (next point).
+    - Passed before and after (guards): a start that answers before the next cut; a set that closes the
+      camera a cut went to keeps the program of its answer; a stop beside an open that nothing waits for is
+      one call; after the waiting calls are sent, a cut goes past the next open again.
+  - Mutations of the new code, one at a time, each restored from a copy, the affected suites run for each:
+    21 of 21 caught. Client: opens outside the order; no second stop; one order for program and
+    picture-in-picture; the waiting entry never cleared; a call does not look at the calls that wait; no
+    stop at once. Handler: place taken after the answer (start, select, cut); stop, set, picture-in-picture
+    and auto-director recorded without their place; the set's program recorded as of the set; the set's
+    program recorded although the set was dropped. Record: no stop rule; no "made stale by a newer call";
+    drops newer calls; a stop drops newer calls; no "newer call of its kind"; the record ignores the place
+    altogether. Four of them survived the first draft of the tests (stop, set's program, auto-director,
+    picture-in-picture without their place); tests were added until each was caught, and one of them showed
+    that the set's program must stay "as of the answer" (decision above).
+  - `npx jest` on the three suites: 400 passed.
+  - `npm run test:jest`: 252 suites, 3567 tests passed, 23.5 s (round 1: 3534; 33 new tests).
+  - `npm run lint`: exit 0, no finding. `npx tsc -p apps/bridge/tsconfig.build.json --noEmit`: exit 0.
+  - `npm run test:meeting-helper-native`: 86 of 86 passed, 155.43 s (`control_server_test` 8.80 s,
+    `camera_set_controller_test` 13.38 s, `camera_open_jobs_test` 0.41 s, `camera_synthetic_test` 1.97 s,
+    `frame_pipeline_loop_test` 58.87 s, `meeting_recorder_writer_test` passed at the first run, 21.01 s).
+  - `npm run test:release-contracts`: 143 passed, 0 failed.
+  - `web-meeting-command-payloads.test.ts`: 83 passed, fixtures unchanged.
 - [ ] Device: not run. Nothing in this package was seen on a camera, on macOS or on Windows.
 - [ ] Windows build and ctest: not run (cannot be built on this machine).
 - [ ] Browser: not applicable to this repository; an older web app against this bridge was checked only

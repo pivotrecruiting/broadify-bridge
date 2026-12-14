@@ -255,6 +255,26 @@ Oeffnen (wie bisher, als alles in einer Schlange stand); auf jede andere Kamera 
 sofort hinaus. Beginnt ein Auftrag, publiziert die Bridge den Status
 (`camera_open_pending`). Die Bridge meldet `capabilities.meeting.camera_opens` (macOS).
 
+**Die Reihenfolge der Befehle bleibt** (`MeetingHelperClient.cameraCallInOrder`). Ein Befehl
+darf an einem laufenden Oeffnen vorbei: diese Reihenfolge regelt der Helper selbst (der
+letzte Schnitt gilt). Er darf nicht an einem Befehl vorbei, der vor ihm verlangt wurde und
+in der Bridge noch auf ein Oeffnen wartet, sonst kaeme der aeltere Befehl spaeter beim
+Helper an und gewaenne. Zwei Reihenfolgen, die einander nicht aufhalten, weil der Helper
+Programm und Bild-in-Bild getrennt fuehrt:
+
+| Reihenfolge | Befehle | Beispiel |
+| --- | --- | --- |
+| Programm | `camera.program_select`, `camera.start`, `camera.select`, `camera.open_set`, `camera.stop` | B oeffnet; Schnitt auf B (wartet), dann Schnitt auf A: A geht nach dem Schnitt auf B hinaus und bleibt auf Sendung. Ein Start oder Satz, der nach dem wartenden Schnitt verlangt wurde, geht ebenfalls erst danach hinaus |
+| Bild-in-Bild | `camera.pip_set` | B oeffnet; Bild-in-Bild auf B (wartet), dann Bild-in-Bild aus: aus geht danach hinaus, Bild-in-Bild bleibt aus |
+
+Wartet nichts, geht jeder Befehl sofort hinaus: ein Schnitt auf eine andere offene Kamera
+waehrend eines Oeffnens wartet also nur dann, wenn vor ihm ein Schnitt auf die oeffnende
+Kamera verlangt wurde. `meeting_camera_stop` geht immer sofort an den Helper und beendet
+das Oeffnen. Warten dabei noch Befehle der Programm-Reihenfolge, gehen sie danach hinaus
+(ein Schnitt auf die nicht mehr offene Kamera scheitert, ein Start wuerde wieder oeffnen);
+deshalb folgt ihnen ein zweites `camera.stop`, und dessen Antwort ist die Antwort des
+Befehls.
+
 **Grenzen.**
 - Ueber den Relay laufen alle `meeting_camera_*`-Befehle in der Bridge in einer Spur
   (`meeting.camera`, `relay-command-policy.ts`, `relay-client.ts`). Ein Schnitt aus der
@@ -491,6 +511,23 @@ Ein neuer Aufruf macht aeltere Programm-Entscheidungen ungueltig
 (`RESTORABLE_CAMERA_METHODS_CLEARED_BY`): `cameraStart` loescht `cameraSelect` und
 `cameraProgramSelect`; `cameraOpenSet` loescht zusaetzlich `cameraStart`; `cameraSelect` und
 `cameraProgramSelect` ersetzen einander; `camera.stop` loescht alles.
+
+Gemerkt wird in der Reihenfolge, in der die Befehle verlangt wurden, nicht in der, in der
+sie antworten (`nextCameraCallOrder`, seit Paket 3d). Ein Start antwortet erst, wenn seine
+Kamera offen ist; ein Schnitt, der waehrenddessen kam, hat dann laengst geantwortet, und
+der Helper hat ihn behalten (der letzte Schnitt gilt, die geoeffnete Kamera ist Standby).
+Jeder Kamera-Befehl nimmt deshalb seinen Platz, bevor sein Aufruf an den Helper-Client
+geht, und wird mit diesem Platz gemerkt: er loescht nur, was vor ihm verlangt wurde, und
+wird selbst nicht gemerkt, wenn ein Stopp, ein Befehl derselben Art oder ein Befehl, der ihn
+ungueltig macht, nach ihm verlangt und schon gemerkt wurde. Beispiel: A und C offen, A auf
+Sendung; Start von B, waehrenddessen Schnitt auf C. Gemerkt sind Satz, Start B und Schnitt
+C; das Wiedereinspielen oeffnet B und endet auf C. Ein Start, dessen Antwort die Bridge
+erst nach einem spaeter verlangten Stopp liest, wird nicht gemerkt. Die Programmkamera aus
+der Antwort eines Satzes (naechster Absatz) gilt dagegen als neueste Wahl, mit dem Stand der
+Antwort: der Helper liest sie, wenn der Satz steht, also nach jedem Schnitt, der ihn neben
+dem Satz erreicht hat (ein Schnitt auf eine Kamera des Satzes wartet in der Bridge, bis der
+Satz geantwortet hat; ein Schnitt auf eine Kamera, die der Satz schliesst, ist mit dem Satz
+ueberholt). Wurde der Satz selbst nicht gemerkt (Stopp danach), wird sie es auch nicht.
 
 Seit Paket 3b nennt der gemerkte Aufruf das Geraet (`meeting-camera-keys.ts`): kam ein
 Befehl nur mit Index (aeltere Web-App, Stream-Deck-Taste), merkt sich die Bridge ihn mit dem

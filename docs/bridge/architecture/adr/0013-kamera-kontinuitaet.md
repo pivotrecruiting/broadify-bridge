@@ -226,6 +226,24 @@ antwortet der Web-App weiter am Ende, mit denselben Ergebnissen, Fehlern und Zei
 - "Eine Kamera gilt erst nach ihrem ersten Bild als offen" (Schnitt auf eine Kamera ohne
   Bild, Audit MAC-9) ist nicht Teil dieses Schritts.
 
+**Die Reihenfolge, in der verlangt wurde, gilt auch in der Bridge** (Review Runde 2).
+Vor diesem Paket hielt die eine Warteschlange der Bridge die Reihenfolge; seit ein Oeffnen
+daneben laeuft, muss sie an zwei Stellen ausdruecklich gehalten werden.
+- Senden: ein Befehl darf an einem laufenden Oeffnen vorbei, nie an einem Befehl, der vor
+  ihm verlangt wurde und noch auf ein Oeffnen wartet (`cameraCallInOrder`). Programm
+  (Schnitt, Start, Wahl, Satz, Stopp) und Bild-in-Bild haben je eine eigene Reihenfolge und
+  halten einander nicht auf. Verworfen: den wartenden Schnitt fallen lassen, sobald eine
+  neuere Wahl kommt. Die Bridge muesste ihm dann eine Antwort erfinden, die der Helper nie
+  gegeben hat.
+- Stopp: geht sofort hinaus, wie seit diesem Paket; warten Befehle, die vor ihm verlangt
+  wurden, folgt ihnen ein zweiter Stopp. Verworfen: den Stopp hinter die wartenden Befehle
+  stellen. Er haette dann so lange gewartet wie das Oeffnen, auf das sie warten.
+- Merken fuer das Wiedereinspielen nach einem Helper-Absturz: nach dem Platz in der
+  Reihenfolge, in der verlangt wurde (`nextCameraCallOrder`), nicht nach der Reihenfolge
+  der Antworten. Verworfen: die Antwort von Start und Wahl um die Programmkamera erweitern.
+  Das haette den Helper und den gemeinsamen Steuerserver geaendert und einen aelteren Helper
+  nicht abgedeckt; die Reihenfolge kennt die Bridge selbst.
+
 **Grenze des Nachweises.** ctest zeigt es mit einer Test-Kamera, die Sekunden zum Oeffnen
 braucht, am Steuerserver ueber seinen Socket, an der Klasse und an der Test-Kamera; jest
 zeigt die Bridge-Seite gegen einen nachgestellten Helper. Kein Geraet wurde geoeffnet: wie
