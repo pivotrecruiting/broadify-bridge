@@ -243,6 +243,18 @@ daneben laeuft, muss sie an zwei Stellen ausdruecklich gehalten werden.
   der Antworten. Verworfen: die Antwort von Start und Wahl um die Programmkamera erweitern.
   Das haette den Helper und den gemeinsamen Steuerserver geaendert und einen aelteren Helper
   nicht abgedeckt; die Reihenfolge kennt die Bridge selbst.
+- Die Programmkamera aus der Antwort eines Kamerasatzes (Review Runde 3): gemerkt mit dem
+  Platz ihres Satzes oder, wenn neben dem Satz geschnitten wurde, mit dem Platz dieses
+  Schnitts, den sie ersetzt. Sie ist der Stand des Moments, in dem der Satz stand. Was nach
+  dem Satz antwortet und einen spaeteren Platz hat (ein Schnitt, der in der Bridge auf den
+  Satz gewartet hat, ein Start oder eine Wahl als naechster Auftrag), ist die neuere Wahl;
+  ein Start, der vor dem Schnitt neben dem Satz verlangt wurde, loescht sie nicht, weil er
+  im Helper Standby bleibt. Verworfen: ein neuer Platz zum Zeitpunkt der Antwort (Runde 2).
+  Der Schnitt, der auf den Satz gewartet hat, hatte dann den aelteren Platz und wurde nicht
+  gemerkt; nach einem Helper-Absturz kam die falsche Kamera auf Sendung. Verworfen: immer
+  der Platz des Satzes. Ein Schnitt auf eine Kamera, die der Satz geschlossen hat, waere die
+  gemerkte Wahl geblieben, oder ein Start, der Standby blieb, haette die Programmkamera
+  geloescht.
 
 **Grenze des Nachweises.** ctest zeigt es mit einer Test-Kamera, die Sekunden zum Oeffnen
 braucht, am Steuerserver ueber seinen Socket, an der Klasse und an der Test-Kamera; jest

@@ -522,12 +522,39 @@ wird selbst nicht gemerkt, wenn ein Stopp, ein Befehl derselben Art oder ein Bef
 ungueltig macht, nach ihm verlangt und schon gemerkt wurde. Beispiel: A und C offen, A auf
 Sendung; Start von B, waehrenddessen Schnitt auf C. Gemerkt sind Satz, Start B und Schnitt
 C; das Wiedereinspielen oeffnet B und endet auf C. Ein Start, dessen Antwort die Bridge
-erst nach einem spaeter verlangten Stopp liest, wird nicht gemerkt. Die Programmkamera aus
-der Antwort eines Satzes (naechster Absatz) gilt dagegen als neueste Wahl, mit dem Stand der
-Antwort: der Helper liest sie, wenn der Satz steht, also nach jedem Schnitt, der ihn neben
-dem Satz erreicht hat (ein Schnitt auf eine Kamera des Satzes wartet in der Bridge, bis der
-Satz geantwortet hat; ein Schnitt auf eine Kamera, die der Satz schliesst, ist mit dem Satz
-ueberholt). Wurde der Satz selbst nicht gemerkt (Stopp danach), wird sie es auch nicht.
+erst nach einem spaeter verlangten Stopp liest, wird nicht gemerkt.
+
+Die Programmkamera aus der Antwort eines Satzes (`program_stable_key`, siehe unten) ist die
+Kamera, die auf Sendung war, als der Satz stand: der Helper liest sie in diesem Moment, also
+nach jedem Schnitt, der ihn neben dem Satz erreicht hat. Sie wird nicht mit einem neuen Platz
+gemerkt (`noteCameraSetProgram`): sie bekommt den Platz ihres Satzes, oder, wenn neben dem
+Satz geschnitten wurde, den Platz dieses Schnitts, den sie ersetzt.
+
+| Befehl, waehrend der Satz oeffnet | Was der Helper tut | Was gemerkt ist |
+| --- | --- | --- |
+| Schnitt auf eine offene Kamera, die nicht im Satz ist | schneidet sofort; der Satz schliesst diese Kamera danach | der Schnitt hat vor dem Satz geantwortet: die Programmkamera des Satzes ersetzt ihn und uebernimmt seinen Platz |
+| Schnitt auf eine Kamera des Satzes | bekommt ihn erst, wenn der Satz steht (er wartet in der Bridge), und schneidet dann | der Schnitt antwortet nach dem Satz und ersetzt dessen Programmkamera |
+| Start oder Wahl einer weiteren Kamera | fuehrt ihn als naechsten Auftrag nach dem Satz aus; ein Start nimmt das Programm nur, wenn seit seiner Anfrage nicht geschnitten wurde | Start oder Wahl antworten nach dem Satz. Wurde nach ihrer Anfrage nicht geschnitten, loeschen sie die Programmkamera des Satzes (sie hat den aelteren Platz). Wurde danach neben dem Satz geschnitten, hat die Programmkamera den Platz dieses Schnitts und bleibt: die gestartete Kamera ist Standby |
+
+Beispiele, A auf Sendung, der Satz [A, C] oeffnet:
+- Schnitt auf C waehrenddessen. Der Satz steht mit A, dann schneidet der Helper auf C.
+  Gemerkt sind der Satz und der Schnitt auf C; das Wiedereinspielen endet auf C.
+- Start von D waehrenddessen. Der Satz steht mit A, dann oeffnet D und geht auf Sendung.
+  Gemerkt sind der Satz und der Start von D; das Wiedereinspielen endet auf D.
+- Start von B, danach Schnitt auf die offene Kamera D, die nicht im Satz ist. Der Satz
+  schliesst D und steht mit A; B oeffnet als Standby, weil nach seiner Anfrage geschnitten
+  wurde. Gemerkt sind der Satz, der Start von B und A als Programmkamera; das
+  Wiedereinspielen oeffnet B und endet auf A.
+
+Nicht gemerkt wird die Programmkamera, wenn ihr Satz nicht (mehr) der gemerkte ist (ein
+Stopp oder ein neuerer Satz wurde nach ihm verlangt) oder wenn ein Start oder eine Wahl mit
+einem spaeteren Platz schon gemerkt ist (zwei Auftraege, zwei Statusabfragen: die Antwort
+des zweiten kann vor der des Satzes gelesen werden).
+
+Offen bleibt ein Fenster von hoechstens einer Statusabfrage (250 ms): ein Schnitt, der den
+Helper erreicht, nachdem der Satz stand und bevor die Bridge das gelesen hat, antwortet vor
+dem Satz und wird von dessen Programmkamera ersetzt, obwohl er der neuere ist. Die Antwort
+des Satzes sagt nicht, wie viele Schnitte der Helper bis dahin gesehen hat.
 
 Seit Paket 3b nennt der gemerkte Aufruf das Geraet (`meeting-camera-keys.ts`): kam ein
 Befehl nur mit Index (aeltere Web-App, Stream-Deck-Taste), merkt sich die Bridge ihn mit dem

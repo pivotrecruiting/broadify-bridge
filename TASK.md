@@ -74,6 +74,11 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
 14. (Review round 2) The record for the replay after a helper restart follows the order the commands were
     asked for: a start that ends as a standby beside a cut does not drop that cut; nothing that was asked
     before a stop is replayed, whenever its answer is read.
+15. (Review round 3) The program camera a set answers with does not outrank what the helper ran after the
+    set: a cut to a camera of the set that waited in the client for the set, and a start or select asked
+    while the set opened, are the program of the replay. It still replaces a cut that was answered before
+    the set (the set closed that cut's camera, or its answer includes the cut), and a start that was asked
+    before such a cut (a standby in the helper) does not drop it.
 
 ## Plan
 1. Tests first, red against the unchanged production code where they can build against it:
@@ -141,8 +146,21 @@ Review round 2 (bridge only; no native file, no protocol field, no payload chang
   that makes it stale was asked after it). Without `asked` a call counts as asked now, which is the behaviour
   before. `noteCameraCall` says whether it recorded.
 - `meeting-command-handler.ts`: every camera command takes its place before its call is handed to the client
-  and records with it. The program camera of a set's answer is recorded as the newest choice, as before, and
-  only when the set itself was recorded.
+  and records with it. The program camera of a set's answer was recorded as the newest choice (a new place
+  at the answer); round 3 replaces that.
+
+Review round 3 (bridge only: two production files; no native file, no client change, no protocol field, no
+payload changed):
+- `meeting-helper-manager.ts`: `noteCameraSetProgram(options, setAsked)`. The program camera a set answers
+  with is recorded with the place of its set, or, when a cut is recorded already, with the place of that
+  cut, which it replaces (the cut was answered before the set, so the helper made it before the set stood;
+  the answered camera is the program as of that cut and the set). From there the existing rules of
+  `noteCameraCall` apply: a call with a later place that answers after the set replaces or drops it; it is
+  not recorded when a start or select with a later place is recorded already. It is not recorded either
+  when its set is not the recorded one (a stop or a newer set was asked after it).
+- `meeting-command-handler.ts`, `meeting_camera_open_set`: the answered program camera goes to
+  `noteCameraSetProgram` with the set's place instead of `noteCameraCall` without a place. The check "only
+  when the set itself was recorded" moved into the record (one rule in one place).
 
 Docs: `meeting-camera-lifecycle.md` (new section "Kamera-Oeffnen blockiert nichts"),
 `meeting-continuity-contract.md` (four new rows), `meeting-status-contract.md`, `relay-protocol.md`, ADR-0013
@@ -160,10 +178,45 @@ Not built, on purpose:
 - "A camera counts as open only after its first frame" for a cut to a standby without a frame (audit MAC-9).
 
 ## Review
-- Round: 2/3
+- Round: 3/3
 - Verdict: round 1 PASS by the implementer; the independent review returned two must-fix items on the bridge
-  side. Both are fixed in round 2 (below); ctest and jest pass; no device was opened.
+  side, fixed in round 2; the review of round 2 returned one must-fix item, a regression of round 2 in the
+  replay record, fixed in round 3 (below); ctest and jest pass; no device was opened. This was the last
+  round of the loop: a further must-fix goes to the human, not into a round 4.
 - Must-fix (open): none.
+- Must-fix of the independent review, fixed in round 3:
+  1. `meeting-command-handler.ts` (`meeting_camera_open_set`) with `meeting-helper-manager.ts`
+     (`noteCameraCall`): round 2 recorded the program camera of a set's answer as a call asked now. That
+     place outranked every command that was asked while the set opened and that the helper runs after the
+     set. A cut to a camera of the set (it waits in the client until the set stands) and a select were
+     refused from the record; a start could not drop the set's camera. The replay ended on the camera that
+     was on air when the set stood. Confirmed with tests through the real handler, the real client and the
+     real record against the unchanged code (5 red for the behaviour; the reviewer's two scenarios and
+     three more: a select, a cut beside the set followed by a cut that waited, a helper that answers the
+     set at the end). Fixed: the program camera takes the place of its set (`noteCameraSetProgram`, commit
+     c2cca8bd).
+- Found and fixed in round 3, same record, same cause:
+  - The first fix (c2cca8bd) gave the set's program camera the place of its set also when it replaced a
+    cut made beside the set. The helper counts that cut as a program choice: a start that was asked before
+    it opens its camera as a standby and the set's camera stays on air, while the record let that start
+    drop the set's camera (round 2 had this case right, round 1 had it wrong). Found by walking the
+    helper's rule (`programChoices` in `camera_set_controller.cpp`) through the new record before the
+    gates; test red against c2cca8bd, then fixed: the program camera takes the place of the cut it
+    replaces (commit f21f8d24).
+- Decision taken in round 3 (ADR-0013 addendum): the set's program camera is recorded with the place of
+  its set, or with the place of the cut made beside the set that it replaces. Rejected: a new place at the
+  answer (round 2, the finding). Rejected: always the set's place: a cut to a camera the set closed would
+  have stayed the recorded choice (the reason round 2 chose "as of the answer"; the test for it stands and
+  catches that mutation), or, with the cut replaced, a start that stayed a standby would have dropped the
+  set's camera.
+- Changed in existing tests (round 3):
+  - `meeting-helper-manager.test.ts`, "a set that answers after a cut made beside it does not drop that
+    cut; the program of its answer does": the last step called `noteCameraCall("cameraProgramSelect", ...)`
+    without a place to stand in for the handler; it calls `noteCameraSetProgram(..., set)` now, which is
+    what the handler does. The expected record is unchanged.
+  - `meeting-command-handler.test.ts`: the mock of the manager got `noteCameraSetProgram`; it passes the
+    program camera to the existing `mockNoteCameraCall` as `("cameraProgramSelect", options)`, so the
+    existing assertions on the recorded calls stand as they were. No existing assertion changed.
 - Must-fix of the independent review, fixed in round 2:
   1. `meeting-helper-client.ts`: a cut or picture-in-picture change waited for the open of the camera it
      names, and a later call went to the helper at once, so the older call arrived last and won (cut to the
@@ -210,6 +263,18 @@ Not built, on purpose:
     starting standby with a stale count, a cut during a set's wait for its successor); tests added, and the
     mutations M4, M8 and M10 are caught by them.
 - Notes (non-blocking):
+  - Round 3, open and present since round 1 (the reviewer's note, no work order): a cut that reaches the
+    helper after the set stood and before the bridge has read the job's status (at most one status read,
+    250 ms) is answered before the set and is replaced in the record by the set's program camera, although
+    it is the newer choice. The set's answer does not say how many cuts the helper had seen when it stood;
+    closing this needs a field in the helper's answer (native change), see the handoff.
+  - Round 3: the rule rests on the order of the answers for one pair only (a cut and the set it was made
+    beside). The bridge's RPC queue is serial, so a cut's answer is read before the status read that
+    reports the set, and a cut that waited for the set is sent only after that read.
+  - Round 3: the reviewer's other notes (a cut to an open camera that a set in flight names waits for the
+    whole set; the relay lane `meeting.camera`; the double stop that can report a failure although the
+    cameras stopped; the round 1 notes on the native side; Windows unverified) were context, not a work
+    order, and are unchanged.
   - Round 2: a cut to another open camera waits in one case, as it did before this package: when a cut to
     the camera that is opening was asked before it. The same holds for picture-in-picture among
     picture-in-picture changes.
@@ -242,6 +307,11 @@ Not built, on purpose:
     camera start. Splitting the lane (cuts and picture-in-picture in their own lane) is small in the bridge;
     the helper client already keeps a cut to the camera that is opening behind that open. It changes the
     command policy that relay and web app mirror by hand, so it was left for stage 8 or an explicit go.
+  - Decision (round 3): the 250 ms window in which a cut made right after a set stood loses to the set's
+    program camera in the replay record. Closing it means the helper's set answer (and the job's status)
+    names how many program choices the helper had seen when the set stood, and its cut answer names the
+    count of the cut; the bridge then orders the two without looking at the order of the answers. That is
+    a native change in shared control server code, so it was not made in a review round.
   - Windows: `camera_source.h`, `camera_set_controller.{h,cpp}`, `camera_synthetic.{h,cpp}`,
     `camera_open_jobs.{h,cpp}` (new), `state/meeting_state.h`, `control/control_server.cpp`,
     `CMakeLists.txt` and the four tests are compiled there for the first time by the Windows CI. The test
@@ -335,6 +405,44 @@ machine (wall times match the test times).
   - `npm run test:meeting-helper-native`: 86 of 86 passed, 155.43 s (`control_server_test` 8.80 s,
     `camera_set_controller_test` 13.38 s, `camera_open_jobs_test` 0.41 s, `camera_synthetic_test` 1.97 s,
     `frame_pipeline_loop_test` 58.87 s, `meeting_recorder_writer_test` passed at the first run, 21.01 s).
+  - `npm run test:release-contracts`: 143 passed, 0 failed.
+  - `web-meeting-command-payloads.test.ts`: 83 passed, fixtures unchanged.
+- [x] Review round 3 (2026-12-14, same day; commits c2cca8bd, f21f8d24; no run crossed a sleep, wall times
+  match the test times). Only bridge TypeScript (two production files), tests and docs changed; no native
+  file, no client file.
+  - Red before green, against the two production files of b1f1dc30 (`meeting-helper-manager.ts`,
+    `meeting-command-handler.ts` written from that commit, restored afterwards; type diagnostics off for
+    this run only, since the tests name a method the old manager does not have): 19 failed, 400 passed of
+    419 in the 3 suites (manager, handler, client).
+    - Handler with the real client and the real record, 6 red for the behaviour: a cut to a camera of the
+      set asked while the set opens (expected cam-c, recorded cam-a: the reviewer's scenario 1); a start
+      asked while the set opens (extra `cameraProgramSelect` cam-a: scenario 2); a select asked while the
+      set opens (dropped, cam-a recorded instead); a cut beside the set followed by a cut that waited
+      (cam-a instead of cam-c); a helper that answers the set at the end with a cut that waited (cam-a
+      instead of cam-c); a start asked after a cut beside the set (extra `cameraProgramSelect` cam-a).
+    - Handler, 1 red that names the new method (the set's program camera is passed with the place of its
+      set): shown red by mutation as well (M7, M9).
+    - Manager, 12 red with `noteCameraSetProgram is not a function`: they name the new method and cannot
+      fail for the behaviour on the old class; shown red by mutation (next point).
+    - Passed before and after (guards): a set that closes the camera a cut beside it went to keeps the
+      program of its answer; a set whose answer is read after a stop records nothing; a start asked
+      before a cut beside the set ends as a standby and the set's camera stays the program (this one was
+      red against the first fix c2cca8bd, 3 failed of 375 in the two suites, and is green since
+      f21f8d24).
+  - Mutations of the new code, one at a time, each restored from a copy, the manager and handler suites
+    run for each: 9 of 9 caught. Record: the set's program takes a new place; takes the place of its set
+    also beside a recorded cut; replaces the recorded cut but with the place of the set; recorded although
+    its set is not the recorded one; recorded when any set is recorded; recorded past a start or select
+    with a later place. Handler: the set's program as a call asked now (round 2); not recorded; passed
+    with a new place instead of the set's.
+  - `npx jest` on the three suites: 419 passed (round 2: 400; 19 new tests: 8 in the handler suite, 11 in
+    the manager suite).
+  - `npm run test:jest`: 252 suites, 3586 tests passed, 23.9 s (round 2: 3567).
+  - `npm run lint`: exit 0, no finding. `npx tsc -p apps/bridge/tsconfig.build.json --noEmit`: exit 0.
+  - `npm run test:meeting-helper-native` at f21f8d24: 86 of 86 passed, 155.43 s (`control_server_test`
+    8.83 s, `camera_set_controller_test` 13.41 s, `camera_open_jobs_test` 0.41 s, `camera_synthetic_test`
+    1.96 s, `frame_pipeline_loop_test` 58.78 s, `meeting_recorder_writer_test` passed at the first run,
+    20.96 s). A run at c2cca8bd before it: 86 of 86 passed, 156.39 s.
   - `npm run test:release-contracts`: 143 passed, 0 failed.
   - `web-meeting-command-payloads.test.ts`: 83 passed, fixtures unchanged.
 - [ ] Device: not run. Nothing in this package was seen on a camera, on macOS or on Windows.
