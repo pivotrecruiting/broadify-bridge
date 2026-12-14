@@ -27,7 +27,7 @@ steady_clock::duration frameInterval(uint32_t fps) {
       std::chrono::nanoseconds(1'000'000'000ll / (fps == 0u ? 30 : fps)));
 }
 
-// The macOS backend's event of a camera session (camera_avfoundation.mm).
+// The macOS backend's event of a camera session (camera_set_controller.cpp).
 void emitCameraSessionEvent(const char *type, int cameraIndex, const std::string &reason) {
   std::ostringstream event;
   event << "{\"type\":\"" << type << "\",\"camera_index\":" << cameraIndex;
@@ -516,10 +516,11 @@ SyntheticCameraSource::TimePoint SyntheticCameraSource::now() const {
   return clock_();
 }
 
-// The macOS startSet (camera_avfoundation.mm) without devices: streams whose
-// size or device changed are closed first, the missing ones are opened (one
-// wait for the slowest), the ones no longer requested are closed in every
-// case, and the call succeeds when any requested camera is open.
+// The macOS startSet (CameraSetController::openCameraSet) without devices:
+// streams whose size or device changed are closed first, the missing ones
+// are opened (one wait for the slowest), the ones no longer requested are
+// closed in every case, and the call succeeds when any requested camera is
+// open.
 bool SyntheticCameraSource::applySet(const std::vector<int> &cameraIndices, uint32_t width,
                                      uint32_t height, uint32_t fps) {
   CameraSetPlan plan;

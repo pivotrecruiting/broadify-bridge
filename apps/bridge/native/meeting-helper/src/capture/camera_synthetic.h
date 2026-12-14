@@ -73,7 +73,9 @@ struct SyntheticCameraCounters {
 
 // Scriptable CameraSource without devices: the test camera of ctest and of
 // the helper's --synthetic-cameras mode. It follows the macOS backend's rules
-// (camera_avfoundation.mm) through the same pure planners: sessions keyed by
+// (the shared camera set logic, camera_set_controller.cpp; a replica of it,
+// which camera_set_controller_test holds against the real class with the
+// same calls) through the same pure planners: sessions keyed by
 // the camera index they were opened under, the additive set
 // (planCameraSet/resolveProgramIndexAfterSet), the warm program switch
 // (decideWarmStart), reopen() as a set at the new size, and a failed set

@@ -12,6 +12,10 @@ session backend scripted with the test camera's devices. The Windows backend sta
 
 Local commits only; nothing is pushed; no bridge, helper or app is started; no device is opened.
 
+The package was built in two sittings. The first one (2026-12-13) was interrupted after its two commits; the
+second one (2026-12-14) treated them as unreviewed work, compared the moved code with the old backend, ran every
+gate again and recorded only its own results below.
+
 ## Context
 - Customer / project: broadify bridge (public repo)
 - Worktree / branch: worktree `continuity`, `feature/camera-shared-set-logic`
@@ -81,50 +85,84 @@ Local commits only; nothing is pushed; no bridge, helper or app is started; no d
 - `camera_source.h`: protected `sessionLedger()` so the class counts in the same ledger. Additive.
 - `tests/camera_set_controller_test.cpp` and its CMake entry (built on every platform, like the other pure
   tests; timeout 120 s). The controller source is linked into the helper on macOS only.
-- Nothing moved out of `control_server.cpp`: it decides through `CameraSource` and already runs in ctest.
-- Not moved: the test camera (`camera_synthetic.*`, untouched) and the Windows backend.
+- `camera_synthetic.{h,cpp}`: three comments now name the class as the place of the rules the test camera
+  replicates. Comments only; no code of the test camera changed.
+- Nothing moved out of `control_server.cpp`: it holds no set plan, no warm-switch decision and no job list; it
+  decides through `CameraSource` and already runs in ctest (`control_server_test`).
+- Not moved: the test camera (a clock-driven replica; see ADR-0013, addendum) and the Windows backend.
 
 ## Review
-- Round: 1/3
-- Verdict: PASS for the Mac refactor as far as ctest can show it; device behaviour unseen.
+- Round: 2/3
+- Verdict: PASS for the Mac refactor as far as ctest and a comparison of the code can show it; device behaviour
+  unseen.
 - Must-fix (open): none.
+- Round 2 (second sitting), how the move was checked: every function of the class was compared with the
+  function of the same name in `camera_avfoundation.mm` on `origin/dev`, token by token with comments and
+  whitespace removed. 44 functions are identical (two of them under a new name: the device connect and
+  disconnect handlers). 8 differ only where the device work was cut out (`@autoreleasepool`,
+  `ensureAuthorization` to `backend_.ensureAccess`, the device loop of the enumeration, a lookup helper, the
+  two test waits). `openStream`, `startStreams`, `closeStream`, `setAudioLevelsEnabled` and the frame and
+  audio paths are split between class and backend and were read side by side; the device halves in the new
+  `camera_avfoundation.mm` are the old statements in the old order.
 - Notes (non-blocking):
   - Three places differ from the old code in ways no reader of the state can observe; each was checked by
     reading: the program camera is marked `active` once after the enumeration instead of per device; the
     start-timeout check reads the start through the stream list of the running start call (`starting_`), so a
-    session closed during its start is treated as before; autorelease pools sit around each backend call (the
-    control calls keep their outer pool).
+    session closed during its start is treated as before, and the late start of a session that was closed after
+    the start call gave up is no longer written to its (unreachable) record; autorelease pools sit around each
+    backend call (the control calls keep their outer pool), so a session object the reopen worker lets go of is
+    released outside a pool.
+  - The scenario tests (`control_server_test`, `frame_pipeline_loop_test`, `camera_synthetic_test`) still run
+    on the test camera, a replica of the class, not on the class. Their open/close counts are unchanged because
+    the test camera's code is unchanged. What ties the replica to the class is `testSameAsTestCamera` (18 call
+    steps, result, set, program camera, errors, session counts). A change of a rule in the class (packages 3a,
+    3b, 3d) has to change the replica too, and that test fails when it does not.
   - The new test waits in real time (about 8.5 s). Its fixed pauses of 700 ms prove that no reopen attempt
     follows; one check depends on a control call starting within the 500 ms backoff of a job.
-  - The first version of the test raced an event emitted by another thread (1 failure in 6 runs); fixed by
-    waiting for such events; then 20 of 20 runs passed.
+  - The first version of the test raced an event emitted by another thread; fixed in the first sitting by
+    waiting for such events. Second sitting: 12 of 12 runs in a row passed, part of them beside the jest run.
 - Handoff to human (if any):
   - The new test is compiled on Windows for the first time by the Windows CI or `dist:win`; it was never
-    compiled with MSVC. If it breaks or flakes there, gate it with `if(NOT WIN32)` until Windows package 1.
-  - Device session on the Mac: every camera path now runs through the class. See "unverified".
+    compiled with MSVC. It was read for compiler extensions (none found). If it breaks or flakes there, gate it
+    with `if(NOT WIN32)` until Windows package 1.
+  - Device session on the Mac: every camera path now runs through the class. See "unverified" in the report.
 
 ## Verification
-- [x] Red before green: with the test and its CMake entry but without the class, the build cannot be generated
-  ("No SOURCES given to target: camera_set_controller_test", the source of the class is missing). With the
-  class: passed.
-- [x] The test can fail for the right reason (mutations of `camera_set_controller.cpp`, each reverted):
+All results below are from the second sitting (2026-12-14), on the branch as committed.
+- [x] Red before green: with the test and its CMake entry, the production files as on `origin/dev`
+  (`camera_avfoundation.mm`, `camera_source.h`) and without the class, the test target does not build:
+  `fatal error: 'capture/camera_set_controller.h' file not found` (build exit 2). The class does not exist
+  there; the old backend offers no seam the test could drive. With the class: passed.
+- [x] The test can fail for the right reason (mutations of `camera_set_controller.cpp`, one at a time, each
+  reverted; the test target rebuilt for each):
   - a set no longer ends the job of a device it commits: fails at "a set that opens the device ends its job"
-    (`pendingCameraOpens().empty()`);
-  - a reopened standby takes the program: fails at "a reopened standby does not take the program";
-  - the awaited frame no longer moves the program: fails at the first warm switch (`start(1)` answers false);
-  - a set reopens the cameras it should keep: fails at "keep" (`opens("a") == 1 && closes("a") == 0`);
-  - a failed warm-switch open stops what runs: fails at "the program stays on the running camera".
-- [x] `npm run test:meeting-helper-native`: 85 of 85 passed, 133.91 s (base before the change: 84 of 84,
-  126.03 s; the new one is `camera_set_controller_test`, 8.47 s). `control_server_test`,
-  `frame_pipeline_loop_test` (55.36 s), `camera_synthetic_test` unchanged and green; no existing test was
-  edited. `meeting_recorder_writer_test` passed in this run.
-  Two earlier runs are void: the Mac slept with its lid closed during them, and the tests that spanned a sleep
-  were killed by their wall-clock timeout (`frame_pipeline_loop_test`, `program_stream_nv12_loopback_test`,
-  about 910 s each); in the first of them `meeting_recorder_writer_test` also failed (the known flaky one).
-- [x] `npm run lint`: clean.
-- [x] `npm run test:jest`: 250 suites, 3471 tests passed.
-- [x] `npm run test:release-contracts`: 143 passed (the helper's CMakeLists changed).
+    (`pendingCameraOpens().empty()`, line 829);
+  - a reopened standby takes the program: fails at "a reopened standby does not take the program" (line 731);
+  - the awaited frame no longer moves the program: fails at the first warm switch (`start(1)` answers false,
+    line 600);
+  - a set sees every open camera at another size: fails at "keep" (`opens("a") == 1 && closes("a") == 0`,
+    line 462);
+  - a failed warm-switch open stops what runs: fails at "the program stays on the running camera"
+    (`isRunning()`, line 560);
+  - a failed open in a set closes the running cameras: fails at the set with a running and a failing camera
+    (line 549);
+  - a reopened session is committed without its first frame: fails at "no frame within the attempt's wait"
+    (line 743);
+  - a set no longer closes the cameras it drops: fails at "remove" (`closes("a") == 1`, line 485).
+  The first pass of this list gave two wrong lines: the Mac's `make` compares timestamps by the second, so a
+  mutation written in the same second as the last build ran the binary of the mutation before it. Those two
+  were run again with fresh timestamps (lines 560 and 549 above), and the clean test was rebuilt and passed.
+- [x] `npm run test:meeting-helper-native`, after a full rebuild of everything that includes
+  `camera_source.h`: 85 of 85 passed, 142.45 s. `camera_set_controller_test` 8.80 s, `control_server_test`
+  0.36 s, `frame_pipeline_loop_test` 55.64 s, `camera_synthetic_test` 0.44 s, `meeting_recorder_writer_test`
+  20.70 s (passed, no second run needed). A run before the comment edits: 85 of 85, 135.74 s. The Mac did not
+  sleep during either run. No existing test file was edited (`git diff origin/dev --stat -- '*test*'` lists
+  only the new test).
+- [x] `npm run lint`: clean (exit 0, no finding).
+- [x] `npm run test:jest`: 250 suites, 3471 tests passed, 24.3 s. No TypeScript changed, so there is no
+  targeted suite.
+- [x] `npm run test:release-contracts`: 143 passed, 0 failed (the helper's CMakeLists changed).
 - [ ] Browser-verified: not UI-affecting.
 - [ ] On a device: nothing. No bridge, helper or camera was started.
-- [ ] Windows: nothing compiled or run. `camera_source.h` (one added accessor) and the new test target are
-  the only things a Windows build sees.
+- [ ] Windows: nothing compiled or run. `camera_source.h` (one added accessor) and the new test target
+  (`camera_set_controller_test` with `camera_set_controller.cpp`) are the only things a Windows build sees.
