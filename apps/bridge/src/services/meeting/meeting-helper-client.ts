@@ -75,6 +75,16 @@ type PendingCameraOpenT = {
   settled: Promise<void>;
 };
 
+/**
+ * The two orders a camera call keeps its place in while calls wait for an
+ * open (cameraCallInOrder). `program`: the calls that say which camera is on
+ * air or which cameras are open (cut, start, select, set, stop). `pip`: the
+ * picture-in-picture camera. The helper keeps the two apart (a cut does not
+ * touch the picture-in-picture camera and the reverse), so neither waits for
+ * the other.
+ */
+type CameraCallOrderT = "program" | "pip";
+
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -120,6 +130,13 @@ function sameNamedCamera(a: NamedCameraT, b: NamedCameraT): boolean {
 export class MeetingHelperClient extends LineRpcClient {
   /** The opens of this client that have not settled (cameraOpenPending). */
   private readonly pendingCameraOpens = new Set<PendingCameraOpenT>();
+
+  /**
+   * Per order, the last call that still waits to be sent (cameraCallInOrder):
+   * resolves once that call was handed to the RPC queue. No entry: nothing
+   * waits in that order.
+   */
+  private readonly waitingCameraCalls = new Map<CameraCallOrderT, Promise<void>>();
 
   /**
    * Called when the helper took a camera open as a job: the status now lists
@@ -211,7 +228,12 @@ export class MeetingHelperClient extends LineRpcClient {
     method: CameraOpenMethodT,
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    const result = this.awaitCameraOpen(method, options);
+    // Behind a call that waits for an open (a cut to the camera that is
+    // opening): sent before it, the helper would take this call for the older
+    // of the two and let that cut win.
+    const result = this.cameraCallInOrder("program", null, () =>
+      this.awaitCameraOpen(method, options),
+    );
     const pending: PendingCameraOpenT = {
       cameras: namedCameras(options),
       settled: result.then(
@@ -339,8 +361,63 @@ export class MeetingHelperClient extends LineRpcClient {
     return waits.length > 0 ? Promise.all(waits) : null;
   }
 
+  /**
+   * Sends a camera call at its place in the order the calls were asked for.
+   *
+   * The calls of one client reached the helper in that order when every call
+   * waited in one queue. Since an open runs beside the queue, a call may go
+   * past an open in flight: the helper settles that order itself (a start
+   * does not undo a cut that was made beside it). It must not go past a call
+   * that was asked before it and still waits here for an open (`opening`):
+   * that call would reach the helper later and win, although it is the older
+   * choice. So a call waits for `opening` and for the calls of its order that
+   * wait; with neither, it goes to the helper at once.
+   *
+   * `send` hands the call to the RPC queue, which keeps the order from there.
+   */
+  private cameraCallInOrder<T>(
+    order: CameraCallOrderT,
+    opening: Promise<unknown> | null,
+    send: () => Promise<T>,
+  ): Promise<T> {
+    const ahead = this.waitingCameraCalls.get(order) ?? null;
+    if (!opening && !ahead) {
+      return send();
+    }
+    let answer: Promise<T> | null = null;
+    // Neither promise rejects: `opening` settles with the opens whatever
+    // their outcome, `ahead` when the call before this one was sent.
+    const handed = Promise.all([opening, ahead]).then(() => {
+      answer = send();
+      // The caller gets the rejection through the promise returned below.
+      answer.catch(() => undefined);
+    });
+    this.waitingCameraCalls.set(order, handed);
+    void handed.then(() => {
+      if (this.waitingCameraCalls.get(order) === handed) {
+        this.waitingCameraCalls.delete(order);
+      }
+    });
+    return handed.then(() => answer as Promise<T>);
+  }
+
+  /**
+   * Stops every camera. The stop goes to the helper at once, also beside an
+   * open: it ends that open. When calls that were asked before it still wait
+   * for that open, they are sent once it has ended, and a start among them
+   * would open a camera after the stop. A second stop therefore follows
+   * them, at this call's place in the order, and its answer is the answer of
+   * this call.
+   */
   async cameraStop(): Promise<Record<string, unknown>> {
-    return this.rpc("camera.stop");
+    const stopped = this.rpc<Record<string, unknown>>("camera.stop");
+    if (!this.waitingCameraCalls.has("program")) {
+      return stopped;
+    }
+    stopped.catch(() => undefined);
+    return this.cameraCallInOrder("program", null, () =>
+      this.rpc<Record<string, unknown>>("camera.stop"),
+    );
   }
 
   /** Clockwise rotation of one camera; may reopen the program camera. */
@@ -392,27 +469,24 @@ export class MeetingHelperClient extends LineRpcClient {
 
   /**
    * Multi-camera: cut the program feed to an already-open camera. Not behind
-   * the open of another camera; behind the open of this one.
+   * the open of another camera; behind the open of this one, and behind an
+   * older cut that waits for an open (cameraCallInOrder).
    */
   async cameraProgramSelect(
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    const opening = this.cameraOpenPending(options);
-    if (opening) {
-      await opening;
-    }
-    return this.rpc("camera.program_select", options);
+    return this.cameraCallInOrder("program", this.cameraOpenPending(options), () =>
+      this.rpc<Record<string, unknown>>("camera.program_select", options),
+    );
   }
 
   /** Multi-camera: draw an open camera as picture-in-picture (-1 = off). */
   async cameraPipSet(
     options: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    const opening = this.cameraOpenPending(options);
-    if (opening) {
-      await opening;
-    }
-    return this.rpc("camera.pip_set", options);
+    return this.cameraCallInOrder("pip", this.cameraOpenPending(options), () =>
+      this.rpc<Record<string, unknown>>("camera.pip_set", options),
+    );
   }
 
   /** Multi-camera: per-camera microphone level (0..1) of the open cameras. */
