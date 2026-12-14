@@ -95,6 +95,7 @@ heisst: der Stand der Engine ist gerade unbekannt, nicht "keine Engine". Siehe
     "pip_camera_stable_key": null, // string|null, optional fuer aeltere Clients, seit Dez 2026 (Kameras nach Geraet); Geraet der PiP-Kamera
     "active_camera_stable_key": "0x1420000046d0825", // string|null, optional fuer aeltere Clients, seit ADR-0012
     "cameras_open": [ { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false } ], // array, optional fuer aeltere Clients, seit ADR-0012 ([] unter Windows); frames und last_frame_age_ms volatil
+    "camera_opens": [ { "job": 3, "method": "camera.start", "state": "running", "age_ms": 412, "run_ms": 398, "stable_key": "…", "camera_index": 1 } ], // array, optional fuer aeltere Clients, seit Dez 2026 (Kamera-Oeffnen blockiert nichts); [] ohne Auftrag und unter Windows; age_ms und run_ms volatil
     "continuity": { "camera_sessions": { "0x1420000046d0825": { "session_token": "9f2c41ab-3", "opens": 2, "closes": 1 } }, "program_camera": { "current_ms": 31, "max_ms": 1820, "max_10s_ms": 40, "stale_total_ms": 1570 }, "vcam_raw_connects": 1, "ticks_without_camera_layer": 0 }, // object, optional fuer aeltere Clients, seit Dez 2026, volatil; siehe Kontinuitaets-Zaehler
     "auto_director_enabled": false, // boolean, required, seit Bestand
     "keyer_enabled": true, // boolean, required, seit Bestand
@@ -565,6 +566,41 @@ Kontrakt:
     Web-App liest die Programm- und die PiP-Kamera aus den Schluesseln.
   - Ohne das Flag (Windows, aeltere Bridges) gelten Index und Verhalten wie
     bisher; die Schluessel-Felder der Ergebnisse fehlen dann.
+- Kamera-Oeffnen blockiert nichts (`capabilities.meeting.camera_opens`, macOS,
+  seit Dez 2026; Verhalten in `meeting-camera-lifecycle.md`, Abschnitt
+  "Kamera-Oeffnen blockiert nichts"):
+  - `meeting_camera_start`, `meeting_camera_select` und
+    `meeting_camera_open_set` laufen im Helper als Auftrag. Die Befehle
+    antworten der Web-App weiter erst am Ende, mit demselben Ergebnis und
+    denselben Fehlern (`camera_start_failed`, `camera_select_failed`,
+    `camera_permission_denied`, `timeout`) in denselben Zeitlimits. Fuer eine
+    Web-App, die auf die Antwort wartet, aendert sich nichts.
+  - `engine.camera_opens` listet die Auftraege, die ausstehen, und die der
+    letzten 10 s: `state` ist `queued` (wartet hinter einem anderen Oeffnen),
+    `running` (die Kamera oeffnet), `done` (mit `result`, dem Ergebnis des
+    Befehls), `failed` (mit `error: { code, message }`) oder `replaced` (ein
+    neuerer Auftrag fuer dieselbe Kamera hat ihn ersetzt, `replaced_by` nennt
+    dessen `job`). Dazu, wie der Befehl seine Kameras nannte: `stable_key` /
+    `camera_index`, beim Satz `camera_stable_keys` / `camera_indices`.
+    Beginnt ein Auftrag, wird der Status sofort publiziert (Reason
+    `camera_open_pending`), ebenso bei jedem Wechsel von `state`.
+  - Der letzte Schnitt gilt: ein Schnitt auf eine andere offene Kamera,
+    waehrend eine Kamera oeffnet, bleibt bestehen. Die Kamera, die geoeffnet
+    wurde, ist danach offen (`engine.cameras_open`), aber nicht auf Sendung;
+    ihr Befehl antwortet trotzdem mit Erfolg. Ein Kamerasatz, der neben einem
+    Schnitt fertig wird, laesst das Programm, wo der Schnitt es hingelegt hat.
+  - Was im Helper nicht mehr hinter einem Oeffnen wartet: Status
+    (`state.get`), `camera.program_select` und `camera.pip_set` einer anderen
+    offenen Kamera, `camera.stop`, Zuschauer-Angebote der Live-Kachel. Ein
+    Schnitt oder Bild-in-Bild auf genau die Kamera, die gerade oeffnet, wartet
+    in der Bridge auf dieses Oeffnen, wie bisher.
+  - Grenze: ueber den Relay laufen alle `meeting_camera_*`-Befehle in der
+    Bridge weiter in einer Spur (`meeting.camera`,
+    `relay-command-policy.ts`). Ein Schnitt aus der Web-App wartet dort
+    weiter hinter einem laufenden Kamerastart, bis die Spur geteilt ist (Plan,
+    Stufe 8). Status, Zuschauer-Angebote und Stream-Deck-Tasten warten nicht.
+  - Ohne das Flag (Windows, aeltere Bridges) fehlt `engine.camera_opens` oder
+    ist leer; ein Kamerastart wird dort vor allem anderen beantwortet.
 - `meeting_camera_auto_director` mit `enabled: true` antwortet
   `auto_director_microphone_denied`, wenn das Mikrofon verweigert oder
   eingeschraenkt ist; `engine.microphone_permission_status` nennt den Stand
@@ -674,7 +710,8 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   "camera_uhd_portrait": { "fps": [25, 30] }, // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB (seit 2026-12-09 ohne Schalter)
   "engine_stop_guard": true, // boolean, optional, seit Dez 2026; meeting_engine_stop kennt refuse_if_recording, alle Plattformen
   "camera_set": "additive", // "additive", optional, seit Dez 2026; Kamerasatz aendert sich additiv (ADR-0012), nur macOS
-  "camera_keys": true // boolean, optional, seit Dez 2026; Kamera-Befehle und Status nennen Kameras nach Geraet (stable key), nur macOS
+  "camera_keys": true, // boolean, optional, seit Dez 2026; Kamera-Befehle und Status nennen Kameras nach Geraet (stable key), nur macOS
+  "camera_opens": true // boolean, optional, seit Dez 2026; der Status listet Kamera-Oeffnen als Auftraege (engine.camera_opens), nur macOS
 }
 ```
 
@@ -698,6 +735,12 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   die Kamera-Sitzungen weiter nach Listenplatz, und der Status nennt keine
   Geraete; es kommt mit dem Windows-Paket dazu (eine Zeile:
   `MEETING_CAMERA_KEYS_PLATFORMS`).
+- `camera_opens`: der Helper oeffnet Kameras neben seinen Steuerbefehlen und
+  der Status listet die Auftraege in `engine.camera_opens` (Abschnitt
+  "Kamerawechsel, `camera.select` und Wiederherstellung"). Nur macOS. Unter
+  Windows fehlt das Feld: dort laeuft jedes Oeffnen im Steuer-Thread des
+  Helpers, und `engine.camera_opens` bleibt leer; es kommt mit dem
+  Windows-Paket dazu (eine Zeile: `MEETING_CAMERA_OPENS_PLATFORMS`).
 - Die Plattform der Bridge steht nicht in `capabilities.meeting`, sondern
   daneben: `get_status.data.platform` (seit v0.27.2) und `platform` im
   Meeting-Status. Damit trennt die Web-App "Windows" (kein `camera_set`,
@@ -1116,7 +1159,7 @@ Volatile Keys auf beliebiger Tiefe sind `rendered_frames`, `reused_frames`,
 `elapsed_seconds`, `video_frames`, `audio_samples_written`,
 `audio_samples_dropped`, `updated_at`, `captured_frames`, `program_dirty`,
 `graphics_dirty`, `frames` und `last_frame_age_ms` (`engine.cameras_open`),
-`helper_events` und `continuity`; zusaetzlich wird `keyer.status.metrics` aus der
+`age_ms` und `run_ms` (`engine.camera_opens`), `helper_events` und `continuity`; zusaetzlich wird `keyer.status.metrics` aus der
 stabilen Projektion entfernt. Bis Dez 2026 fehlten `frames`, `last_frame_age_ms`
 und `helper_events`: unter macOS mit offener Kamera und unter Windows immer ging
 jeder Poll als Event hinaus.
@@ -1152,7 +1195,9 @@ Belegte Forced-/Edge-Reasons:
   mit `recovery: false` (Wiederherstellung aus) lautet er "Camera stopped
   delivering frames; restart the camera if it does not come back.".
 - Kamera-Kommandos: `camera_select`, `camera_start`, `camera_stop`,
-  `camera_program_select`, `camera_open_set`, `camera_pip_set`.
+  `camera_program_select`, `camera_open_set`, `camera_pip_set`;
+  `camera_open_pending`, sobald der Helper ein Oeffnen als Auftrag angenommen
+  hat (seit Dez 2026, macOS).
 - Kamera-Permission: `camera_permission_preflight`,
   `camera_permission_completed`.
 - Screen: `screen_start`, `screen_stop`, `screen_pick`,

@@ -170,3 +170,64 @@ der Test-Kamera, am Steuerserver und in der Programmschleife. Nicht gezeigt ist,
 Geraete-ID einer echten Kamera ueber Abziehen, einen anderen Anschluss und Aufwachen gleich
 bleibt (Messung M5 im Kamera-Labor); davon haengt ab, ob der stable key allein reicht. Der
 Windows-Code wurde nicht gebaut.
+
+## Nachtrag 2026-12-14: Kamera-Oeffnen blockiert nichts (Paket 3d, macOS)
+
+**Entscheidung.** Regel R9 gilt im Helper: ein Befehl, der Kameras oeffnet (`camera.start`,
+`camera.select`, `camera.open_set`), laeuft als Auftrag neben dem Steuer-Thread und wird
+sofort beantwortet (`open_pending`, `open_job`). Den Ausgang liefert der Status
+(`camera.open.status`, `camera_opens` in `state.get`). Die Bridge wartet darauf und
+antwortet der Web-App weiter am Ende, mit denselben Ergebnissen, Fehlern und Zeitlimits.
+
+**Wie.**
+- Der Auftrag fuehrt den Code des Befehls unveraendert aus, nur auf einem Worker
+  (`capture/camera_open_jobs.{h,cpp}`). Das Oeffnen selbst bleibt, was es seit ADR-0012 ist:
+  die neue Kamera oeffnet neben der Kamera auf Sendung und uebernimmt mit ihrem ersten Bild.
+  Moeglich ist das, weil die gemeinsame Kamera-Logik beim Oeffnen keine Sperre haelt
+  (`CameraSetController`); ein Backend sagt selbst, ob es das kann
+  (`CameraSource::opensBesideControl`).
+- Ein Worker, eine Reihenfolge: die Auftraege laufen nacheinander, wie vorher die Befehle.
+  Je Befehl und Kamera gibt es einen ausstehenden Auftrag; ein neuer ersetzt ihn.
+- Der letzte Schnitt gilt. Ein Schnitt, der nach der Anfrage eines Starts kommt, haelt das
+  Programm, auch wenn das Oeffnen spaeter fertig wird; die Kamera bleibt dann als Standby
+  offen. Ohne diese Regel haette der Schnitt, der jetzt sofort antwortet, Sekunden spaeter
+  wieder verloren.
+
+**Alt und Neu (R10).**
+- Der Helper antwortet nur dann sofort, wenn der Befehl `open_async: true` traegt. Eine
+  aeltere Bridge sendet das Feld nicht und bekommt die Antwort am Ende, wie bisher.
+- Die Bridge sendet das Feld immer. Ein aelterer Helper und ein Backend, das im
+  Steuer-Thread oeffnet (Windows), uebergehen es und antworten am Ende; die Antwort sagt
+  selbst, ob sie endgueltig ist (`open_pending`). Eine Versionspruefung gibt es nicht.
+- Fuer die Web-App aendert sich an den Befehlen nichts. Neu sind nur zusaetzliche
+  Statusfelder (`engine.camera_opens`) hinter `capabilities.meeting.camera_opens` (macOS).
+
+**Bewusst so.**
+- Kein zweiter Steuerkanal und keine parallelen Auftraege. Ein zweiter Kanal haette das
+  Symptom behandelt (Gegenpruefung zum Plan); parallele Oeffnen haetten Faelle geschaffen,
+  die kein Test heute abdeckt (zwei Saetze zugleich).
+- Ein Oeffnen, das im Backend laeuft, wird nicht abgebrochen. "Ersetzt" heisst: sein
+  Ergebnis zaehlt nicht mehr, der neue Auftrag laeuft danach. Nur `camera.stop` beendet ein
+  laufendes Oeffnen.
+- `camera_opens` nur unter macOS. Das Windows-Backend oeffnet im Steuer-Thread und ist auf
+  Gleichzeitigkeit nicht geprueft; es kommt mit dem Windows-Paket dazu.
+- Die Zeitlimits der Bridge zaehlen ab dem Beginn des Auftrags im Helper, nicht ab der
+  Anfrage: so wie vorher die Wartezeit in der Warteschlange der Bridge nicht zaehlte.
+
+**Was offen bleibt.**
+- Ueber den Relay wartet ein Schnitt weiter hinter einem Kamerastart: alle
+  `meeting_camera_*`-Befehle laufen in der Bridge in einer Spur (`meeting.camera`), und der
+  Relay hat eigene Warte-Budgets. Die Spur zu teilen aendert die Befehls-Policy, die Relay
+  und Web-App von Hand spiegeln; das gehoert zu Stufe 8 und braucht dort die Zustimmung des
+  Owners. Bis dahin gilt R9 fuer den Status, die Zuschauer-Angebote, Stream-Deck-Tasten und
+  alles, was lokal an die Bridge geht.
+- Keying an und eine Drehung koennen selbst Kameras neu oeffnen und warten deshalb im
+  Steuer-Thread auf ein laufendes Oeffnen. Das Neuoeffnen faellt mit Paket 3a weg.
+- "Eine Kamera gilt erst nach ihrem ersten Bild als offen" (Schnitt auf eine Kamera ohne
+  Bild, Audit MAC-9) ist nicht Teil dieses Schritts.
+
+**Grenze des Nachweises.** ctest zeigt es mit einer Test-Kamera, die Sekunden zum Oeffnen
+braucht, am Steuerserver ueber seinen Socket, an der Klasse und an der Test-Kamera; jest
+zeigt die Bridge-Seite gegen einen nachgestellten Helper. Kein Geraet wurde geoeffnet: wie
+lange ein echtes Oeffnen dauert und ob AVFoundation ein Oeffnen neben einem Schnitt ohne
+Bildluecke uebersteht, ist nicht gemessen. Der Windows-Code wurde nicht gebaut.

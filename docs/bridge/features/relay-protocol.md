@@ -219,6 +219,11 @@ neu öffnet, und auf älteren Bridges. Die Plattform dazu steht in
 `meeting_camera_open_set`) nehmen stable keys neben dem Index, und der Status
 nennt Programm- und PiP-Kamera nach Gerät. Fehlt unter Windows und auf älteren
 Bridges; dort gilt der Index. Den Index immer mitsenden.
+`camera_opens` (optional, seit Dez 2026) – unter macOS: der Helper öffnet
+Kameras neben seinen Steuerbefehlen, und der Status listet die Aufträge in
+`engine.camera_opens` (ausstehend, fertig, gescheitert, ersetzt).
+`meeting_camera_start`, `meeting_camera_select` und `meeting_camera_open_set`
+antworten unverändert am Ende. Fehlt unter Windows und auf älteren Bridges.
 
 #### mode_activate
 Die Web-App meldet den gewählten Modus; die Bridge stellt Studio-Verbindungen

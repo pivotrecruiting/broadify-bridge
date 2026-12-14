@@ -107,7 +107,8 @@ das loest Paket 3d (Oeffnen blockiert nichts).
 | Ziel ist offen und steht nach seiner Schonfrist, oder hat eine andere Groesse | `CloseAndOpen` – schliessen und neu oeffnen (eine Standby-Kamera uebernimmt dann wie bei `OpenAndSwap` mit dem ersten Bild, die Programmkamera selbst sofort) |
 
 Der Befehl wartet hoechstens 4 s auf das Bild, das den Zeiger bewegt
-(`kWarmStartFirstFrameTimeout`); so lange haelt er den Steuerkanal. Kommt es in dieser
+(`kWarmStartFirstFrameTimeout`); so lange haelt er den Steuerkanal, ausser er laeuft als
+Auftrag (Abschnitt "Kamera-Oeffnen blockiert nichts"). Kommt es in dieser
 Zeit, antwortet er wie bisher. Kommt es nicht, bleibt die neue Session als offene
 Standby-Kamera bestehen und der Wechsel steht aus: der Bild-Handler bewegt den Zeiger mit
 dem naechsten Bild dieser Session bis zur Frist des Wechsels (`warmSwitchDeadline`): das
@@ -177,6 +178,95 @@ Standby-Kameras.
   folgendes `camera.start` derselben Kamera ist idempotent (`reopened: false`).
 - Die Bridge wartet bis zu 11 s auf die Antwort (`MEETING_HELPER_RPC_TIMEOUTS_MS`), knapp
   unter dem Relay-Limit von 12 s des schnellen Befehls `meeting_camera_select`.
+
+## Kamera-Oeffnen blockiert nichts (Paket 3d, macOS)
+
+Regel R9 des Aufraeum-Plans. Der Steuerkanal des Helpers ist ein Thread, der eine
+Verbindung nach der anderen bedient. Bisher lief ein Kamera-Oeffnen (Geraet oeffnen, Strom
+starten, bis zu 4 s auf das erste Bild warten) in diesem Thread, und alles andere wartete:
+Status, Schnitt, Bild-in-Bild, Zuschauer-Angebote. In der Bridge wartete es noch einmal,
+weil alle Helper-Aufrufe durch eine Warteschlange gehen.
+
+**Im Helper.** `camera.start`, `camera.select` und `camera.open_set` mit
+`open_async: true` laufen als Auftrag (`capture/camera_open_jobs.{h,cpp}`,
+`CameraOpenJobs`), wenn das Backend neben seinen Steuerbefehlen oeffnen kann
+(`CameraSource::opensBesideControl`: macOS und die Test-Kamera). Der Befehl antwortet
+sofort:
+
+```jsonc
+{ "ok": true, "open_pending": true, "open_job": 3, "state": "queued", "stable_key": "…", "camera_index": 1 }
+```
+
+Ein Worker fuehrt die Auftraege in der Reihenfolge aus, in der sie kamen, mit demselben
+Code wie der Befehl im Steuer-Thread. Das Oeffnen selbst ist unveraendert: die neue Kamera
+oeffnet neben der Kamera auf Sendung und uebernimmt mit ihrem ersten Bild (warmer Wechsel).
+Den Stand liefert `camera.open.status` (`{ "open_job": 3 }`) und `camera_opens` in
+`state.get`, fuer ausstehende Auftraege und die der letzten 10 s:
+
+| `state` | Bedeutung |
+|---|---|
+| `queued` | wartet hinter einem anderen Oeffnen |
+| `running` | die Kamera oeffnet (`run_ms` zaehlt) |
+| `done` | fertig; `result` ist das Ergebnis, mit dem der Befehl sonst antwortet |
+| `failed` | fertig; `error: { code, message }` ist der Fehler des Befehls |
+| `replaced` | ein neuerer Auftrag fuer dieselbe Kamera hat ihn ersetzt (`replaced_by`) |
+
+Ohne `open_async`, und auf einem Backend, das im Steuer-Thread oeffnet (Windows, Stub),
+antwortet der Befehl wie bisher am Ende. Die Antwort sagt selbst, was sie ist.
+
+**Ein Auftrag je Kamera.** Auftraege desselben Befehls fuer dieselbe Kamera (stable key,
+sonst Index; der Kamerasatz als Ganzes) ersetzen einander. Ein wartender faellt weg. Einer,
+der schon oeffnet, laesst sich nicht zuruecknehmen: er gilt sofort als ersetzt, sein
+Ergebnis wird nicht gemeldet, und der neue laeuft, wenn sein Aufruf zurueck ist, und findet
+vor, was der alte hinterlassen hat (meist die offene Kamera, also kein zweites Oeffnen).
+Wer auf den ersetzten wartet, folgt `replaced_by`.
+
+**Der letzte Schnitt gilt.** Weil ein Schnitt nicht mehr hinter dem Oeffnen wartet, kann er
+jetzt vor dessen Ende kommen. Das Backend zaehlt die Programmwahlen, die nichts oeffnen
+(`programChoiceCount`: Schnitt auf eine offene Kamera, auch der des Auto-Directors, und die
+Wahl einer offenen Kamera). Ein Start merkt sich den Zaehler von dem Moment, in dem er
+angefragt wurde (`startCameraDeviceAsOf`). Kam danach ein Schnitt, auch waehrend der
+Auftrag noch wartete, nimmt die geoeffnete Kamera das Programm nicht: sie ist offen
+(Standby), der Befehl antwortet mit Erfolg, und das Event
+`camera_program_switch_cancelled` (Grund `program_choice`) sagt es. Ein Kamerasatz liest
+die Programmkamera erst, wenn er steht: ein Schnitt neben seinem Oeffnen bleibt.
+
+**`camera.stop`** wartet nicht. Wartende Auftraege enden mit ihrem Fehlercode und "The
+camera was stopped before it delivered a frame."; das laufende Oeffnen bricht das Backend
+ab (derselbe Text). Oeffnet ein Aufruf doch noch eine Kamera, nachdem der Stopp kam,
+schliesst der Auftrag sie selbst wieder.
+
+**Was im Steuer-Thread bleibt.** Ein Befehl ohne `open_async`, Keying an und eine Drehung
+koennen selbst Kameras neu oeffnen. Sie nehmen dieselbe Sperre wie ein Auftrag
+(`CameraOpenJobs::exclusive`) und warten deshalb auf ein laufendes Oeffnen, wie bisher.
+Solange einer von ihnen wartet, antwortet auch der Status nicht. Das Neuoeffnen bei Keying
+und Drehung faellt mit Paket 3a weg.
+
+**In der Bridge.** `MeetingHelperClient` sendet die drei Befehle mit `open_async` und liest
+den Auftrag, bis er fertig ist (`openCameras`): alle 25 bis 250 ms `camera.open.status`.
+Dazwischen ist die Warteschlange frei. `meeting_camera_start`, `meeting_camera_select` und
+`meeting_camera_open_set` antworten der Web-App erst am Ende, mit demselben Ergebnis und
+denselben Fehlern. Die Zeitlimits bleiben (20 s, 11 s, 25 s) und zaehlen ab dem Moment, in
+dem der Helper den Auftrag beginnt (vorher: ab dem Moment, in dem der Aufruf an der Reihe
+war); danach `timeout` mit demselben Text. Ein Helper, der wegfaellt, ergibt
+`connection_closed` wie bei einem Aufruf, der auf seine Antwort wartet. Ein Schnitt oder
+Bild-in-Bild auf genau die Kamera, die gerade oeffnet, wartet in der Bridge auf dieses
+Oeffnen (wie bisher, als alles in einer Schlange stand); auf jede andere Kamera geht er
+sofort hinaus. Beginnt ein Auftrag, publiziert die Bridge den Status
+(`camera_open_pending`). Die Bridge meldet `capabilities.meeting.camera_opens` (macOS).
+
+**Grenzen.**
+- Ueber den Relay laufen alle `meeting_camera_*`-Befehle in der Bridge in einer Spur
+  (`meeting.camera`, `relay-command-policy.ts`, `relay-client.ts`). Ein Schnitt aus der
+  Web-App wartet dort weiter hinter einem laufenden Kamerastart; der Relay hat dafuer
+  eigene Warte-Budgets. Diese Spur zu teilen ist eine Aenderung der Befehls-Policy (Plan,
+  Stufe 8) und nicht Teil dieses Pakets. Nicht mehr hinter einem Oeffnen warten: der Status
+  (auch der regelmaessige der Bridge), Zuschauer-Angebote und Stream-Deck-Tasten.
+- Die Auftraege laufen nacheinander. Ein Oeffnen wartet hinter einem anderen, wie bisher.
+- Der Fehlertext eines gescheiterten Oeffnens ist der letzte Fehler des Backends. Ein
+  Aufruf im Steuer-Thread kann ihn in dem Augenblick zwischen Fehlschlag und Lesen leeren;
+  der Auftrag meldet dann "The camera could not be opened." mit dem richtigen Code.
+- Nichts davon wurde am Geraet gesehen.
 
 ## Mikrofon nur fuer den Auto-Director
 
@@ -377,6 +467,9 @@ Reopen-Ergebnisse auch unter macOS einen Status-Push und (je Episode einmal) ein
   "cameras_open": [                                 // jede offene (und noch nicht uebernommene) Session
     { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false }
   ],
+  "camera_opens": [                                 // Kamera-Oeffnen als Auftraege (seit Paket 3d): ausstehende und die der letzten 10 s
+    { "job": 3, "method": "camera.start", "state": "running", "age_ms": 412, "run_ms": 398, "stable_key": "…", "camera_index": 1 }
+  ],
   "pip_camera_stalled": false,
   "pip_camera_stable_key": null,                    // string|null: Geraete-ID der PiP-Kamera (seit Paket 3b)
   "microphone_permission_status": "not_determined", // authorized|denied|restricted|not_determined|prompt_requested|unsupported
@@ -384,7 +477,7 @@ Reopen-Ergebnisse auch unter macOS einen Status-Push und (je Episode einmal) ein
 }
 ```
 
-Windows meldet `cameras_open: []` und `microphone_permission_status: "unsupported"`,
+Windows meldet `cameras_open: []`, `camera_opens: []` und `microphone_permission_status: "unsupported"`,
 `active_camera_stable_key` ist dort `null`, bis das Backend es liefert.
 `pip_camera_stable_key` nennt dort nur den Schluessel, mit dem `camera.pip_set` gerufen
 wurde. Unter macOS sind `active_camera_index`, `pip_camera_index` und
@@ -461,7 +554,10 @@ Liste; additiver Satz (`planCameraSet`, `resolveProgramAfterSet`: das Programm b
 einer Kamera, die offen bleibt); warmer Wechsel (`decideWarmStart`); `reopen()` als Satz in
 der neuen Groesse; ein Satz, von dem keine angefragte Kamera oeffnet, schliesst nichts. Das
 Warten eines Satzes ohne die Kamera auf Sendung auf das erste Bild der Nachfolgerin bildet
-sie nicht nach (das Programm wechselt sofort). Skriptbar je Kamera: Bilder ja/nein
+sie nicht nach (das Programm wechselt sofort). Wie das macOS-Backend oeffnet sie neben den
+Steuerbefehlen (`opensBesideControl`): ein langsames Oeffnen wartet in Echtzeit ohne ihre
+Sperre, ein Stopp daneben beendet es, und der letzte Schnitt gilt (`programChoiceCount`,
+`startCameraDeviceAsOf`). Skriptbar je Kamera: Bilder ja/nein
 (Haenger), langsames Oeffnen, Fehlschlag beim Oeffnen (immer oder nur bei einer
 Breite), gemeldetes Format, Listenreihenfolge (Umsortieren, Abziehen, Anstecken),
 langsamer Anlauf (erstes Bild jeder Session erst nach `firstFrameDelay`, danach eine
@@ -583,7 +679,10 @@ Kamera-Labor `--camera-lab`).
 - Ein Kamerasatz oder ein Neuplanen wartet einen laufenden Reopen-Versuch jeder Kamera
   ab, `camera.start` und `camera.select` nur einen Versuch derselben Kamera. Ein Versuch
   dauert bis zu 20 s (`startRunning`) plus bis zu 15 s auf das erste Bild. So lange steht
-  der Steuerkanal (auch `state.get`). Mit der laengeren Wartezeit des Reopens (vorher 4 s)
+  der Steuerkanal (auch `state.get`), wenn der Befehl im Steuer-Thread laeuft: ein Befehl
+  ohne `open_async` (aeltere Bridge), Keying an, eine Drehung. Als Auftrag (Paket 3d, die
+  Bridge dieses Stands) wartet nur der Auftrag; die Zeitlimits unten gelten fuer ihn
+  weiter. Mit der laengeren Wartezeit des Reopens (vorher 4 s)
   warten diese Befehle bis zu etwa 11 s laenger als vorher. Ein `camera.start` derselben
   Kamera, das einen Versuch abwartet, der nie ein Bild bekommt, und danach selbst 4 s auf
   ein Bild wartet, kann sein Zeitlimit von 20 s ueberschreiten; ein `camera.select` in

@@ -173,6 +173,8 @@ Nur in diesem Modus gibt es den Fehler-Befehl `camera.synthetic.fault`
 
 - `delivering: false` laesst die Kamera haengen (keine Bilder, kein Fehler).
 - `open_delay_ms` macht jedes Oeffnen langsam, `open_fails: true` laesst es scheitern.
+  Ein langsames Oeffnen laeuft im Helper als Auftrag (`camera_opens` in `state.get`): Status
+  und Schnitt auf eine andere offene Kamera antworten waehrenddessen.
 - `first_frame_delay_ms` laesst jede Session erst so lange nach dem Oeffnen ihr erstes
   Bild liefern, `startup_gap_ms` danach einmal so lange pausieren (langsamer Anlauf).
 - `devices` setzt die Liste neu: Reihenfolge, abgezogene Kamera (fehlt), neue
