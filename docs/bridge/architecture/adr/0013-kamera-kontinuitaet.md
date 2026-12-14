@@ -120,3 +120,53 @@ Fix im Backend musste die Nachbildung von Hand mitziehen. Jetzt faehrt ctest die
 
 **Grenze des Nachweises.** Der Test zeigt die Logik, nicht die Geraete-Seite: Oeffnen,
 Format, Bilder und Systemmeldungen von AVFoundation bleiben "nur Geraet".
+
+## Nachtrag 2026-12-14: Kameras nach Geraet (Paket 3b, macOS)
+
+**Entscheidung.** Regel R6 gilt im Helper: Sitzungen, Programmkamera, ausstehender Wechsel und
+die Uebernahme eines Reopens liegen nach Geraete-ID (`CameraSetController`, Test-Kamera). Der
+Listenindex ist kein Schluessel mehr. Er wird aus der zuletzt gelesenen Geraeteliste abgeleitet
+und gemeldet, und ein Befehl, der nur einen Index traegt, wird am Eingang des Backends einmal zu
+dem Geraet an dieser Stelle aufgeloest.
+
+**Die Schnittstelle.** `CameraSource` bekommt Aufrufe mit einer Kamera-Referenz (`CameraRef`:
+stable key und der Index, der mitreist) fuer Wahl, Start, Satz, Programmkamera, Bild einer
+Kamera und Wiederherstellung. Steuerserver und Programmschleife rufen nur noch diese. Ihre
+Vorgaben gehen ueber den Index: ein Backend, das seine Sitzungen nach Listenplatz haelt
+(Windows bis zu seinem Paket, der Stub), verhaelt sich wie vorher, ohne eine geaenderte Zeile.
+Die Aufrufe nach Index bleiben, bis Windows umgezogen ist.
+
+**Regeln, die damit gelten.**
+- Mit stable key zaehlt das Geraet. Ein Schluessel, der nicht gelistet ist, wird abgelehnt und
+  nie durch die Kamera am mitgeschickten Index ersetzt.
+- Ein Kamerasatz bestimmt, welche Kameras offen sind, nicht, welche auf Sendung ist: das
+  Programm bleibt bei einer Kamera, die offen bleibt. Oeffnet keine angefragte Kamera, wird
+  nichts geschlossen. Enthaelt der Satz die Kamera auf Sendung nicht mehr, bleibt sie bis zum
+  ersten Bild ihrer Nachfolgerin, hoechstens die Wartezeit des warmen Wechsels.
+- Bild-in-Bild haelt ein Geraet. Der Einsatz einer Kamera, die nicht mehr offen ist, wird nicht
+  gezeichnet.
+- Alt und Neu (R10): die Bridge meldet `capabilities.meeting.camera_keys` (macOS). Der Index
+  reist in jedem Befehl mit, solange es Bridges ohne das Flag gibt; alle neuen Felder in
+  Antworten und Status sind zusaetzlich. Die Bridge merkt sich Kamera-Aufrufe fuer das
+  Wiedereinspielen nach einem Helfer-Absturz mit dem stable key aus der Antwort des Helpers,
+  auch wenn der Befehl nur einen Index trug.
+
+**Bewusst so.**
+- `camera_keys` nur unter macOS. Unter Windows wuerde der Steuerserver einen Schluessel zwar
+  beim Aufruf zum Index aufloesen, aber die Sitzungen liegen dort nach Listenplatz und der
+  Status nennt keine Geraete. Das Flag kommt dort mit dem Windows-Paket, nach der
+  Geraetesitzung.
+- Ein Befehl nur mit Index meint die Liste, die der Helper zuletzt gelesen hat, nicht eine
+  neu gelesene: das ist die Liste, aus der die gemeldeten Indizes stammen. Sicher gegen eine
+  geaenderte Liste ist nur der stable key.
+- Die Tabellen nach Index im Zustand (Drehung, Plan-Grund) bleiben fuer Backends ohne
+  Geraete-Namen bestehen und werden mit dem Windows-Paket geloescht.
+- Nicht Teil dieses Schritts: ein Schnitt auf eine offene Kamera, die noch kein Bild geliefert
+  hat, bewegt den Zeiger weiter sofort (Paket 3d), und ein Satz in anderer Groesse schliesst
+  weiter zuerst (Paket 3a).
+
+**Grenze des Nachweises.** ctest zeigt die Regeln mit umsortierter Liste an der Klasse, an
+der Test-Kamera, am Steuerserver und in der Programmschleife. Nicht gezeigt ist, ob die
+Geraete-ID einer echten Kamera ueber Abziehen, einen anderen Anschluss und Aufwachen gleich
+bleibt (Messung M5 im Kamera-Labor); davon haengt ab, ob der stable key allein reicht. Der
+Windows-Code wurde nicht gebaut.

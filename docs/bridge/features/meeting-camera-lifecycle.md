@@ -15,6 +15,43 @@ zurueckholt. Die Windows-Aufnahme (MediaFoundation) ist in
 - **Stable key**: unter macOS die `uniqueID` des AVFoundation-Geraets, unter Windows der
   MediaFoundation-Symbolic-Link. Indizes verschieben sich beim Umstecken; der Schluessel nicht.
 
+## Kameras nach Geraet, nicht nach Listenplatz (Paket 3b, macOS)
+
+Regel R6 des Aufraeum-Plans: eine Kamera heisst ueberall nach ihrem Geraet (stable key).
+Der Listenindex wird angenommen und gemeldet, aber nichts haengt mehr an ihm.
+
+- **Im Helper.** Die gemeinsame Kamera-Logik (`CameraSetController`) und die Test-Kamera
+  halten Sitzungen, Programmkamera, ausstehenden Wechsel und die Uebernahme eines Reopens
+  nach Geraete-ID. Den Listenindex einer Kamera leiten sie aus der zuletzt gelesenen
+  Geraeteliste ab; er wird bei jedem Lesen der Liste nachgezogen. Eine abgezogene Kamera
+  behaelt den Index, den sie zuletzt hatte; kein Index benennt sie mehr.
+- **Am Eingang.** Der Steuerserver loest jeden Kamera-Befehl einmal zu einer Referenz auf
+  (`CameraRef`: stable key und der Index, der mitreist) und reicht nur sie weiter. Mit
+  stable key zaehlt das Geraet; ein Schluessel, der nicht gelistet ist, wird abgelehnt und
+  nie durch die Kamera am mitgeschickten Index ersetzt. Ohne Schluessel meint der Index die
+  Kamera an dieser Stelle der zuletzt gelesenen Liste; das Backend loest ihn dort einmal zum
+  Geraet auf.
+- **Antworten und Status (additiv).** `camera.start`, `camera.select` und
+  `camera.program_select` antworten zusaetzlich mit `stable_key`, `camera.open_set` mit
+  `program_stable_key` und `camera_stable_keys` (je angefragtem Eintrag das Geraet, `""` fuer
+  einen Eintrag ohne gelistete Kamera), `camera.pip_set` mit `pip_stable_key` und `pip_open`.
+  `state.get` meldet `pip_camera_stable_key`; `active_camera_index`, `pip_camera_index` und
+  `cameras_open[].camera_index` sind die Indizes der zuletzt gelesenen Liste.
+- **Bild-in-Bild.** `camera.pip_set` nimmt `stable_key`; der Index bleibt erlaubt (`-1` ohne
+  Schluessel schaltet aus) und meint die offene Kamera an dieser Stelle. Gehalten wird das
+  Geraet: nach einem Umsortieren zeigt der Einsatz dieselbe Kamera. `pip_open` sagt, ob die
+  Kamera offen ist; gezeichnet wird der Einsatz nur, solange sie es ist (das letzte Bild
+  einer Kamera, die ein Satz geschlossen hat, steht nicht mehr im Bild; eine Kamera, die ein
+  Reopen gerade zurueckholt, behaelt es).
+- **Drehung und Plan-Grund** einer Kamera liest die Programmschleife nach stable key.
+- **Windows und der Stub** sind unveraendert: die neuen Aufrufe von `CameraSource` gehen dort
+  ueber den Index, die Sitzungen liegen weiter nach Listenplatz. Die Bridge meldet
+  `capabilities.meeting.camera_keys` deshalb nur unter macOS.
+
+Belegt in ctest mit umsortierter Liste der Test-Kamera und des Sitzungs-Backends ohne
+Geraet: `control_server_test`, `camera_set_controller_test`, `camera_synthetic_test`,
+`frame_pipeline_loop_test`. Am Geraet nicht gesehen.
+
 ## Additiver Kamerasatz (`camera.open_set`, macOS)
 
 `startSet` stoppt nicht mehr alle Kameras, um den Satz neu zu oeffnen. Der Planer
@@ -24,14 +61,38 @@ zurueckholt. Die Windows-Aufnahme (MediaFoundation) ist in
 |---|---|
 | gleiches Geraet, gleiche angeforderte Groesse/Bildrate | `keep` – bleibt unberuehrt, kein Bildstand |
 | nicht offen | `open` – wird neben den laufenden Kameras geoeffnet |
-| gleiche Position, aber andere Groesse oder anderes Geraet | `reopen` – erst schliessen, dann oeffnen (ein Geraet darf nicht zweimal mit verschiedenen Formaten laufen) |
-| offen, nicht mehr angefordert | `close` – wird geschlossen, sobald die neuen Sessions laufen |
+| gleiches Geraet, andere Groesse oder Bildrate | `reopen` – erst schliessen, dann oeffnen (ein Geraet darf nicht zweimal mit verschiedenen Formaten laufen) |
+| offen, nicht mehr angefordert | `close` – wird geschlossen, sobald der Satz steht |
+
+Der Planer rechnet nach Geraete-ID. Die Reihenfolge der Anfrage und die Reihenfolge der
+Geraeteliste spielen keine Rolle: derselbe Satz in anderer Reihenfolge plant nichts.
 
 Die neuen Sessions starten parallel (`dispatch_group` um `startRunning`); der Aufruf dauert
 so lange wie die langsamste Kamera (Obergrenze 20 s, danach Event
-`camera_session_start_timeout` je Kamera, die noch startet). Programmkamera nach dem Satz: die erste angeforderte
-Kamera, wenn sie offen ist, sonst die bisherige, sonst die erste offene. PiP einschalten
+`camera_session_start_timeout` je Kamera, die noch startet). PiP einschalten
 (`open_set [A, B]` bei laufender A, dann `pip_set B`) laesst A durchlaufen.
+
+Der Satz bestimmt, welche Kameras offen sind, nicht, welche auf Sendung ist (seit Paket 3b):
+
+- **Das Programm bleibt.** Solange die Kamera auf Sendung im Satz offen bleibt, bleibt sie
+  das Programm, egal an welcher Stelle der Anfrage sie steht. Derselbe Satz noch einmal
+  (Neuladen, zweites Geraet, Wiedereinspielen) schneidet nicht mehr zur ersten Kamera zurueck.
+  Nur wenn keine Kamera lief oder der Satz die Kamera auf Sendung nicht mehr enthaelt,
+  uebernimmt die erste angefragte Kamera, die laeuft.
+- **Erst das Bild, dann der Wechsel.** Enthaelt der Satz die Kamera auf Sendung nicht mehr,
+  bleibt sie auf Sendung, bis ihre Nachfolgerin ihr erstes Bild geliefert hat, hoechstens die
+  Wartezeit des warmen Wechsels (4 s); erst danach wechselt das Programm und die alte Kamera
+  wird geschlossen. Liefert die Nachfolgerin in dieser Zeit nichts, gilt der Satz trotzdem.
+- **Ein Fehlschlag aendert nichts.** Oeffnet keine angefragte Kamera, scheitert der Befehl
+  (`camera_start_failed` mit Grund) und schliesst nichts: die laufenden Kameras behalten
+  Sitzung und Programm, `camera_running` bleibt `true`, die Reopen-Auftraege bleiben. Oeffnet
+  ein Teil, steht der Satz mit diesem Teil, und der Fehler der anderen steht in `last_error`.
+  Ausnahme wie bisher: eine Kamera, die der Befehl selbst fuer eine andere Groesse geschlossen
+  hat, ist zu, wenn sie danach nicht oeffnet.
+
+Offen: eine neue Standby-Kamera des Satzes zaehlt sofort als offen (`frames: 0`), und ein
+`camera.program_select` auf sie vor ihrem ersten Bild bewegt den Zeiger sofort (Audit MAC-9);
+das loest Paket 3d (Oeffnen blockiert nichts).
 
 ## Warmer Programmwechsel (`camera.start`, `camera.select`, macOS)
 
@@ -145,7 +206,9 @@ laufen soll, durch `camera.stop` sofort beendet.
 
 Jeder Versuch schliesst zuerst die tote Session desselben Geraets, oeffnet eine neue,
 wartet bis zu 15 s ab ihrem Start auf das erste Bild (`kCameraReopenFirstFrameTimeout`) und
-uebernimmt sie dann; eine Programmkamera folgt dem Programmplatz (`camera_reopen_policy.h`), eine
+uebernimmt sie dann unter ihrem Geraet: sie ersetzt hoechstens eine Sitzung desselben
+Geraets, nie die einer anderen Kamera, die ihren neuen Listenindex vorher hatte. Die
+Programmkamera ist danach wieder das Programm (der Zeiger nennt das Geraet), eine
 PiP-Kamera uebernimmt das Programm nie. Die neue Session setzt das geplante Format erneut
 (`openStream`: Geraeteformat und Bildrate fuer die Groesse des Auftrags, nach
 `startRunning` geprueft). Eine Kamera, die eine andere App in einen anderen Modus
@@ -315,6 +378,7 @@ Reopen-Ergebnisse auch unter macOS einen Status-Push und (je Episode einmal) ein
     { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false }
   ],
   "pip_camera_stalled": false,
+  "pip_camera_stable_key": null,                    // string|null: Geraete-ID der PiP-Kamera (seit Paket 3b)
   "microphone_permission_status": "not_determined", // authorized|denied|restricted|not_determined|prompt_requested|unsupported
   "helper_events": { "seq": 12, "events": [ { "seq": 12, "line": { "type": "camera_reopen_success", "camera_index": 1 } } ] }
 }
@@ -322,6 +386,9 @@ Reopen-Ergebnisse auch unter macOS einen Status-Push und (je Episode einmal) ein
 
 Windows meldet `cameras_open: []` und `microphone_permission_status: "unsupported"`,
 `active_camera_stable_key` ist dort `null`, bis das Backend es liefert.
+`pip_camera_stable_key` nennt dort nur den Schluessel, mit dem `camera.pip_set` gerufen
+wurde. Unter macOS sind `active_camera_index`, `pip_camera_index` und
+`cameras_open[].camera_index` die Indizes der zuletzt gelesenen Geraeteliste.
 
 ## Replay nach einem Helper-Absturz
 
@@ -332,11 +399,21 @@ Ein neuer Aufruf macht aeltere Programm-Entscheidungen ungueltig
 `cameraProgramSelect`; `cameraOpenSet` loescht zusaetzlich `cameraStart`; `cameraSelect` und
 `cameraProgramSelect` ersetzen einander; `camera.stop` loescht alles.
 
+Seit Paket 3b nennt der gemerkte Aufruf das Geraet (`meeting-camera-keys.ts`): kam ein
+Befehl nur mit Index (aeltere Web-App, Stream-Deck-Taste), merkt sich die Bridge ihn mit dem
+stable key, den der Helper geantwortet hat; der Index reist mit. Nach `cameraOpenSet` merkt
+sie sich zusaetzlich die Programmkamera aus der Antwort (`program_stable_key`) als
+`cameraProgramSelect`: der Satz bewegt das Programm nicht mehr, ein neuer Helper beginnt aber
+auf der ersten Kamera des Satzes, also schneidet das Wiedereinspielen danach auf die Kamera,
+die auf Sendung war. Nennt der Helper kein Geraet (aelterer Helper, Windows), bleibt der
+gemerkte Aufruf, wie er gesendet wurde.
+
 ## Gemeinsame Kamera-Logik (`CameraSetController`)
 
 Seit Paket 3c des Aufraeum-Plans liegt die Kamera-Logik des macOS-Backends in einer Klasse
 ohne Plattform-Code: `capture/camera_set_controller.{h,cpp}`. Sie haelt den offenen Satz
-(nach Index), den Programmzeiger (nach Geraete-ID), den warmen Wechsel samt ausstehendem
+und den Programmzeiger nach Geraete-ID (seit Paket 3b; der Listenindex wird aus der zuletzt
+gelesenen Liste abgeleitet), den warmen Wechsel samt ausstehendem
 Wechsel, den additiven Satz, das Neuplanen, `stop`, die Bild-Buchhaltung (erstes Bild,
 Zaehler, Bildspeicher), die Reopen-Auftraege mit ihrem Arbeiter, das Warten auf das erste
 Bild und die Uebernahme einer wiedergeoeffneten Sitzung, dazu Fehlertexte und Status. Die
@@ -360,7 +437,10 @@ Bilder in Echtzeit liefert: Satz (behalten, dazu, weg, andere Groesse), ein gesc
 Oeffnen aendert nichts Laufendes, warmer Wechsel (erstes Bild, ausstehend, Abbruch),
 Abschluss eines Reopens (auch unter verschobenem Index und nach Abziehen), ein Auftrag je
 Geraet, ein neuerer Befehl fuer dasselbe Geraet beendet den aelteren Auftrag, ein Befehl
-wartet einen laufenden Versuch seines Geraets ab. Dieselben Aufrufe laufen dort auch auf der
+wartet einen laufenden Versuch seines Geraets ab, dazu Kameras nach Geraet (Schnitt, Bild
+einer Kamera, Satz und Reopen bleiben nach dem Umsortieren der Liste beim selben Geraet; eine
+Kamera, die unter dem frueheren Index einer anderen zurueckkommt, schliesst diese nicht) und
+der Satz ohne die Kamera auf Sendung (sie bleibt bis zum ersten Bild der Nachfolgerin). Dieselben Aufrufe laufen dort auch auf der
 Test-Kamera; Ergebnis, Satz, Programmkamera, Fehlertexte und Sitzungen muessen gleich sein.
 
 Die Test-Kamera bleibt eine eigene Nachbildung: ihre Tests fahren eine Uhr von Hand, die
@@ -375,10 +455,13 @@ ctest nutzt sie (`control_server_test`, `program_stream_rpc_test`,
 `frame_pipeline_loop_test`, eigener Test `camera_synthetic_test`); der Helper nimmt
 sie mit `--synthetic-cameras` (siehe `docs/bridge/dev/meeting-helper-dev-setup.md`).
 
-Sie folgt den macOS-Regeln ueber dieselben reinen Planer: Sessions unter dem Index,
-unter dem sie geoeffnet wurden; additiver Satz (`planCameraSet`); warmer Wechsel
-(`decideWarmStart`); `reopen()` als Satz in der neuen Groesse; ein gescheiterter Satz
-schliesst die Kameras, die er loslassen soll. Skriptbar je Kamera: Bilder ja/nein
+Sie folgt den macOS-Regeln ueber dieselben reinen Planer: Sessions, Programmkamera und
+ausstehender Wechsel nach Geraet (stable key), der Listenindex aus der zuletzt gelesenen
+Liste; additiver Satz (`planCameraSet`, `resolveProgramAfterSet`: das Programm bleibt bei
+einer Kamera, die offen bleibt); warmer Wechsel (`decideWarmStart`); `reopen()` als Satz in
+der neuen Groesse; ein Satz, von dem keine angefragte Kamera oeffnet, schliesst nichts. Das
+Warten eines Satzes ohne die Kamera auf Sendung auf das erste Bild der Nachfolgerin bildet
+sie nicht nach (das Programm wechselt sofort). Skriptbar je Kamera: Bilder ja/nein
 (Haenger), langsames Oeffnen, Fehlschlag beim Oeffnen (immer oder nur bei einer
 Breite), gemeldetes Format, Listenreihenfolge (Umsortieren, Abziehen, Anstecken),
 langsamer Anlauf (erstes Bild jeder Session erst nach `firstFrameDelay`, danach eine
@@ -446,10 +529,17 @@ gruen.
 
 | Befund | Heute | Test | Beleg |
 |---|---|---|---|
-| MAC-V6, CTRL-V2, S-MULTI-4 | Wiederholtes `open_set` nach einem Schnitt schneidet zur ersten Kamera zurueck | `control_server_test` | echter Code (Steuerserver, `camera_set_plan.h`) |
-| CTRL-10, MAC-V3 | Gescheitertes `open_set` schliesst die laufende Kamera bzw. meldet sie als aus | `control_server_test` | "als aus gemeldet": echter Code (Steuerserver); Schliessen bzw. Behalten der laufenden Kamera: Nachbildung |
-| CTRL-12, MAC-2 | Nach Umsortieren der Liste trifft ein Schnitt per stable key die andere Kamera | `control_server_test` | Schluessel auf den neuen Index: echter Code (Steuerserver); Session unter dem alten Index: Nachbildung |
 | S-KEYER-2, S-KEYER-5, CTRL-5 | `keyer.configure` und `camera.rotation.set` oeffnen die Kamera neu | `control_server_test` | echter Code (Steuerserver, `camera_warm_switch.h`, `camera_set_plan.h`) |
+
+Behoben und umgedreht in `feature/camera-device-keys` (Paket 3b): ein wiederholtes
+`open_set` nach einem Schnitt laesst das Programm, wo es ist (MAC-V6, CTRL-V2, S-MULTI-4);
+ein gescheitertes `open_set` schliesst nichts und meldet die Kamera nicht als aus (CTRL-10,
+MAC-V3, S-MULTI-3); nach dem Umsortieren der Liste trifft ein Schnitt per stable key die
+angefragte Kamera (CTRL-12, MAC-2); der PiP-Einsatz einer geschlossenen Kamera steht nicht
+mehr im Bild (CTRL-9). Tests: `control_server_test` (Steuerserver: echter Code; Sitzungen
+nach Geraet, Programm ueber einen Satz, gescheiterter Satz: Nachbildung),
+`camera_set_controller_test` (dieselben Regeln an der echten Klasse), `camera_set_plan_test`,
+`frame_pipeline_loop_test`.
 
 Behoben und umgedreht in `fix/camera-stall-recovery`: die haengende Kamera wird
 wiederhergestellt (MAC-4, WIN-V1, CTRL-3, PIPE-1, OUT-V1, S-MULTI-8;
@@ -473,8 +563,17 @@ Kamera-Labor `--camera-lab`).
 - Der warme Wechsel und die parallele Session-Startzeit wurden in diesem Stand nicht am
   Geraet gemessen (kein Helper-Start in der Entwicklungsumgebung); Pruefung am MacBook
   mit interner und externer USB-Kamera steht aus.
-- Ein Reopen unter verschobenem Index laesst `pip_camera_index` auf dem alten Index; die
-  Web-App setzt PiP dann neu (wie unter Windows).
+- Kameras nach Geraet (Paket 3b) wurden nicht am Geraet gesehen. Offen ist dort vor allem,
+  ob die Geraete-ID einer Kamera ueber Abziehen, Einstecken an einem anderen Anschluss und
+  Aufwachen gleich bleibt (Messung M5, Kamera-Labor `devices`); zwei baugleiche Kameras
+  haengen daran.
+- Ein Befehl nur mit Index meint die Kamera an dieser Stelle der Liste, die der Helper
+  zuletzt gelesen hat. Hat sich die Liste geaendert, seit die Seite sie gelesen hat, ist das
+  eine andere Kamera; sicher ist nur der stable key (`capabilities.meeting.camera_keys`).
+- Bild-in-Bild nur mit Index auf eine Kamera, die nicht offen ist, bleibt am Listenplatz
+  haengen (ohne Geraet), bis es neu gesetzt wird.
+- Unter Windows liegen die Sitzungen weiter nach Listenplatz (Audit WIN-1, CTRL-12 dort
+  offen); `camera.pip_set` mit stable key wird dort beim Aufruf zum Index aufgeloest.
 - Bildstand-Wiederherstellung, Aufwach-Schonfrist und die Auftragsregeln im
   macOS-Backend wurden nicht am Geraet geprueft. In ctest laufen die echte
   Programmschleife mit der Test-Kamera, die reinen Regeln und die gemeinsame Kamera-Logik

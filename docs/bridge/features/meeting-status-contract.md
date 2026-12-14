@@ -92,6 +92,7 @@ heisst: der Stand der Engine ist gerade unbekannt, nicht "keine Engine". Siehe
     "active_camera_index": 0, // number|null, required, seit Bestand
     "pip_camera_index": null, // number|null, required, seit Bestand
     "pip_camera_stalled": false, // boolean, optional fuer aeltere Clients, seit ADR-0012 (macOS-PiP-Watchdog)
+    "pip_camera_stable_key": null, // string|null, optional fuer aeltere Clients, seit Dez 2026 (Kameras nach Geraet); Geraet der PiP-Kamera
     "active_camera_stable_key": "0x1420000046d0825", // string|null, optional fuer aeltere Clients, seit ADR-0012
     "cameras_open": [ { "camera_index": 0, "stable_key": "…", "frames": 1842, "last_frame_age_ms": 31, "pending": false } ], // array, optional fuer aeltere Clients, seit ADR-0012 ([] unter Windows); frames und last_frame_age_ms volatil
     "continuity": { "camera_sessions": { "0x1420000046d0825": { "session_token": "9f2c41ab-3", "opens": 2, "closes": 1 } }, "program_camera": { "current_ms": 31, "max_ms": 1820, "max_10s_ms": 40, "stale_total_ms": 1570 }, "vcam_raw_connects": 1, "ticks_without_camera_layer": 0 }, // object, optional fuer aeltere Clients, seit Dez 2026, volatil; siehe Kontinuitaets-Zaehler
@@ -531,6 +532,39 @@ Kontrakt:
   angeforderte geschlossen. Die Bridge meldet das als
   `capabilities.meeting.camera_set: "additive"`. Unter Windows fehlt das Feld:
   dort schliesst jede Aenderung alle Kameras.
+- Kameras nach Geraet (`capabilities.meeting.camera_keys`, macOS, seit Dez
+  2026; Verhalten in `meeting-camera-lifecycle.md`, Abschnitt "Kameras nach
+  Geraet"):
+  - `meeting_camera_program_select` und `meeting_camera_pip_set` nehmen
+    `stable_key` neben `camera_index`, `meeting_camera_open_set` nimmt
+    `camera_stable_keys` neben `camera_indices` (positionsgleich). Mit
+    Schluessel zaehlt das Geraet, auch wenn sich die Kameraliste umsortiert
+    hat; ein Schluessel, der nicht gelistet ist, wird abgelehnt
+    (`camera_program_select_failed`, `camera_pip_set_failed`; im Satz faellt
+    der Eintrag weg) und nie durch die Kamera am Index ersetzt. Ohne
+    Schluessel gilt der Index wie bisher. Den Index immer mitsenden, solange
+    es Bridges ohne das Flag gibt: sie lesen nur ihn.
+  - `meeting_camera_open_set` bewegt das Programm nicht, solange die Kamera
+    auf Sendung im Satz offen bleibt (auch nicht, wenn sie nicht die erste der
+    Anfrage ist). Oeffnet keine angefragte Kamera, antwortet
+    `camera_start_failed`, und nichts wird geschlossen:
+    `engine.camera_running` bleibt `true`, die Programmkamera bleibt. Enthaelt
+    der Satz die Kamera auf Sendung nicht mehr, bleibt sie bis zum ersten Bild
+    ihrer Nachfolgerin, hoechstens 4 s.
+  - Ergebnisse, zusaetzlich: `meeting_camera_start`, `meeting_camera_select`
+    und `meeting_camera_program_select` mit `stable_key` (die angesprochene
+    Kamera); `meeting_camera_open_set` mit `program_stable_key` und
+    `camera_stable_keys` (je angefragtem Eintrag das Geraet, `""` ohne
+    gelistete Kamera); `meeting_camera_pip_set` mit `pip_stable_key` und
+    `pip_open: boolean` (ob die Kamera offen ist; der Einsatz erscheint nur,
+    solange sie es ist). `camera_index: -1` ohne Schluessel schaltet
+    Bild-in-Bild aus.
+  - Status: `engine.pip_camera_stable_key`; `engine.active_camera_index`,
+    `engine.pip_camera_index` und `engine.cameras_open[].camera_index` sind
+    die Indizes der Kameraliste, die der Helper zuletzt gelesen hat. Die
+    Web-App liest die Programm- und die PiP-Kamera aus den Schluesseln.
+  - Ohne das Flag (Windows, aeltere Bridges) gelten Index und Verhalten wie
+    bisher; die Schluessel-Felder der Ergebnisse fehlen dann.
 - `meeting_camera_auto_director` mit `enabled: true` antwortet
   `auto_director_microphone_denied`, wenn das Mikrofon verweigert oder
   eingeschraenkt ist; `engine.microphone_permission_status` nennt den Stand
@@ -639,7 +673,8 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   "camera_rotation": true, // boolean, optional, seit Nov 2026; meeting_camera_rotation_set, nur macOS in v1
   "camera_uhd_portrait": { "fps": [25, 30] }, // object, optional, seit Nov 2026; 9:16 aus einer 4K-Kamera bei diesen Raten; nur macOS, Apple Silicon, >= 16 GB (seit 2026-12-09 ohne Schalter)
   "engine_stop_guard": true, // boolean, optional, seit Dez 2026; meeting_engine_stop kennt refuse_if_recording, alle Plattformen
-  "camera_set": "additive" // "additive", optional, seit Dez 2026; Kamerasatz aendert sich additiv (ADR-0012), nur macOS
+  "camera_set": "additive", // "additive", optional, seit Dez 2026; Kamerasatz aendert sich additiv (ADR-0012), nur macOS
+  "camera_keys": true // boolean, optional, seit Dez 2026; Kamera-Befehle und Status nennen Kameras nach Geraet (stable key), nur macOS
 }
 ```
 
@@ -656,6 +691,13 @@ nicht; die Web-App behandelt ein fehlendes Feld als "nicht unterstuetzt".
   faellt so lange aus. Windows meldet `additive` erst, wenn sein Backend
   nachgezogen und am Geraet geprueft ist (eine Zeile:
   `MEETING_CAMERA_SET_ADDITIVE_PLATFORMS`).
+- `camera_keys`: die Kamera-Befehle nehmen stable keys, der Helper haelt
+  Kameras nach Geraet und der Status nennt Programm- und PiP-Kamera per
+  stable key (Abschnitt "Kamerawechsel, `camera.select` und
+  Wiederherstellung"). Nur macOS. Unter Windows fehlt das Feld: dort liegen
+  die Kamera-Sitzungen weiter nach Listenplatz, und der Status nennt keine
+  Geraete; es kommt mit dem Windows-Paket dazu (eine Zeile:
+  `MEETING_CAMERA_KEYS_PLATFORMS`).
 - Die Plattform der Bridge steht nicht in `capabilities.meeting`, sondern
   daneben: `get_status.data.platform` (seit v0.27.2) und `platform` im
   Meeting-Status. Damit trennt die Web-App "Windows" (kein `camera_set`,

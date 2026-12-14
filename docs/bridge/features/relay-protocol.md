@@ -214,6 +214,11 @@ das Feld (siehe [meeting_engine_stop](#meeting_engine_stop)).
 (ADR-0012). Fehlt unter Windows, wo jede Änderung alle Kameras schließt und
 neu öffnet, und auf älteren Bridges. Die Plattform dazu steht in
 `data.platform` (oben), nicht in `capabilities.meeting`.
+`camera_keys` (optional, seit Dez 2026) – unter macOS: die Kamera-Befehle
+(`meeting_camera_program_select`, `meeting_camera_pip_set`,
+`meeting_camera_open_set`) nehmen stable keys neben dem Index, und der Status
+nennt Programm- und PiP-Kamera nach Gerät. Fehlt unter Windows und auf älteren
+Bridges; dort gilt der Index. Den Index immer mitsenden.
 
 #### mode_activate
 Die Web-App meldet den gewählten Modus; die Bridge stellt Studio-Verbindungen
@@ -375,7 +380,14 @@ bisherige Kamera auf Sendung (`camera_start_failed` / `camera_select_failed`
 mit Grund). `meeting_camera_open_set` ist unter macOS additiv
 (`capabilities.meeting.camera_set: "additive"`); unter Windows schliesst es
 alle Kameras und oeffnet den Satz neu. `meeting_camera_pip_set` und
-`meeting_camera_open_set` loesen jetzt einen Status-Push aus. Neue Fehlercodes:
+`meeting_camera_open_set` loesen jetzt einen Status-Push aus. Mit
+`capabilities.meeting.camera_keys` (macOS, seit Dez 2026) nehmen
+`meeting_camera_program_select` und `meeting_camera_pip_set` `stable_key`,
+`meeting_camera_open_set` `camera_stable_keys`; der Index reist mit, der
+Schluessel gilt. Ein unbekannter Schluessel wird abgelehnt
+(`camera_pip_set_failed` ist neu), `meeting_camera_open_set` bewegt das
+Programm nicht mehr und schliesst bei einem Fehlschlag nichts; neues
+Statusfeld `engine.pip_camera_stable_key`. Neue Fehlercodes:
 `auto_director_microphone_denied` (`meeting_camera_auto_director`). Neue
 additive Felder in `meeting_status.engine`: `active_camera_stable_key`,
 `cameras_open`, `pip_camera_stalled`, `microphone_permission_status`
