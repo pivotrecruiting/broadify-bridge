@@ -24,6 +24,10 @@ import {
   type MeetingCameraObservationT,
 } from "./meeting-camera-connection.js";
 import {
+  MeetingVirtualCameraConnectionTracker,
+  readVirtualCameraReadiness,
+} from "./meeting-virtual-camera-connection.js";
+import {
   isCameraWantedInSession,
   MeetingSessionStore,
   type MeetingSessionT,
@@ -1019,6 +1023,8 @@ export class MeetingHelperManager {
   private keyerRestoreConfig: Record<string, unknown> | null = null;
   /** The camera as an entry of the bridge's connection list (ADR-0014). */
   readonly cameraConnection = new MeetingCameraConnectionTracker();
+  /** The virtual camera as an entry of the bridge's connection list (ADR-0014). */
+  readonly virtualCameraConnection = new MeetingVirtualCameraConnectionTracker();
   private readonly cameraRestoreScheduler = new ReconnectScheduler({
     baseMs: CAMERA_RESTORE_RETRY_BASE_MS,
     maxMs: CAMERA_RESTORE_RETRY_MAX_MS,
@@ -1374,6 +1380,29 @@ export class MeetingHelperManager {
       cameraRetryDueAt: this.cameraRestoreScheduler.getNextRetryAt(),
       target: wanted ? this.resolveCameraTarget() : null,
     });
+    // Whatever moves the camera's entry (the helper's lifecycle, a status
+    // read) moves the virtual camera's too.
+    this.noteVirtualCameraConnection();
+  }
+
+  /** Tell the connection list what the manager knows about the virtual camera now. */
+  private noteVirtualCameraConnection(): void {
+    const running = this.state === "running";
+    const restartPending = this.restartTimer !== null || this.startPromise !== null;
+    const read = this.lastHelperRead;
+    this.virtualCameraConnection.observe({
+      wanted: this.shouldRestoreVirtualCamera,
+      helper: this.state,
+      helperError: this.lastError,
+      restartAttempt: running
+        ? 0
+        : Math.max(0, this.restartAttempts - (restartPending ? 1 : 0)),
+      restartDueAt: this.restartDueAt,
+      status:
+        running && read && read.client === this.client
+          ? readVirtualCameraReadiness(read.sections.virtualCamera)
+          : null,
+    });
   }
 
   /** The camera the recorded calls put on air, as far as they name it. */
@@ -1469,11 +1498,13 @@ export class MeetingHelperManager {
 
   noteVirtualCameraStarted(): void {
     this.shouldRestoreVirtualCamera = true;
+    this.noteVirtualCameraConnection();
     this.persistSession();
   }
 
   noteVirtualCameraStopped(): void {
     this.shouldRestoreVirtualCamera = false;
+    this.noteVirtualCameraConnection();
     this.persistSession();
   }
 

@@ -15,6 +15,7 @@ Code: `apps/bridge/src/services/connections/` (`connection-supervisor.ts`,
 | `graphics_output` | `graphics_output` | stage 5 |
 | `program_source` | `program_source` | stage 5 |
 | `meeting_camera` | `meeting_camera` | stage 8 |
+| `virtual_camera` | `virtual_camera` | stage 9 |
 
 One connection per kind today, with the kind as its id; the list and the
 state are built for several.
@@ -123,13 +124,46 @@ is off is there from the first poll on.
 The commands that carry a target stay what they are (`engine_connect`,
 `engine_disconnect`): they set and clear `desired` as well.
 
+### The virtual camera
+
+The virtual camera ("Broadify Camera", what Teams or Zoom read) is desired
+from the moment it is armed: by the engine start, which arms it in the
+background, or by `meeting_output_configure` (target `virtual_camera`, action
+`start`), until `stop` or a stop of the engine by the operator. It comes back
+with the helper after a crash and with the bridge after a restart, like the
+camera (the session on disk carries it). Its entry is read-only
+(`connection_not_switchable`): `meeting_output_configure` also carries the
+helper's guidance when the system does not offer the camera yet.
+`MeetingVirtualCameraConnectionTracker` turns what the manager knows into the
+list's vocabulary; the status of the virtual camera comes with every status
+read of the running helper (macOS: the camera extension, `running` with
+`code` and `message`; Windows: the helper's own camera, `active`,
+`supported`, `last_error`):
+
+| Phase | When |
+|---|---|
+| `connected` | it is armed, the helper runs and the status says the system offers it |
+| `connecting` | the helper starts or restarts; its status is not read yet; or it is armed and the system does not offer it (`last_error` carries the helper's code, for example `user_activation_required`, and its text). Nothing tries on a timer in that case: the operator's step or the next start ends it |
+| `waiting` | the helper crashed and its restart is scheduled (`last_error.code: helper_crashed`, `next_attempt_at`) |
+| `off` | it is not armed |
+
+`connected` does not say that a program reads the camera; that is
+`engine.vcam_clients` of the meeting status. An arm in the background that
+fails leaves the entry `off` (the failure is published as a meeting error
+event, as before).
+
+Both entries of the meeting helper (camera, virtual camera) share
+`DerivedConnectionTracker` (`services/connections/`): the times, the kept
+error, the counters and the change detection of a list entry whose owner is
+not a `ConnectionSupervisor`.
+
 ## Capability
 
 `get_status.capabilities.connections`: `{ state_model: 1, connects_on_start }`.
 Absent on older bridges; a web app then reads the older engine status.
 `connects_on_start` lists the kinds whose desired connections the bridge
 connects at its own start, without `mode_activate`: `["engine",
-"graphics_output", "program_source", "meeting_camera"]`. A kind that is missing there is
+"graphics_output", "program_source", "meeting_camera", "virtual_camera"]`. A kind that is missing there is
 restored only on `mode_activate` (the program source never was: an older
 bridge selects it once at its start and does not keep trying).
 

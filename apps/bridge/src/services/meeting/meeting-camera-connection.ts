@@ -1,16 +1,13 @@
-import type {
-  ConnectionErrorT,
-  ConnectionPhaseT,
-  ConnectionStateT,
-  ConnectionTargetT,
-} from "@broadify/protocol";
+import type { ConnectionStateT } from "@broadify/protocol";
 import {
   CONNECTION_NOT_SWITCHABLE,
   ConnectionRegistryError,
-  toConnectionStats,
   type RegisteredConnectionT,
 } from "../connections/connection-registry.js";
-import { ConnectionStats } from "../shared/connection-stats.js";
+import {
+  DerivedConnectionTracker,
+  type DerivedConnectionT,
+} from "../connections/derived-connection-tracker.js";
 
 /** Id of the meeting camera; the only one of its kind today. */
 export const MEETING_CAMERA_CONNECTION_ID = "meeting_camera";
@@ -46,16 +43,9 @@ export type MeetingCameraObservationT = {
   target: { stable_key?: string; camera_index?: number } | null;
 };
 
-type DerivedT = {
-  phase: ConnectionPhaseT;
-  attempt: number;
-  nextAttemptAt: number | null;
-  error: { code: string; message: string } | null;
-};
+const OFF: DerivedConnectionT = { phase: "off", attempt: 0, nextAttemptAt: null, error: null };
 
-const OFF: DerivedT = { phase: "off", attempt: 0, nextAttemptAt: null, error: null };
-
-function derive(observation: MeetingCameraObservationT): DerivedT {
+function derive(observation: MeetingCameraObservationT): DerivedConnectionT {
   if (!observation.wanted) {
     return OFF;
   }
@@ -146,96 +136,39 @@ type TrackerDepsT = {
  *
  * The meeting helper manager keeps owning the camera: it starts the helper,
  * restarts it after a crash and opens the camera again. The tracker only
- * turns what the manager observes into the list's vocabulary, remembers when
- * a phase began and counts losses and returns. It holds no timer and calls
- * nothing.
+ * turns what the manager observes into the list's vocabulary
+ * (`DerivedConnectionTracker` keeps the times and the counters). It holds no
+ * timer and calls nothing.
  */
 export class MeetingCameraConnectionTracker {
-  private readonly now: () => number;
-  private readonly stats: ConnectionStats;
-  private readonly listeners = new Set<() => void>();
-  private derived: DerivedT = OFF;
-  private desired = false;
-  private since: number;
-  private target: ConnectionTargetT | null = null;
-  private lastError: ConnectionErrorT | null = null;
-  private signature = "";
+  private readonly tracker: DerivedConnectionTracker;
 
   constructor(deps: TrackerDepsT = {}) {
-    this.now = deps.now ?? Date.now;
-    this.stats = new ConnectionStats({ now: this.now });
-    this.since = this.now();
+    this.tracker = new DerivedConnectionTracker({
+      id: MEETING_CAMERA_CONNECTION_ID,
+      kind: "meeting_camera",
+      now: deps.now,
+    });
   }
 
   /** Take in what the manager knows now; listeners hear of a change. */
   observe(observation: MeetingCameraObservationT): void {
-    const next = derive(observation);
-    const now = this.now();
-
-    for (let failed = this.derived.attempt; failed < next.attempt; failed += 1) {
-      this.stats.attemptFailed(next.error?.message ?? null);
-    }
-    this.stats.observe(next.phase === "connected", {
-      requested: !observation.wanted,
-      error: next.error?.message ?? null,
+    this.tracker.apply({
+      desired: observation.wanted,
+      derived: derive(observation),
+      target:
+        observation.wanted && observation.target
+          ? { kind: "meeting_camera", ...observation.target }
+          : null,
     });
-
-    if (next.phase !== this.derived.phase) {
-      this.since = now;
-    }
-    if (!next.error) {
-      this.lastError = null;
-    } else if (
-      this.lastError?.code !== next.error.code ||
-      this.lastError.message !== next.error.message
-    ) {
-      this.lastError = { ...next.error, at: now };
-    }
-    this.derived = next;
-    this.desired = observation.wanted;
-    this.target =
-      observation.wanted && observation.target
-        ? { kind: "meeting_camera", ...observation.target }
-        : null;
-
-    const signature = JSON.stringify([
-      this.desired,
-      next.phase,
-      next.attempt,
-      next.nextAttemptAt,
-      this.lastError?.code ?? null,
-      this.lastError?.message ?? null,
-      this.target,
-    ]);
-    if (signature === this.signature) {
-      return;
-    }
-    this.signature = signature;
-    for (const listener of [...this.listeners]) {
-      listener();
-    }
   }
 
   getState(): ConnectionStateT {
-    return {
-      id: MEETING_CAMERA_CONNECTION_ID,
-      kind: "meeting_camera",
-      desired: this.desired,
-      phase: this.derived.phase,
-      since: this.since,
-      target: this.target,
-      attempt: this.derived.attempt,
-      next_attempt_at: this.derived.nextAttemptAt,
-      last_error: this.lastError,
-      stats: toConnectionStats(this.stats.snapshot()),
-    };
+    return this.tracker.getState();
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
+    return this.tracker.subscribe(listener);
   }
 }
 

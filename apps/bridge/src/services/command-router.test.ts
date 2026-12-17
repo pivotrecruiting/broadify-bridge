@@ -435,6 +435,7 @@ describe("command-router", () => {
               "graphics_output",
               "program_source",
               "meeting_camera",
+              "virtual_camera",
             ],
           },
         }),

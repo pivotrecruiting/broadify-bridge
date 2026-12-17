@@ -63,5 +63,9 @@ Resolution:
   connection-list test of the connection chain); restored calls with the highest place: the restore test
   fails; a stop that clears everything: the stop test fails.
 
+## Later merges into this branch
+- 2026-12-17: `feature/meeting-virtual-camera-connection` (b812643d, the virtual camera as an entry of the connection
+  list). Git reported one overlap, this file; no source file conflicted. Checks after the merge: see the merge commit.
+
 ## Not verified
 - Nothing was seen on a device, in the running app or in a browser.
