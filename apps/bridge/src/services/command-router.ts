@@ -95,7 +95,13 @@ export interface RelayCommandResult {
  */
 const CONNECTIONS_CAPABILITIES: ConnectionsCapabilitiesT = {
   state_model: 1,
-  connects_on_start: ["engine", "graphics_output", "program_source", "meeting_camera"],
+  connects_on_start: [
+    "engine",
+    "graphics_output",
+    "program_source",
+    "meeting_camera",
+    "virtual_camera",
+  ],
 };
 export class CommandRouter {
   /**

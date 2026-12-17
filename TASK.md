@@ -1,71 +1,50 @@
-# Task: The camera comes back with the bridge (`feature/meeting-session-restore-on-start`)
+# Task: The virtual camera as an entry of the connection list (`feature/meeting-virtual-camera-connection`)
 
 ## Raw request
-Gabriel (2026-12-12), asked whether the camera should come back on its own after a bridge restart when it ran
-before (the camera plan said no so far; mixer and output do it since ADR-0014): "Ja, wenn sie vorher lief".
-The question named the consequence: the camera light can come on by itself after the bridge starts.
-
-Local commits only; nothing is pushed; no bridge, helper or camera is started.
+Product owner, 2026-12-17: on the redesigned connections page the row "Virtual camera" said "not active" and it
+was unclear when it becomes active; its status followed a switch in the scene, not the real state. Agreed: the
+bridge reports the real state of the virtual camera as an entry of its connection list, and the web app switches it
+from the connections page. This branch is the bridge part.
 
 ## Context
-- Customer / project: broadify bridge (public repo)
-- Worktree / branch: worktree `connection-stats`, `feature/meeting-session-restore-on-start`, stacked on
-  `feature/meeting-camera-connection`
-- Base branch: dev (20729e65 = v0.27.3-rc.32)
-- Zones touched: new `services/meeting/meeting-session-store.ts`, `services/meeting/meeting-helper-manager.ts`
-  (persist, `restoreOnBoot`), `server.ts` (start hook), `services/command-router.ts` (capability), tests,
-  docs (connection list, continuity contract, ADR-0013 and ADR-0014).
-- Not touched: the native helper, command payloads, the web app.
-- Changes an assumption of the camera plan (no session on disk, no return after a bridge restart); recorded
-  in ADR-0013 with the date and the owner's decision.
+- Worktree / branch: worktree `connection-stats`, `feature/meeting-virtual-camera-connection`, stacked on
+  `feature/meeting-session-restore-on-start` (70955584). Local commits only; nothing is pushed; no bridge, helper or
+  app was started.
+- Built on what is there: the manager already knows whether the virtual camera is armed
+  (`shouldRestoreVirtualCamera`: set by the engine start's background arm and by `meeting_output_configure`, carried
+  by the session on disk) and reads its status with every status read (`client.virtualCameraStatus()`). Nothing new
+  is asked of the helper.
 
 ## Plan
-1. `MeetingSessionStore`: the image the manager already replays after a helper crash (start options, last
-   camera calls, merged keyer config, virtual camera on) as a small JSON file under `<userData>/meeting/`.
-   Serialized writes, strict schema on load, size limit, never throws.
-2. The manager writes it while an engine session runs (start, camera call, camera stop, keyer, virtual
-   camera). A stop by the operator removes it; the bridge's shutdown keeps it.
-3. `restoreOnBoot()` from the server's start hook: a session with a camera on air is started with its
-   options and replayed (keyer first, then camera, then virtual camera, as after a crash). A helper that
-   does not start is tried again through the crash path. An engine without a camera is not started.
-4. Capability `connects_on_start` lists `meeting_camera`.
+- Protocol: connection kind `virtual_camera`, target `{ kind: "virtual_camera" }`.
+- `DerivedConnectionTracker` (`services/connections/`): the mechanics the camera's tracker had (times, kept error,
+  counters, change detection), shared. The camera's tracker is ported onto it without a change of behaviour.
+- `meeting-virtual-camera-connection.ts`: reads the status of both platforms (`readVirtualCameraReadiness`), derives
+  the phase, read-only entry (`connection_not_switchable`: it is switched with `meeting_output_configure`).
+- Manager: observes the virtual camera wherever it observes the camera, and when it is armed or disarmed.
+- Capability `connects_on_start` names `virtual_camera`.
 
 ## Acceptance criteria
-1. The file holds start options, camera calls, keyer config and virtual camera, follows the operator's
-   changes, is removed by an operator stop and kept through a shutdown; nothing is written before an engine
-   start.
-2. At the start a session with a camera is brought back with the same format and replayed; without a file,
-   and for a session without a camera, nothing starts.
-3. A helper that does not start is tried again and restored once it runs; an engine someone started
-   meanwhile is left alone; nothing happens during a shutdown; the restore does not delete the file.
-4. A file that is not a session of this bridge (no JSON, other version, unknown call, wrong types, too
-   large) is ignored.
-5. `npm run lint` and the bridge's jest suite pass; no test leaves a file outside its own temp directory.
+- [x] The list carries `virtual_camera`: off while not armed; connected when armed, the helper runs and the status
+      says the system offers it; connecting with the helper's code and text while the system does not offer it;
+      waiting with the next attempt while the crashed helper is restarted.
+- [x] Armed from the saved session at a bridge start: desired again.
+- [x] The camera's entry behaves as before (its 17 tests unchanged and green).
+- [x] `npm run lint` clean, `npm run test:jest` green.
 
-## Review
-- Round: 1/3
-- Verdict: PASS
-- Must-fix (open): none
-- Notes (non-blocking):
-  - The camera light can come on by itself when the bridge starts (also with "start at login" on), if the
-    camera ran when the bridge last ended and the operator did not stop the engine. That is the decision;
-    the device session should show how it feels.
-  - Screen sharing and recording are not restored (consent-like actions, one file per recording).
-  - The camera calls are replayed as the web app sent them. Where they name the camera only by its list
-    position, a reordered camera list after a reboot can pick another device; stage 3b of the camera plan
-    (devices instead of list positions) removes that.
-  - Three test files now mock the session store, so a manager under test never writes a real file.
-  - Not seen on a device, not on Windows.
-- Handoff to human (if any): device session: start the camera, quit the bridge, start it again without a
-  browser, and see the camera (and the virtual camera) come back; then stop the engine, restart the bridge,
-  and see that nothing starts.
+## Verification (2026-12-17)
+- `npm run lint`: exit 0.
+- `npm run test:jest`: 267 suites, 3827 tests passed (base: 266 suites, 3807). The one failure on the first full
+  run was the pinned capability block, updated on purpose.
+- New: `meeting-virtual-camera-connection.test.ts` (14 tests), 6 tests in `meeting-helper-manager.session.test.ts`
+  ("the virtual camera in the connection list") and one more assertion in the restore test.
+- Before: with the call that moves the virtual camera's entry removed from the manager, 6 tests fail (5 of the new
+  ones and the restore test); restored afterwards.
+- No native file changed; `npm run test:meeting-helper-native` was not run.
 
-## Verification
-- [x] Tests pass: `npm run test:jest`: 266 suites, 3807 tests passed; no session file left in the temp
-  directory afterwards.
-- [x] Lint pass: `npm run lint`: exit code 0. `tsc --noEmit -p apps/bridge` reports nothing in the touched
-  production files.
-- [x] New behaviour red before, green after: with the manager of the previous commit 11 of the 13 new
-  session tests failed (every write and every restore case); with the change all pass. The store's 14 tests
-  came with the store.
-- Not run: no bridge, helper or camera started.
+## Not verified
+- Nothing was seen on a device. Whether the macOS status really flips to `running: true` once the extension is
+  approved, and what it says on a machine where it never was installed, is taken from `vcam-helper.ts`.
+- Windows: `output.vcam.status` is read as documented (`active`, `supported`, `last_error`); not run.
+- An arm in the background that fails leaves the entry `off` (no reason in the list); only the explicit start
+  through `meeting_output_configure` marks it as wanted when the helper answers with guidance.

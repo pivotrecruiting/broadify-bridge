@@ -5,6 +5,7 @@ import { createEngineConnection } from "../engine/engine-connection.js";
 import { graphicsManager } from "../graphics/graphics-manager.js";
 import { createGraphicsOutputConnection } from "../graphics/graphics-output-connection.js";
 import { createMeetingCameraConnection } from "../meeting/meeting-camera-connection.js";
+import { createMeetingVirtualCameraConnection } from "../meeting/meeting-virtual-camera-connection.js";
 import { meetingHelperManager } from "../meeting/meeting-helper-manager.js";
 import { pgmHelperManager } from "../pgm/pgm-helper-manager.js";
 import { createProgramSourceConnection } from "../pgm/program-source-connection.js";
@@ -37,4 +38,9 @@ connectionRegistry.register(createGraphicsOutputConnection(graphicsManager));
 connectionRegistry.register(createProgramSourceConnection(pgmHelperManager));
 connectionRegistry.register(
   createMeetingCameraConnection(meetingHelperManager.cameraConnection)
+);
+connectionRegistry.register(
+  createMeetingVirtualCameraConnection(
+    meetingHelperManager.virtualCameraConnection
+  )
 );

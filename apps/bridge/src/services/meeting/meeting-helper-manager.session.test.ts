@@ -418,6 +418,129 @@ describe("meeting-helper-manager: the session the bridge keeps", () => {
     });
   });
 
+  describe("the virtual camera in the connection list", () => {
+    type StatusInternalsT = InternalsT & {
+      client: unknown;
+      publishStatus: (reason: string, force: boolean) => Promise<void>;
+    };
+
+    /** A running helper whose status reports the given virtual camera status. */
+    const createManagerWithVirtualCamera = (virtualCamera: Record<string, unknown>) => {
+      const manager = new MeetingHelperManager();
+      const internals = manager as unknown as StatusInternalsT;
+      const state = { virtualCamera };
+      internals.client = {
+        getState: jest.fn(async () => ({ camera_running: true })),
+        framebusStatus: jest.fn(async () => ({})),
+        keyerGet: jest.fn(async () => ({})),
+        recordingStatus: jest.fn(async () => ({ recording: null })),
+        virtualCameraStatus: jest.fn(async () => state.virtualCamera),
+      };
+      internals.state = "running";
+      return { manager, internals, state };
+    };
+
+    it("is off while nobody switched it on, also when the extension is active", async () => {
+      const { manager, internals } = createManagerWithVirtualCamera({ running: true });
+
+      await internals.publishStatus("test", true);
+
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        desired: false,
+        phase: "off",
+        target: null,
+      });
+    });
+
+    it("is connected once it is switched on and the status says the system offers it", async () => {
+      const { manager, internals } = createManagerWithVirtualCamera({ running: true });
+
+      manager.noteVirtualCameraStarted();
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        desired: true,
+        phase: "connecting",
+      });
+
+      await internals.publishStatus("test", true);
+
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        desired: true,
+        phase: "connected",
+        target: { kind: "virtual_camera" },
+        last_error: null,
+      });
+    });
+
+    it("says why the system does not offer it although it is switched on", async () => {
+      const { manager, internals } = createManagerWithVirtualCamera({
+        running: false,
+        requiresUserApproval: true,
+        code: "user_activation_required",
+        message: "Allow the camera extension in System Settings.",
+      });
+      manager.noteVirtualCameraStarted();
+
+      await internals.publishStatus("test", true);
+
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        desired: true,
+        phase: "connecting",
+        last_error: {
+          code: "user_activation_required",
+          message: "Allow the camera extension in System Settings.",
+        },
+      });
+    });
+
+    it("follows the status when the system starts to offer it", async () => {
+      const { manager, internals, state } = createManagerWithVirtualCamera({
+        running: false,
+        code: "user_activation_required",
+        message: "Allow the camera extension in System Settings.",
+      });
+      manager.noteVirtualCameraStarted();
+      await internals.publishStatus("test", true);
+
+      state.virtualCamera = { running: true };
+      await internals.publishStatus("test", true);
+
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        phase: "connected",
+        last_error: null,
+      });
+    });
+
+    it("is off again once it is switched off", async () => {
+      const { manager, internals } = createManagerWithVirtualCamera({ running: true });
+      manager.noteVirtualCameraStarted();
+      await internals.publishStatus("test", true);
+
+      manager.noteVirtualCameraStopped();
+
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        desired: false,
+        phase: "off",
+      });
+      expect(manager.virtualCameraConnection.getState().stats).toMatchObject({
+        connects: 1,
+        drops: 0,
+      });
+    });
+
+    it("is off after the operator stopped the engine", async () => {
+      const { manager, internals } = createManagerWithVirtualCamera({ running: true });
+      manager.noteVirtualCameraStarted();
+      await internals.publishStatus("test", true);
+
+      await manager.stop();
+
+      expect(manager.virtualCameraConnection.getState()).toMatchObject({
+        desired: false,
+        phase: "off",
+      });
+    });
+  });
+
   describe("the session on disk", () => {
     /** The session store, in memory. */
     const createStore = (initial: MeetingSessionT | null = null) => {
@@ -552,6 +675,11 @@ describe("meeting-helper-manager: the session the bridge keeps", () => {
         expect(manager.cameraConnection.getState()).toMatchObject({
           desired: true,
           target: { kind: "meeting_camera", stable_key: "cam-1" },
+        });
+        // The saved session had the virtual camera on: it is wanted again.
+        expect(manager.virtualCameraConnection.getState()).toMatchObject({
+          desired: true,
+          target: { kind: "virtual_camera" },
         });
         expect(mockLogger.info).toHaveBeenCalledWith(
           "[Meeting] Restoring the meeting session of the last bridge run (camera was on)",
