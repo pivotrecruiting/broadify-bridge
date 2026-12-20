@@ -83,6 +83,7 @@ set(MEETING_HELPER_SOURCES
   Shared/src/framebus_writer.c
   src/capture/camera_source.cpp
   src/capture/camera_capture_plan.cpp
+  src/capture/camera_open_jobs.cpp
   src/capture/camera_synthetic.cpp
   src/capture/capture_format_selection.cpp
   src/capture/liveness_watchdog.cpp
@@ -146,6 +147,9 @@ if(APPLE)
   list(APPEND MEETING_HELPER_SOURCES
     src/capture/avfoundation_capture_format.mm
     src/capture/camera_avfoundation.mm
+    # The camera set logic camera_avfoundation.mm runs on (platform-neutral;
+    # the Media Foundation backend moves onto it in Windows package 1).
+    src/capture/camera_set_controller.cpp
     src/capture/screen_capture_sck.mm
     src/lab/camera_lab_avfoundation.mm
     src/compose/metal_compositor.mm
@@ -505,6 +509,21 @@ if(MEETING_HELPER_BUILD_TESTS)
   add_executable(camera_warm_switch_test
     tests/camera_warm_switch_test.cpp
   )
+  # The camera set logic of the multi-session backends (CameraSetController:
+  # additive set, warm switch, reopen jobs and their completion) on a fake
+  # session backend, and the same calls on the test camera.
+  add_executable(camera_set_controller_test
+    tests/camera_set_controller_test.cpp
+    src/capture/camera_set_controller.cpp
+    src/capture/camera_synthetic.cpp
+  )
+  # The control calls that open cameras as jobs off the control thread
+  # (CameraOpenJobs: one pending job per key, stop, the lock a call runs
+  # under); no camera, a job is a function.
+  add_executable(camera_open_jobs_test
+    tests/camera_open_jobs_test.cpp
+    src/capture/camera_open_jobs.cpp
+  )
   # The scriptable test camera (also the helper's --synthetic-cameras mode).
   add_executable(camera_synthetic_test
     tests/camera_synthetic_test.cpp
@@ -652,6 +671,7 @@ if(MEETING_HELPER_BUILD_TESTS)
   set(CONTROL_SERVER_TEST_SOURCES
     tests/control_server_test.cpp
     src/capture/camera_capture_plan.cpp
+    src/capture/camera_open_jobs.cpp
     src/common/options.cpp
     src/control/control_server.cpp
     src/live/program_stream_stub.cpp
@@ -721,6 +741,8 @@ if(MEETING_HELPER_BUILD_TESTS)
     camera_reopen_policy_test
     camera_set_plan_test
     camera_warm_switch_test
+    camera_set_controller_test
+    camera_open_jobs_test
     camera_synthetic_test
     camera_lab_test
     continuity_counters_test
@@ -786,6 +808,11 @@ if(MEETING_HELPER_BUILD_TESTS)
       target_link_libraries(${helper_test} PRIVATE "-framework Accelerate")
     endif()
     if(NOT WIN32 AND (helper_test STREQUAL "liveness_watchdog_test" OR
+                      helper_test STREQUAL "camera_set_controller_test" OR
+                      helper_test STREQUAL "camera_open_jobs_test" OR
+                      helper_test STREQUAL "camera_synthetic_test" OR
+                      helper_test STREQUAL "control_server_test" OR
+                      helper_test STREQUAL "program_stream_rpc_test" OR
                       helper_test STREQUAL "recorder_frame_mailbox_test"))
       target_link_libraries(${helper_test} PRIVATE pthread)
     endif()
@@ -794,6 +821,9 @@ if(MEETING_HELPER_BUILD_TESTS)
   # A lab that waits for a probe before it reads frames blocks on the fake
   # clock; the timeout turns that into a failure.
   set_tests_properties(camera_lab_test PROPERTIES TIMEOUT 60)
+  # Real threads and real waits (reopen backoff, first-frame waits): a call
+  # that never returns is a failure, not a hang.
+  set_tests_properties(camera_set_controller_test PROPERTIES TIMEOUT 120)
 
   if(WIN32)
     target_include_directories(shm_frame_reader_no_frame_test PRIVATE src)
@@ -859,8 +889,10 @@ if(MEETING_HELPER_BUILD_TESTS)
     target_link_libraries(frame_pipeline_loop_test PRIVATE pthread dl)
   endif()
   add_test(NAME frame_pipeline_loop_test COMMAND frame_pipeline_loop_test)
+  # About sixty seconds of wall time (stall windows and slow-start waits in
+  # real time); the timeout leaves room for a loaded machine.
   set_tests_properties(frame_pipeline_loop_test PROPERTIES
-    TIMEOUT 60
+    TIMEOUT 120
     ENVIRONMENT "BROADIFY_MEETING_GPU_COMPOSITOR=0;BROADIFY_MEETING_GPU_COMPOSITOR_D3D11=0"
   )
 

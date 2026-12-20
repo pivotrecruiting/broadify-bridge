@@ -295,4 +295,97 @@ describe("GraphicsOutputTransitionService", () => {
       });
     });
   });
+
+  describe("recovery of the output that is already configured", () => {
+    // The device of the configured output was unplugged: its helper is gone,
+    // and every attempt to start it fails until the device is back.
+    const createUnpluggedRuntime = () => {
+      const deadAdapter = {
+        ...mockAdapter,
+        configure: jest.fn().mockRejectedValue(new Error("DeckLink device not found")),
+        stop: jest.fn().mockResolvedValue(undefined),
+      };
+      const runtime = {
+        outputConfig: baseConfig,
+        frameBusConfig: mockFrameBusConfig,
+        outputAdapter: deadAdapter,
+      };
+      const nextAdapter = {
+        ...mockAdapter,
+        configure: jest.fn().mockRejectedValue(new Error("DeckLink device not found")),
+        stop: jest.fn().mockResolvedValue(undefined),
+      };
+      const clearPersistedConfig = jest.fn().mockResolvedValue(undefined);
+      const persistConfig = jest.fn().mockResolvedValue(undefined);
+      const service = new GraphicsOutputTransitionService({
+        getRenderer: () => mockRenderer as never,
+        getRuntime: () => runtime as never,
+        setRuntime: jest.fn((next: typeof runtime) => {
+          Object.assign(runtime, next);
+        }) as never,
+        selectOutputAdapter: jest.fn().mockResolvedValue(nextAdapter),
+        persistConfig,
+        clearPersistedConfig,
+        resolveFrameBusConfig: jest.fn().mockReturnValue(mockFrameBusConfig),
+        buildRendererConfig: jest.fn().mockReturnValue(mockRendererConfig),
+        logFrameBusConfigChange: jest.fn(),
+        ownsProcessFrameBusEnv: true,
+      });
+      return { service, runtime, deadAdapter, nextAdapter, clearPersistedConfig, persistConfig };
+    };
+
+    it("keeps the saved output config when the device is still gone", async () => {
+      const { service, clearPersistedConfig, runtime } = createUnpluggedRuntime();
+
+      await expect(
+        service.runAtomicTransition(baseConfig, { recovery: true }),
+      ).rejects.toMatchObject({
+        name: "GraphicsOutputTransitionError",
+        stage: "next_adapter_configure",
+      });
+
+      // The operator's choice stays on disk: the bridge restores it after a
+      // restart and keeps trying until the device is back.
+      expect(clearPersistedConfig).not.toHaveBeenCalled();
+      expect(runtime.outputConfig).toBe(baseConfig);
+    });
+
+    it("does not start the dead output again as a rollback", async () => {
+      const { service, deadAdapter, nextAdapter } = createUnpluggedRuntime();
+
+      await service.runAtomicTransition(baseConfig, { recovery: true }).catch(() => undefined);
+
+      expect(deadAdapter.configure).not.toHaveBeenCalled();
+      expect(nextAdapter.stop).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports no failed rollback for a recovery attempt that failed", async () => {
+      const { service } = createUnpluggedRuntime();
+
+      await expect(
+        service.runAtomicTransition(baseConfig, { recovery: true }),
+      ).rejects.toMatchObject({
+        message: expect.not.stringContaining("rollback_failed"),
+      });
+    });
+
+    it("still rolls back and clears as before for a config the operator applied", async () => {
+      const { service, deadAdapter, clearPersistedConfig } = createUnpluggedRuntime();
+
+      await service.runAtomicTransition(baseConfig).catch(() => undefined);
+
+      expect(deadAdapter.configure).toHaveBeenCalledTimes(1);
+      expect(clearPersistedConfig).toHaveBeenCalledTimes(1);
+    });
+
+    it("takes the output over and saves it when the device is back", async () => {
+      const { service, nextAdapter, persistConfig, runtime } = createUnpluggedRuntime();
+      nextAdapter.configure.mockResolvedValue(undefined);
+
+      await service.runAtomicTransition(baseConfig, { recovery: true });
+
+      expect(persistConfig).toHaveBeenCalledWith(baseConfig);
+      expect(runtime.outputAdapter).toBe(nextAdapter);
+    });
+  });
 });

@@ -14,6 +14,12 @@ type ElectronApi = {
   appGetVersion: () => Promise<EventPayloadMapping["appGetVersion"]>;
   bridgeGetProfile: () => Promise<EventPayloadMapping["bridgeGetProfile"]>;
   bridgeAcceptTerms: () => Promise<EventPayloadMapping["bridgeAcceptTerms"]>;
+  bridgeGetLaunchAtLogin: () => Promise<
+    EventPayloadMapping["bridgeGetLaunchAtLogin"]
+  >;
+  bridgeSetLaunchAtLogin: (
+    enabled: boolean
+  ) => Promise<EventPayloadMapping["bridgeSetLaunchAtLogin"]>;
   bridgeSetName: (
     bridgeName: string
   ) => Promise<EventPayloadMapping["bridgeSetName"]>;
@@ -87,6 +93,9 @@ electron.contextBridge.exposeInMainWorld("electron", {
   appGetVersion: () => ipcInvoke("appGetVersion"),
   bridgeGetProfile: () => ipcInvoke("bridgeGetProfile"),
   bridgeAcceptTerms: () => ipcInvoke("bridgeAcceptTerms"),
+  bridgeGetLaunchAtLogin: () => ipcInvoke("bridgeGetLaunchAtLogin"),
+  bridgeSetLaunchAtLogin: (enabled: boolean) =>
+    ipcInvoke("bridgeSetLaunchAtLogin", enabled),
   bridgeSetName: (bridgeName: string) =>
     ipcInvoke("bridgeSetName", bridgeName),
   bridgeStart: (config: BridgeConfig) => ipcInvoke("bridgeStart", config),

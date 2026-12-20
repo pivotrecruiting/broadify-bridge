@@ -1,16 +1,20 @@
 #pragma once
 
 #include "capture/camera_capture_plan.h"
+#include "capture/camera_source.h"
 #include "keyer/keyer.h"
 #include "state/continuity_counters.h"
 
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 
 namespace broadify::meeting {
+
+class CameraOpenJobs;
 
 // Zero-config default: "balanced" is the auto profile — the keyer chain picks
 // the best Vision tier the machine sustains and steps down on its own. Users
@@ -89,9 +93,11 @@ struct MeetingState {
   // stable_key as camera.rotation.set received it; 0 is not stored. The
   // bridge owns the persistent copy and replays it into every new helper.
   std::map<std::string, uint32_t> cameraRotations;
-  // The same rotations by camera index of the current enumeration, for the
-  // pipeline (it never enumerates). Refreshed by the control server whenever
-  // it lists cameras for a start or a rotation change.
+  // The same rotations by camera index of the enumeration the control server
+  // last made for a start or a rotation change: only for a backend that does
+  // not name its cameras by device (Windows until its package). Where the
+  // backend names the device, cameraRotations is read by its stable key
+  // (cameraRotationDegreesLocked).
   std::map<int, uint32_t> cameraRotationByIndex;
   // Capture plan of the program camera as last opened (planCameraCapture);
   // `planned` false until the first camera start. Read by state.get for
@@ -106,13 +112,18 @@ struct MeetingState {
   // it when the switch ends otherwise (settlePendingProgramCameraPlanLocked).
   // A control call that records a program plan, or ends the switch, drops it.
   struct PendingProgramCameraPlan {
-    int cameraIndex = -1;
+    // The awaited camera: by device where the backend names it, with the
+    // list index it had when the switch was asked for.
+    CameraRef camera;
     CameraCapturePlan plan;
   };
   std::optional<PendingProgramCameraPlan> pendingProgramCameraPlan;
-  // The reason each camera of the open set gives on its own plan, by camera
-  // index (rememberCameraPlanReasons): state.get names it for the camera in
-  // the program; the requested size stays the one the set was opened at.
+  // The reason each camera of the open set gives on its own plan
+  // (rememberCameraPlanReasons): state.get names it for the camera in the
+  // program; the requested size stays the one the set was opened at. By
+  // stable key, and by camera index for a backend that does not name its
+  // cameras by device (cameraPlanReasonLocked).
+  std::map<std::string, CameraUpscaleReason> cameraPlanReasonByStableKey;
   std::map<int, CameraUpscaleReason> cameraPlanReasonByIndex;
   bool cameraRunning = false;
   // A camera was on air and no camera.stop followed: set by the program loop
@@ -136,8 +147,12 @@ struct MeetingState {
   // meanwhile, although camera_stalled from before that session still shows.
   bool programCameraStarting = false;
   int activeCameraIndex = -1;
-  // Conference: a second open camera drawn as picture-in-picture (-1 = off).
+  // Conference: a second open camera drawn as picture-in-picture. Named by
+  // its device (camera.pip_set with a stable key, or the open camera its
+  // index named); the index is the one the call resolved to and is what a
+  // backend without device names goes by. Off: empty key and index -1.
   int pipCameraIndex = -1;
+  std::string pipCameraStableKey;
   // The same for the PiP camera (macOS; Windows reports no per-camera
   // frames); state.get: pip_camera_stalled.
   bool pipCameraStalled = false;
@@ -242,27 +257,66 @@ struct MeetingState {
   CameraRenderState cameraRender;
   // state.get continuity; lock-free, so `mutex` is not needed for it.
   ContinuityCounters continuity;
+  // The control calls that open cameras, run as jobs off the control thread
+  // (capture/camera_open_jobs.h, rule R9); created by the control server with
+  // the first one. Last member: it is destroyed first, and that waits for
+  // the job whose call still runs, which uses this state.
+  std::shared_ptr<CameraOpenJobs> cameraOpenJobs;
 };
 
 // Settles MeetingState::pendingProgramCameraPlan against the backend: once
-// its camera is the program (`programIndex`, CameraSource::activeCameraIndex)
-// its plan becomes the program plan; once no switch waits for that camera
-// (`pendingIndex`, CameraSource::pendingProgramCameraIndex) it is dropped.
-// Read `pendingIndex` before `programIndex`, so a switch made between the
-// two reads still counts as made. Caller holds state.mutex.
-inline void settlePendingProgramCameraPlanLocked(MeetingState &state, int programIndex,
-                                                 int pendingIndex) {
+// its camera is the program (`program`, CameraSource::programCamera) its plan
+// becomes the program plan; once no switch waits for that camera (`pending`,
+// CameraSource::pendingProgramCamera) it is dropped. Cameras are compared by
+// device where both sides name one, else by list index (sameCamera). Read
+// `pending` before `program`, so a switch made between the two reads still
+// counts as made. Caller holds state.mutex.
+inline void settlePendingProgramCameraPlanLocked(MeetingState &state, const CameraRef &program,
+                                                 const CameraRef &pending) {
   if (!state.pendingProgramCameraPlan) {
     return;
   }
-  const int cameraIndex = state.pendingProgramCameraPlan->cameraIndex;
-  if (programIndex == cameraIndex) {
+  const CameraRef &awaited = state.pendingProgramCameraPlan->camera;
+  if (sameCamera(program, awaited)) {
     state.programCameraPlanned = true;
     state.programCameraPlan = state.pendingProgramCameraPlan->plan;
     state.pendingProgramCameraPlan.reset();
-  } else if (pendingIndex != cameraIndex) {
+  } else if (!sameCamera(pending, awaited)) {
     state.pendingProgramCameraPlan.reset();
   }
+}
+
+// The same by list index only (a backend that does not name its cameras).
+inline void settlePendingProgramCameraPlanLocked(MeetingState &state, int programIndex,
+                                                 int pendingIndex) {
+  settlePendingProgramCameraPlanLocked(state, CameraRef{"", programIndex},
+                                       CameraRef{"", pendingIndex});
+}
+
+// Clockwise rotation (degrees) stored for `camera`: by its device where the
+// reference names one, else by its list index. Caller holds state.mutex.
+inline uint32_t cameraRotationDegreesLocked(const MeetingState &state, const CameraRef &camera) {
+  if (!camera.stableKey.empty()) {
+    const auto byKey = state.cameraRotations.find(camera.stableKey);
+    return byKey == state.cameraRotations.end() ? 0u : byKey->second;
+  }
+  const auto byIndex = state.cameraRotationByIndex.find(camera.cameraIndex);
+  return byIndex == state.cameraRotationByIndex.end() ? 0u : byIndex->second;
+}
+
+// The reason `camera` gives on its own capture plan, None when none is
+// recorded: by its device where the reference names one, else by its list
+// index. Caller holds state.mutex.
+inline CameraUpscaleReason cameraPlanReasonLocked(const MeetingState &state,
+                                                  const CameraRef &camera) {
+  if (!camera.stableKey.empty()) {
+    const auto byKey = state.cameraPlanReasonByStableKey.find(camera.stableKey);
+    return byKey == state.cameraPlanReasonByStableKey.end() ? CameraUpscaleReason::None
+                                                            : byKey->second;
+  }
+  const auto byIndex = state.cameraPlanReasonByIndex.find(camera.cameraIndex);
+  return byIndex == state.cameraPlanReasonByIndex.end() ? CameraUpscaleReason::None
+                                                        : byIndex->second;
 }
 
 }  // namespace broadify::meeting

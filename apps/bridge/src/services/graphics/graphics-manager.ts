@@ -68,6 +68,7 @@ import {
 import { GraphicsRuntimeInitService } from "./graphics-runtime-init-service.js";
 import {
   GraphicsOutputSupervisor,
+  type GraphicsOutputConnectionSnapshotT,
 } from "./graphics-output-supervisor.js";
 import {
   applyFrameBusSessionConfig,
@@ -95,7 +96,29 @@ type GraphicsRuntimeInitServiceLikeT = Pick<
 type GraphicsOutputSupervisorLikeT = Pick<
   GraphicsOutputSupervisor,
   "start" | "cancel" | "reset" | "getState"
->;
+> &
+  Partial<
+    Pick<GraphicsOutputSupervisor, "adopt" | "shutdown" | "getConnectionSnapshot">
+  >;
+
+/** What the connection list needs to know about the Studio output (ADR-0014). */
+export type GraphicsOutputConnectionViewT = {
+  /** The output the operator wants: the one that is up, being recovered, or saved. */
+  config: GraphicsOutputConfigT | null;
+  /** True when that output is up. */
+  ready: boolean;
+  /** True while the operator's own configure runs. */
+  configuring: boolean;
+  lastError: { code: string; message: string; at: number } | null;
+  /** The supervisor's view; null for a manager whose supervisor has none. */
+  supervised: GraphicsOutputConnectionSnapshotT | null;
+};
+
+/** A stub output is "no output": nothing to keep up or to restore. */
+const isRealOutput = (
+  config: GraphicsOutputConfigT | null,
+): config is GraphicsOutputConfigT =>
+  config !== null && config.outputKey !== "stub";
 type GraphicsOutputTransitionServiceLikeT = Pick<
   GraphicsOutputTransitionService,
   "runAtomicTransition" | "waitForTransition"
@@ -217,6 +240,7 @@ export class GraphicsManager {
   private outputTransitionService: GraphicsOutputTransitionServiceLikeT;
   private runtimeInitService: GraphicsRuntimeInitServiceLikeT;
   private outputSupervisor: GraphicsOutputSupervisorLikeT;
+  private readonly outputConnectionListeners = new Set<() => void>();
   private outputAdapterLifecycleUnsubscribe: (() => void) | null = null;
   private browserInputRuntime: NonNullable<
     GraphicsManagerDepsT["browserInputRuntime"]
@@ -361,6 +385,86 @@ export class GraphicsManager {
    *
    * @returns Promise resolved when the apply attempt has settled.
    */
+  /**
+   * Restore the output the operator left configured, at the bridge's own
+   * start and without a web app (ADR-0014).
+   *
+   * With the output's device connected this is the same apply as on
+   * `mode_activate`. Without it nothing is attempted and nothing is
+   * published: the output is handed to the supervisor, which brings it up as
+   * soon as the device appears. A bridge that starts while its operator is in
+   * a meeting and the Studio device is in a drawer stays quiet. A saved stub
+   * config needs no device and is applied right away.
+   *
+   * @returns Promise resolved when the restore was started or skipped.
+   */
+  async restoreOutputOnStart(): Promise<void> {
+    await this.initialize();
+    if (this.deps.persistOutputConfig === false) {
+      return;
+    }
+    const persisted = outputConfigStore.getConfig();
+    if (
+      !persisted ||
+      this.outputConfig ||
+      this.applyPersistedOutputPromise ||
+      this.outputSupervisor.getState().active
+    ) {
+      return;
+    }
+    if (
+      !isRealOutput(persisted) ||
+      (await this.isOutputTargetPresent(persisted))
+    ) {
+      await this.applyPersistedOutput();
+      return;
+    }
+    getBridgeContext().logger.info(
+      "[Graphics] The device of the saved output is not connected; waiting for it",
+    );
+    this.outputStatus = "error";
+    this.lastOutputError = {
+      code: "output_device_not_found",
+      message: "The device of the configured output is not connected",
+      at: Date.now(),
+    };
+    this.outputSupervisor.start({ reason: "init_failed", config: persisted });
+    this.notifyOutputConnectionChange();
+  }
+
+  /** The Studio output as the connection list shows it. */
+  getOutputConnectionView(): GraphicsOutputConnectionViewT {
+    const supervised = this.outputSupervisor.getConnectionSnapshot?.() ?? null;
+    const saved =
+      this.deps.persistOutputConfig === false
+        ? null
+        : outputConfigStore.getConfig();
+    const config = isRealOutput(this.outputConfig)
+      ? this.outputConfig
+      : (supervised?.config ?? (isRealOutput(saved) ? saved : null));
+    return {
+      config,
+      ready: this.outputStatus === "ready" && isRealOutput(this.outputConfig),
+      configuring: this.outputStatus === "configuring",
+      lastError: this.lastOutputError,
+      supervised,
+    };
+  }
+
+  /** Called whenever `getOutputConnectionView()` may say something new. */
+  onOutputConnectionChange(listener: () => void): () => void {
+    this.outputConnectionListeners.add(listener);
+    return () => {
+      this.outputConnectionListeners.delete(listener);
+    };
+  }
+
+  private notifyOutputConnectionChange(): void {
+    for (const listener of this.outputConnectionListeners) {
+      listener();
+    }
+  }
+
   async applyPersistedOutput(): Promise<void> {
     await this.initialize();
     if (this.applyPersistedOutputPromise) {
@@ -522,6 +626,7 @@ export class GraphicsManager {
     this.lastOutputError = null;
     this.browserInputRuntime.configure(null);
     this.outputSupervisor.cancel("shutdown");
+    this.outputSupervisor.shutdown?.();
 
     try {
       await this.outputAdapter.stop();
@@ -1100,38 +1205,73 @@ export class GraphicsManager {
     config: GraphicsOutputConfigT,
     options: { source: "manual" | "supervisor" },
   ): Promise<void> {
+    // The supervisor's own attempt is quiet: the status does not flip to
+    // "configuring", and a failure that says nothing new is not announced.
+    const quiet = options.source === "supervisor";
     try {
-      this.outputStatus = "configuring";
-      this.lastOutputError = null;
-      publishGraphicsStatusEvent(
-        "outputs_configuring",
-        this.getStatusSnapshot(),
-      );
-      await this.outputTransitionService.runAtomicTransition(config);
+      if (!quiet) {
+        this.outputStatus = "configuring";
+        this.lastOutputError = null;
+        publishGraphicsStatusEvent(
+          "outputs_configuring",
+          this.getStatusSnapshot(),
+        );
+        this.notifyOutputConnectionChange();
+      }
+      await this.outputTransitionService.runAtomicTransition(config, {
+        recovery: quiet,
+      });
       this.outputStatus = this.outputConfig ? "ready" : "unconfigured";
       this.lastOutputError = null;
       this.browserInputRuntime.configure(this.outputConfig);
       if (options.source === "manual") {
-        this.outputSupervisor.reset();
+        // The operator's output is kept up from now on; a stub is no output.
+        if (isRealOutput(this.outputConfig) && this.outputSupervisor.adopt) {
+          this.outputSupervisor.adopt(this.outputConfig);
+        } else {
+          this.outputSupervisor.reset();
+        }
       }
       publishGraphicsStatusEvent(
         "outputs_configured",
         this.getStatusSnapshot(),
       );
+      this.notifyOutputConnectionChange();
     } catch (error) {
-      if (error instanceof GraphicsOutputTransitionError) {
-        const code =
-          error.code ??
-          (error.stage === "renderer_configure"
-            ? "renderer_error"
-            : error.stage === "persist"
-              ? "output_config_error"
-              : "output_helper_error");
-        this.failGraphics(code, error.message);
-      }
+      const code: GraphicsErrorCodeT =
+        error instanceof GraphicsOutputTransitionError
+          ? (error.code ??
+            (error.stage === "renderer_configure"
+              ? "renderer_error"
+              : error.stage === "persist"
+                ? "output_config_error"
+                : "output_helper_error"))
+          : "output_config_error";
       const message = error instanceof Error ? error.message : String(error);
-      this.failGraphics("output_config_error", message);
+      if (quiet) {
+        this.noteQuietOutputFailure(code, message);
+        throw new GraphicsError(code, message);
+      }
+      this.failGraphics(code, message);
     }
+  }
+
+  /**
+   * A recovery attempt failed. The output stays in error; its reason is
+   * updated and announced as a status only when it changed. No
+   * `graphics_error` event: nobody asked for this attempt.
+   */
+  private noteQuietOutputFailure(code: GraphicsErrorCodeT, message: string): void {
+    this.outputStatus = "error";
+    if (
+      this.lastOutputError?.code === code &&
+      this.lastOutputError.message === message
+    ) {
+      return;
+    }
+    this.lastOutputError = { code, message, at: Date.now() };
+    publishGraphicsStatusEvent("output_error", this.getStatusSnapshot());
+    this.notifyOutputConnectionChange();
   }
 
   private createOutputSupervisor(): GraphicsOutputSupervisor {
@@ -1139,28 +1279,19 @@ export class GraphicsManager {
       reapply: (config) =>
         this.applyOutputConfig(config, { source: "supervisor" }),
       subscribeDevices: (cb) => deviceCache.onDevicesChanged(cb),
+      // Without an end: the supervisor attempts only while the target device
+      // is there, so a device that is unplugged costs nothing.
       createScheduler: () =>
         new ReconnectScheduler({
           baseMs: 2000,
           maxMs: 60_000,
           jitterRatio: 0.2,
-          maxAttempts: 6,
         }),
-      isTargetPresent: async (config) => {
-        const targetIds = [
-          config.targets.output1Id,
-          config.targets.output2Id,
-        ].filter((id): id is string => typeof id === "string" && id.length > 0);
-        if (targetIds.length === 0) {
-          return false;
-        }
-        const matches = await Promise.all(
-          targetIds.map((id) => findCachedDevicePortById(id)),
-        );
-        return matches.every(Boolean);
+      isTargetPresent: (config) => this.isOutputTargetPresent(config),
+      publishStatus: (reason) => {
+        publishGraphicsStatusEvent(reason, this.getStatusSnapshot());
+        this.notifyOutputConnectionChange();
       },
-      publishStatus: (reason) =>
-        publishGraphicsStatusEvent(reason, this.getStatusSnapshot()),
       logger: {
         debug: (message) => getBridgeContext().logger.debug?.(message),
         info: (message) => getBridgeContext().logger.info(message),
@@ -1169,6 +1300,23 @@ export class GraphicsManager {
       },
       now: () => Date.now(),
     });
+  }
+
+  /** Whether every target port of this output is in the device cache right now. */
+  private async isOutputTargetPresent(
+    config: GraphicsOutputConfigT,
+  ): Promise<boolean> {
+    const targetIds = [
+      config.targets.output1Id,
+      config.targets.output2Id,
+    ].filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (targetIds.length === 0) {
+      return false;
+    }
+    const matches = await Promise.all(
+      targetIds.map((id) => findCachedDevicePortById(id)),
+    );
+    return matches.every(Boolean);
   }
 
   private attachOutputAdapterLifecycle(adapter: GraphicsOutputAdapter): void {
@@ -1209,7 +1357,9 @@ export class GraphicsManager {
       this.outputSupervisor.start({
         reason: "helper_exit",
         config: this.outputConfig,
+        error: new Error(message),
       });
+      this.notifyOutputConnectionChange();
     });
   }
 

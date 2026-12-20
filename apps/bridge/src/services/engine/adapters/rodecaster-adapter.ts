@@ -41,7 +41,7 @@ import { frameRcvPacket, RcvFrameSplitter } from "./rcv-frame-codec.js";
  *   53/54 Stream Start/Stop    /show/live 1|0
  *
  * There is no adapter-internal reconnect loop: on an unexpected socket loss
- * the state drops to "error" and the EngineConnectionSupervisor above the
+ * the state drops to "error" and the ConnectionSupervisor above the
  * adapter drives the reconnect attempts.
  */
 import type { SwitcherEventT } from "../../session-log/session-log-types.js";

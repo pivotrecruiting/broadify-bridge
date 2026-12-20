@@ -40,6 +40,10 @@ export function resolveGlyph(
   const delta = typeof payload?.delta === "number" ? payload.delta : 0;
   const cameraIndex =
     typeof payload?.camera_index === "number" ? payload.camera_index : 0;
+  // A binding that names its camera by device (capability `camera_keys`):
+  // the helper goes by the key, whatever index travels along.
+  const cameraStableKey =
+    typeof payload?.stable_key === "string" && payload.stable_key.length > 0;
 
   switch (command) {
     case "meeting_call_control":
@@ -50,7 +54,7 @@ export function resolveGlyph(
     case "meeting_camera_program_select":
       return "camera";
     case "meeting_camera_pip_set":
-      return cameraIndex < 0 ? "pip-off" : "pip";
+      return cameraIndex < 0 && !cameraStableKey ? "pip-off" : "pip";
     case "meeting_camera_start":
       return "camera";
     case "meeting_camera_stop":

@@ -37,6 +37,33 @@ sequenceDiagram
 - Bei Health/Outputs Requests wird `0.0.0.0` intern auf `127.0.0.1` gemappt.
 - Die Web-App oeffnet der Main Process erst, wenn das Polling `reachable` **und** `relayConnected` meldet (Fallback nach 15 s), nie direkt aus dem `bridgeStart`-Ergebnis; Details in `main-process.md` („Web-App-Oeffnung").
 
+## Der Bridge-Dienst laeuft, solange die App laeuft (`bridge-service-controller.ts`, ADR-0014)
+Die Bridge besitzt ihre Verbindungen und stellt sie beim eigenen Start wieder her. Dafuer muss der Dienst laufen, ohne
+dass jemand klickt:
+
+- **Start durch den Anwender** („Start"): wie bisher ueber `bridgeStart`. Bei Erfolg merkt sich die App Host, Port und
+  Netzwerk-Auswahl in `<userData>/bridge-start-config.json` (mit dem Port, den der Dienst wirklich bekam).
+- **Start beim App-Start:** Sind alle IPC-Handler registriert, startet die App den Dienst selbst mit der gemerkten
+  Konfiguration. Vor dem ersten Start durch den Anwender, ohne akzeptierte Bedingungen oder ohne Bridge-Namen passiert
+  nichts. Die Netzwerk-Auswahl wird bei jedem Start neu zur IP aufgeloest.
+- **Neustart nach Absturz:** Endet der Prozess, ohne dass `stop()` es verlangt hat, startet die App ihn neu: nach 1 s,
+  dann verdoppelt bis 30 s, ohne Ende (`bridge-restart-policy.ts`). Lief der Dienst mindestens 60 s, beginnt die
+  Wartezeit wieder bei 1 s. Schlaegt der Start beim App-Start fehl, gilt dasselbe.
+- **Stop durch den Anwender** („Stop Server") beendet den Wunsch: kein Neustart bis zum naechsten Start. Der naechste
+  App-Start startet den Dienst wieder.
+- **App-Shutdown und Update-Installation** beenden den Wunsch vor dem Aufraeumen (`beginShutdown`).
+- `BridgeProcessManager.setExitListener` meldet jedes Prozessende mit `expected` (`true` fuer `stop()`, auch das Stop
+  innerhalb von `start()`). Ein Ende waehrend eines laufenden Starts ist dessen eigener Fehlschlag.
+- Die Web-App wird nur geoeffnet, wenn der Anwender gestartet hat oder die App von ihm gestartet wurde; nicht bei einem
+  Neustart nach Absturz und nicht bei einem Start mit der Anmeldung.
+
+### Start mit der Anmeldung
+Schalter „Start Broadify Bridge when I log in" im Fenster, standardmaessig aus. Der Main Process setzt
+`app.setLoginItemSettings({ openAtLogin, args: ["--hidden"] })` und zeigt, was das System meldet. Nur in der
+installierten App verfuegbar (ein Entwicklungslauf wuerde das nackte Electron-Binary eintragen); dort ist der Schalter
+ausgeblendet. Wurde die App mit der Anmeldung gestartet (`--hidden` oder `wasOpenedAtLogin`), bleibt sie im
+Hintergrund (macOS: `app.hide()`, sonst minimiert) und oeffnet keinen Browser.
+
 ## Same-Bridge Port Guard (`bridge-process-manager.ts`)
 Ist der Wunsch-Port beim Start belegt, fragt der Main Process zuerst `checkBridgeHealth({ host, port })` ab und klassifiziert den Belegenden mit `classifyBusyPortOccupant` (`bridge-process-contract.ts`):
 

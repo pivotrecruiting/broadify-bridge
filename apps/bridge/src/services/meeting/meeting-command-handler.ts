@@ -3,6 +3,9 @@ import {
   EmptyPayloadSchema,
 } from "../relay-command-schemas.js";
 import {
+  MeetingCameraOpenSetSchema,
+  MeetingCameraPipSetSchema,
+  MeetingCameraProgramSelectSchema,
   MeetingCameraRotationSetSchema,
   MeetingCameraSelectionSchema,
   MeetingBackgroundImageFetchSchema,
@@ -80,6 +83,11 @@ import type {
   MeetingRecordingUploadConfigureResultT,
 } from "@broadify/protocol";
 import { getMeetingCameraRotationStore } from "./meeting-camera-rotation-store.js";
+import {
+  programSelectAfterSet,
+  withAnsweredSetStableKeys,
+  withAnsweredStableKey,
+} from "./meeting-camera-keys.js";
 import { meetingRecordingContainer } from "./meeting-recording-codecs.js";
 import {
   MEETING_CAMERA_ROTATION_UNSUPPORTED_CODE,
@@ -941,11 +949,16 @@ export async function handleMeetingCommand(
         payload ?? {},
         "Invalid payload for meeting_camera_select",
       );
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() =>
         requireClient().cameraSelect(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraSelect", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraSelect",
+          withAnsweredStableKey(options, result.data),
+          asked,
+        );
         meetingHelperManager.requestStatusPublish("camera_select");
       }
       return result;
@@ -957,36 +970,72 @@ export async function handleMeetingCommand(
         payload ?? {},
         "Invalid payload for meeting_camera_start",
       );
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() =>
         requireClient().cameraStart(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraStart", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraStart",
+          withAnsweredStableKey(options, result.data),
+          asked,
+        );
         meetingHelperManager.requestStatusPublish("camera_start");
       }
       return result;
     }
 
     case "meeting_camera_stop": {
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() => requireClient().cameraStop());
       if (result.success) {
-        meetingHelperManager.noteCameraStopped();
+        meetingHelperManager.noteCameraStopped(asked);
         meetingHelperManager.requestStatusPublish("camera_stop");
       }
       return result;
     }
 
+    // Each camera command takes its place in the order the commands were
+    // asked for (nextCameraCallOrder) right before its call is handed to the
+    // helper client, and records with it: a start answers after a cut that
+    // was made while its camera opened, and the record that is replayed
+    // after a helper restart follows the order asked for, as the helper does.
+    //
+    // The three multi-camera commands name a camera by its stable key, with
+    // the list index travelling along (capability `camera_keys`); the payload
+    // goes to the helper as it was sent, and the helper goes by the key. The
+    // call recorded for the replay after a helper restart names the device
+    // also when the caller sent the index alone (meeting-camera-keys.ts).
     case "meeting_camera_open_set": {
       const options = parseRelayPayload(
-        MeetingPassthroughSchema,
+        MeetingCameraOpenSetSchema,
         payload ?? {},
         "Invalid payload for meeting_camera_open_set",
       );
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() =>
         requireClient().cameraOpenSet(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraOpenSet", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraOpenSet",
+          withAnsweredSetStableKeys(options, result.data),
+          asked,
+        );
+        // Recording the set drops the older program choices. Where the
+        // helper keeps the program on the camera on air, that camera is the
+        // program choice of the set: the helper read it when the set stood,
+        // after every cut that reached it beside the set. It is recorded
+        // by the place of the set, not as a call asked now: what the helper
+        // runs after the set stays the newer choice (a cut to a camera of
+        // the set that waited in the client until the set stood, a start or
+        // select asked while it opened). It replaces a cut that was
+        // answered before the set, and the record drops it when the set
+        // itself was dropped (noteCameraSetProgram).
+        const program = programSelectAfterSet(result.data);
+        if (program) {
+          meetingHelperManager.noteCameraSetProgram(program, asked);
+        }
         meetingHelperManager.requestStatusPublish("camera_open_set");
       }
       return result;
@@ -994,15 +1043,20 @@ export async function handleMeetingCommand(
 
     case "meeting_camera_program_select": {
       const options = parseRelayPayload(
-        MeetingPassthroughSchema,
+        MeetingCameraProgramSelectSchema,
         payload ?? {},
         "Invalid payload for meeting_camera_program_select",
       );
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() =>
         requireClient().cameraProgramSelect(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraProgramSelect", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraProgramSelect",
+          withAnsweredStableKey(options, result.data),
+          asked,
+        );
         meetingHelperManager.requestStatusPublish("camera_program_select");
       }
       return result;
@@ -1010,15 +1064,20 @@ export async function handleMeetingCommand(
 
     case "meeting_camera_pip_set": {
       const options = parseRelayPayload(
-        MeetingPassthroughSchema,
+        MeetingCameraPipSetSchema,
         payload ?? {},
         "Invalid payload for meeting_camera_pip_set",
       );
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() =>
         requireClient().cameraPipSet(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraPipSet", options);
+        meetingHelperManager.noteCameraCall(
+          "cameraPipSet",
+          withAnsweredStableKey(options, result.data, "pip_stable_key"),
+          asked,
+        );
         meetingHelperManager.requestStatusPublish("camera_pip_set");
       }
       return result;
@@ -1034,11 +1093,12 @@ export async function handleMeetingCommand(
         payload ?? {},
         "Invalid payload for meeting_camera_auto_director",
       );
+      const asked = meetingHelperManager.nextCameraCallOrder();
       const result = await runMeetingRpc(() =>
         requireClient().cameraAutoDirector(options),
       );
       if (result.success) {
-        meetingHelperManager.noteCameraCall("cameraAutoDirector", options);
+        meetingHelperManager.noteCameraCall("cameraAutoDirector", options, asked);
       }
       return result;
     }

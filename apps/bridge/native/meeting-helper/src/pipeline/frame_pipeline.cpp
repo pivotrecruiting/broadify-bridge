@@ -781,21 +781,35 @@ struct PipelineRuntimeState {
   bool programDirty = false;
   bool graphicsDirty = false;
   uint64_t programRevision = 0;
-  int pipCameraIndex = -1;
+  // The PiP camera (MeetingState::pipCameraStableKey / pipCameraIndex); an
+  // invalid reference while PiP is off.
+  CameraRef pipCamera;
   // MeetingState::cameraStallGraceUntil.
   std::chrono::steady_clock::time_point cameraStallGraceUntil{};
   bool autoDirectorEnabled = false;
   float autoDirectorThreshold = 0.02f;
-  // Clockwise rotation (degrees) of each open camera by index
-  // (MeetingState::cameraRotationByIndex), copied once per tick.
+  // Clockwise rotation (degrees) of each camera, copied once per tick: by
+  // stable key (MeetingState::cameraRotations) for a camera the backend
+  // names by its device, by list index (MeetingState::cameraRotationByIndex)
+  // for one it does not.
+  std::map<std::string, uint32_t> cameraRotations;
   std::map<int, uint32_t> cameraRotationByIndex;
   std::string mode = "idle";
 };
 
-// Rotation of the camera at `cameraIndex` for this tick.
+// Rotation of `camera` for this tick: by its device where the reference
+// names one (the rotation stays with the camera when the list changes its
+// order), else by its list index.
 CameraRotation runtimeCameraRotation(const PipelineRuntimeState &runtime,
-                                     int cameraIndex) {
-  return cameraRotationForIndex(runtime.cameraRotationByIndex, cameraIndex);
+                                     const CameraRef &camera) {
+  if (camera.stableKey.empty()) {
+    return cameraRotationForIndex(runtime.cameraRotationByIndex, camera.cameraIndex);
+  }
+  const auto stored = runtime.cameraRotations.find(camera.stableKey);
+  if (stored == runtime.cameraRotations.end()) {
+    return CameraRotation::None;
+  }
+  return cameraRotationFromDegrees(stored->second).value_or(CameraRotation::None);
 }
 
 bool hasActiveOutputConsumer(const PipelineRuntimeState &runtime) {
@@ -869,22 +883,30 @@ std::string determinePipelineMode(const PipelineRuntimeState &runtime,
 // without per-camera status (Windows, stub) gives only the program camera, by
 // the newest frame the loop read from it and without a session; so does a
 // program camera whose session a reopen job has closed (macOS).
+// `reportsStreams`: the backend reported at least one stream of its own.
 std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera,
-                                                      int pipCameraIndex,
-                                                      uint64_t programFrameNs) {
-  const int programIndex = camera.activeCameraIndex();
+                                                      const CameraRef &pipCamera,
+                                                      uint64_t programFrameNs,
+                                                      bool &reportsStreams) {
+  // Roles by device where the backend names it, else by list index
+  // (sameCamera).
+  const CameraRef programCamera = camera.programCamera();
+  const int programIndex = programCamera.cameraIndex;
   std::vector<CameraStallStream> streams;
   bool programListed = false;
+  reportsStreams = false;
   for (const CameraStreamStatus &status : camera.openCameraStatus()) {
+    reportsStreams = true;
     if (status.pending) {
       continue;  // Opening beside the committed cameras, not drawn yet.
     }
+    const CameraRef open{status.stableKey, status.cameraIndex};
     CameraStallStream stream;
     stream.stableKey = status.stableKey;
     stream.cameraIndex = status.cameraIndex;
-    stream.role = status.cameraIndex == programIndex ? CameraStallRole::Program
-                  : status.cameraIndex == pipCameraIndex ? CameraStallRole::Pip
-                                                         : CameraStallRole::Standby;
+    stream.role = sameCamera(open, programCamera) ? CameraStallRole::Program
+                  : sameCamera(open, pipCamera)   ? CameraStallRole::Pip
+                                                  : CameraStallRole::Standby;
     stream.latestFrameNs = status.latestFrameNs;
     stream.sessionId = status.sessionId;
     stream.sessionStartedAt = status.sessionStartedAt;
@@ -893,13 +915,31 @@ std::vector<CameraStallStream> openCameraStallStreams(const CameraSource &camera
   }
   if (!programListed && programIndex >= 0) {
     CameraStallStream program;
-    program.stableKey = camera.activeCameraStableKey();
+    program.stableKey = programCamera.stableKey;
     program.cameraIndex = programIndex;
     program.role = CameraStallRole::Program;
     program.latestFrameNs = programFrameNs;
     streams.push_back(std::move(program));
   }
   return streams;
+}
+
+// Whether the PiP camera has no capture session and none is on its way: only
+// a backend that reports its streams by device can say so (macOS, the test
+// camera; `reportsStreams`); for any other the PiP camera counts as open.
+bool pipCameraClosed(const CameraRef &pipCamera, bool reportsStreams,
+                     const std::vector<CameraStallStream> &streams,
+                     const std::vector<std::string> &pendingOpens) {
+  if (pipCamera.stableKey.empty() || !reportsStreams) {
+    return false;
+  }
+  const bool open = std::any_of(streams.begin(), streams.end(),
+                                [&pipCamera](const CameraStallStream &stream) {
+                                  return stream.stableKey == pipCamera.stableKey;
+                                });
+  const bool pending = std::find(pendingOpens.begin(), pendingOpens.end(),
+                                 pipCamera.stableKey) != pendingOpens.end();
+  return !open && !pending;
 }
 
 // The events of one camera's stall step and, where it is due, its reopen.
@@ -938,9 +978,10 @@ void reportCameraStall(const CameraStallReport &report, CameraSource &camera,
     }
   }
   // Windows: the backend's capture-management reopen of the program camera
-  // (recoverCamera's default); macOS: a reopen job for this camera by device
-  // id (camera_reopen_policy.h).
-  camera.recoverCamera(report.cameraIndex, size.width, size.height, options.fps);
+  // (recoverCamera's default, by its list index); macOS: a reopen job for
+  // this camera by device id (camera_reopen_policy.h).
+  camera.recoverCameraDevice(CameraRef{report.stableKey, report.cameraIndex}, size.width,
+                             size.height, options.fps);
 }
 
 class RateMeter {
@@ -2133,10 +2174,11 @@ void runFramePipeline(const Options &options,
       // The plan a pending warm switch waits with becomes the program plan
       // once its camera is the program, and goes once the switch ended
       // otherwise (the pending camera read first, see the helper).
-      const int pendingProgramIndex =
-          state.pendingProgramCameraPlan ? camera.pendingProgramCameraIndex() : -1;
-      state.activeCameraIndex = camera.activeCameraIndex();
-      settlePendingProgramCameraPlanLocked(state, state.activeCameraIndex, pendingProgramIndex);
+      const CameraRef pendingProgramCamera =
+          state.pendingProgramCameraPlan ? camera.pendingProgramCamera() : CameraRef{};
+      const CameraRef programCamera = camera.programCamera();
+      state.activeCameraIndex = programCamera.cameraIndex;
+      settlePendingProgramCameraPlanLocked(state, programCamera, pendingProgramCamera);
       state.screenCapture.running = screenStatus.running;
       state.screenCapture.pickerPending = screenStatus.pickerPending;
       state.screenCapture.sourceId = screenStatus.sourceId;
@@ -2167,10 +2209,11 @@ void runFramePipeline(const Options &options,
       runtime.programDirty = state.programDirty;
       runtime.graphicsDirty = state.graphicsDirty;
       runtime.programRevision = state.programRevision;
-      runtime.pipCameraIndex = state.pipCameraIndex;
+      runtime.pipCamera = CameraRef{state.pipCameraStableKey, state.pipCameraIndex};
       runtime.cameraStallGraceUntil = state.cameraStallGraceUntil;
       runtime.autoDirectorEnabled = state.autoDirectorEnabled;
       runtime.autoDirectorThreshold = state.autoDirectorThreshold;
+      runtime.cameraRotations = state.cameraRotations;
       runtime.cameraRotationByIndex = state.cameraRotationByIndex;
     }
     followFramebusOutput(framebusWriter, runtime, state, options);
@@ -2290,10 +2333,9 @@ void runFramePipeline(const Options &options,
         // 2026-11-26). The timestamp is carried over. Timed apart from the
         // copy (camera_rotate_ms), so camera_copy_ms keeps its meaning.
         const auto rotateStart = std::chrono::steady_clock::now();
-        if (turnCameraFrameInPlace(
-                latestCameraFrame,
-                runtimeCameraRotation(runtime, camera.activeCameraIndex()),
-                rotatedCameraScratch)) {
+        if (turnCameraFrameInPlace(latestCameraFrame,
+                                   runtimeCameraRotation(runtime, camera.programCamera()),
+                                   rotatedCameraScratch)) {
           cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
         }
         lastCameraTimestampNs = latestCameraFrame.timestampNs;
@@ -2303,22 +2345,41 @@ void runFramePipeline(const Options &options,
         lastCameraTimestampNs = 0u;
       }
 
-      // Conference PiP: a second open camera drawn as an inset. Read its
-      // newest frame if configured and distinct from the program camera.
-      const bool pipActive = runtime.cameraRunning &&
-                             runtime.pipCameraIndex >= 0 &&
-                             runtime.pipCameraIndex != camera.activeCameraIndex();
+      // Every open camera as the stall watch sees it on this tick, and the
+      // devices an open is pending for (a reopen job, a control call).
+      bool cameraReportsStreams = false;
+      const std::vector<CameraStallStream> cameraStallStreams =
+          runtime.cameraRunning
+              ? openCameraStallStreams(camera, runtime.pipCamera, lastCameraTimestampNs,
+                                       cameraReportsStreams)
+              : std::vector<CameraStallStream>{};
+      const std::vector<std::string> pendingCameraOpens =
+          runtime.cameraRunning ? camera.pendingCameraOpens() : std::vector<std::string>{};
+
+      // Conference PiP: a second open camera drawn as an inset, named by its
+      // device (the inset stays on it when the camera list changes its
+      // order). Read its newest frame if configured and distinct from the
+      // program camera.
+      const bool pipActive = runtime.cameraRunning && runtime.pipCamera.valid() &&
+                             !sameCamera(runtime.pipCamera, camera.programCamera());
       if (pipActive) {
-        const bool hasNewPipFrame = camera.copyLatestFrameFrom(
-            runtime.pipCameraIndex, lastPipCameraTimestampNs, latestPipFrame);
+        const bool hasNewPipFrame = camera.copyLatestFrameFromDevice(
+            runtime.pipCamera, lastPipCameraTimestampNs, latestPipFrame);
         if (hasNewPipFrame) {
           const auto rotateStart = std::chrono::steady_clock::now();
-          if (turnCameraFrameInPlace(
-                  latestPipFrame,
-                  runtimeCameraRotation(runtime, runtime.pipCameraIndex),
-                  rotatedCameraScratch)) {
+          if (turnCameraFrameInPlace(latestPipFrame,
+                                     runtimeCameraRotation(runtime, runtime.pipCamera),
+                                     rotatedCameraScratch)) {
             cameraRotateMs += elapsedMs(rotateStart, std::chrono::steady_clock::now());
           }
+        } else if (!latestPipFrame.rgba.empty() &&
+                   pipCameraClosed(runtime.pipCamera, cameraReportsStreams, cameraStallStreams,
+                                   pendingCameraOpens)) {
+          // The PiP camera is no longer open (a set dropped it): its last
+          // picture is not drawn any more. A camera a reopen is bringing
+          // back keeps its last picture, like the program camera.
+          latestPipFrame = VideoFrame{};
+          lastPipCameraTimestampNs = 0u;
         }
         if (!latestPipFrame.rgba.empty()) {
           lastPipCameraTimestampNs = latestPipFrame.timestampNs;
@@ -2334,10 +2395,8 @@ void runFramePipeline(const Options &options,
             runtime.vcamClients > 0 &&
             cameraInputRate.value(programStart) >= kCameraStallVcamUsableFps;
         for (const CameraStallReport &report : cameraStallWatches.tick(
-                 programStart,
-                 openCameraStallStreams(camera, runtime.pipCameraIndex, lastCameraTimestampNs),
-                 camera.pendingCameraOpens(), programStart < runtime.cameraStallGraceUntil,
-                 vcamHoldsProgramPicture)) {
+                 programStart, cameraStallStreams, pendingCameraOpens,
+                 programStart < runtime.cameraStallGraceUntil, vcamHoldsProgramPicture)) {
           reportCameraStall(report, camera, state, options);
         }
       } else {

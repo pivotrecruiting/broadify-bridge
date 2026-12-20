@@ -52,6 +52,47 @@ export const MeetingCameraSelectionSchema = z
   })
   .passthrough();
 
+// Cameras by device (capability `camera_keys`, camera cleanup plan rule R6).
+// The three multi-camera commands name a camera by its stable key; the list
+// index travels along for as long as bridges without the capability exist,
+// and an older web app or a Stream Deck key bound before it sends the index
+// alone. The helper goes by the key when there is one and resolves an index
+// to its device once. Lenient on purpose: every field is optional, null
+// counts as absent and unknown keys pass, as with the record schema these
+// commands had before; only a value of the wrong type is refused.
+const cameraIndexField = z.number().int().nullish();
+const cameraStableKeyField = z.string().max(1024).nullish();
+
+/** `meeting_camera_program_select`: cut the program to an open camera. */
+export const MeetingCameraProgramSelectSchema = z
+  .object({
+    camera_index: cameraIndexField,
+    stable_key: cameraStableKeyField,
+  })
+  .passthrough();
+
+/**
+ * `meeting_camera_pip_set`: draw an open camera as picture-in-picture.
+ * `camera_index: -1` without a stable key turns it off.
+ */
+export const MeetingCameraPipSetSchema = z
+  .object({
+    camera_index: cameraIndexField,
+    stable_key: cameraStableKeyField,
+  })
+  .passthrough();
+
+/**
+ * `meeting_camera_open_set`: the cameras to hold open. `camera_stable_keys`
+ * is position-matched to `camera_indices`; an empty key goes by its index.
+ */
+export const MeetingCameraOpenSetSchema = z
+  .object({
+    camera_indices: z.array(z.number().int()).max(64).nullish(),
+    camera_stable_keys: z.array(z.string().max(1024)).max(64).nullish(),
+  })
+  .passthrough();
+
 /** `meeting_camera_rotation_set` (ADR-0010 addendum 2026-11-26). */
 export const MeetingCameraRotationSetSchema = z
   .object({

@@ -36,6 +36,12 @@ export const MEETING_HELPER_DEFAULT_RPC_TIMEOUT_MS = 5_000;
  * A client timeout below these values does not cancel the helper-side work —
  * it only makes the bridge report failure while the helper carries on
  * (invisible background recording, stream deck stuck on "REC").
+ *
+ * camera.start, camera.select and camera.open_set: a helper that opens
+ * cameras beside its control calls (macOS) answers these at once and runs
+ * them as a job. The client then applies the same budget while it reads the
+ * job's status (meeting-helper-client.ts, openCameras), counted from the
+ * moment the helper starts the job; the RPC queue is free meanwhile.
  */
 export const MEETING_HELPER_RPC_TIMEOUTS_MS: Readonly<Record<string, number>> = {
   "camera.start": 20_000,

@@ -1,4 +1,5 @@
 #include "control/control_server.h"
+#include "capture/camera_open_jobs.h"
 #include "capture/camera_synthetic.h"
 #include "capture/screen_capture_stub.h"
 #include "helper_common/helper_event_log.h"
@@ -119,8 +120,9 @@ class CutAfterStartCamera : public SyntheticCameraSource {
   using SyntheticCameraSource::SyntheticCameraSource;
   std::atomic<int> cutTo{-1};
 
-  bool start(int cameraIndex, uint32_t width, uint32_t height, uint32_t fps) override {
-    const bool started = SyntheticCameraSource::start(cameraIndex, width, height, fps);
+  bool startCameraDevice(const broadify::meeting::CameraRef &camera, uint32_t width,
+                         uint32_t height, uint32_t fps) override {
+    const bool started = SyntheticCameraSource::startCameraDevice(camera, width, height, fps);
     const int target = cutTo.exchange(-1);
     if (started && target >= 0) {
       (void)setProgramCamera(target);
@@ -244,6 +246,518 @@ std::string sendRpc(const std::string &endpoint, const std::string &request) {
   return response;
 }
 #endif
+
+// --- Opens beside control (camera cleanup plan, rule R9) ----------------------
+//
+// A call that opens a camera, sent with `open_async`, is answered at once
+// and runs as a job; the control channel answers every other call meanwhile.
+// The test camera needs real seconds for its open here (openDelay waits in
+// real time), so these checks run on the real clock.
+
+// The longest a call may take to answer while an open is pending.
+constexpr std::chrono::milliseconds kAnswerBound{500};
+
+// The control server with a test camera: on its socket where one can be
+// bound (one thread, one connection at a time, as in the helper), else
+// handleRpc on the calling thread.
+class OpenRig {
+ public:
+  explicit OpenRig(SyntheticCameraSource &camera) : camera_(camera) {
+    options_.width = 1280;
+    options_.height = 720;
+    options_.fps = 30;
+    // Its own endpoint: several of these servers run side by side.
+    static std::atomic<int> rigs{0};
+    endpoint_ = controlEndpoint() + "-open" + std::to_string(++rigs);
+    socketMode_ = canBindControlEndpoint(endpoint_);
+    if (!socketMode_) {
+      return;
+    }
+    std::mutex readyMutex;
+    std::condition_variable readyCv;
+    bool ready = false;
+    server_ = std::thread([&] {
+      runControlServer(endpoint_, state_, camera_, screen_, frames_, recorder_, options_,
+                       running_, [&] {
+                         std::lock_guard<std::mutex> lock(readyMutex);
+                         ready = true;
+                         readyCv.notify_all();
+                       });
+    });
+    std::unique_lock<std::mutex> lock(readyMutex);
+    if (!readyCv.wait_for(lock, std::chrono::seconds(3), [&] { return ready; })) {
+      fail("the control server of an open test did not start");
+    }
+  }
+
+  // No job's call runs any more when the camera, the state and the frame
+  // store go away.
+  ~OpenRig() {
+    if (state_.cameraOpenJobs) {
+      (void)state_.cameraOpenJobs->waitIdle(std::chrono::seconds(20));
+    }
+    if (socketMode_) {
+      (void)sendRpc(endpoint_, "{\"id\":\"stop\",\"method\":\"control.shutdown\"}");
+      running_.store(false);
+      server_.join();
+    }
+  }
+
+  std::string operator()(const std::string &request) {
+    if (socketMode_) {
+      return sendRpc(endpoint_, request);
+    }
+    return handleRpc(request, state_, camera_, screen_, frames_, recorder_, nullptr, options_,
+                     running_);
+  }
+
+  // The answer and how long it took.
+  std::string timed(const std::string &request, std::chrono::milliseconds &elapsed) {
+    const auto asked = std::chrono::steady_clock::now();
+    std::string answer = (*this)(request);
+    elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - asked);
+    return answer;
+  }
+
+  // An answer within kAnswerBound, or the test fails with `what`.
+  std::string prompt(const std::string &request, const char *what) {
+    std::chrono::milliseconds elapsed{0};
+    std::string answer = timed(request, elapsed);
+    if (elapsed > kAnswerBound) {
+      std::cerr << what << ": " << elapsed.count() << " ms" << std::endl;
+      fail("a call waited behind a camera open");
+    }
+    return answer;
+  }
+
+  std::string jobStatus(int job) {
+    return (*this)("{\"id\":\"j\",\"method\":\"camera.open.status\",\"open_job\":" +
+                   std::to_string(job) + "}");
+  }
+
+  // Waits until the job has left `queued` and `running`; its status answer.
+  std::string waitJob(int job, std::chrono::milliseconds timeout = std::chrono::seconds(15)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+      const std::string status = jobStatus(job);
+      if (!contains(status, "\"state\":\"queued\"") &&
+          !contains(status, "\"state\":\"running\"")) {
+        return status;
+      }
+      if (std::chrono::steady_clock::now() > deadline) {
+        std::cerr << status << std::endl;
+        fail("a camera open job did not end");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+
+  // Waits until the job's call runs.
+  void waitRunning(int job) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!contains(jobStatus(job), "\"state\":\"running\"")) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        fail("a camera open job did not begin");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  std::string stateGet() { return (*this)("{\"id\":\"sg\",\"method\":\"state.get\"}"); }
+
+ private:
+  SyntheticCameraSource &camera_;
+  Options options_;
+  StubScreenCaptureSource screen_;
+  MeetingState state_;
+  PreviewFrameStore frames_;
+  MeetingRecorder recorder_;
+  std::atomic<bool> running_{true};
+  std::string endpoint_;
+  bool socketMode_ = false;
+  std::thread server_;
+};
+
+std::vector<SyntheticCameraDevice> threeCameras(std::chrono::milliseconds openDelayOfB,
+                                                bool openOfBFails = false) {
+  std::vector<SyntheticCameraDevice> cameras = twoCameras();
+  cameras[1].openDelay = openDelayOfB;
+  cameras[1].openFails = openOfBFails;
+  cameras.push_back(testCamera("camera-c-key", "Camera C"));
+  return cameras;
+}
+
+// The `result` or `error` object of an answer or of a job's status.
+std::string outcomeOf(const std::string &answer) {
+  const std::string result = extractObjectField(answer, "result");
+  const std::string nested = extractObjectField(result, "result");
+  if (!nested.empty()) {
+    return nested;
+  }
+  const std::string error = extractObjectField(answer, "error");
+  return error.empty() ? result : error;
+}
+
+const char *const kStartBAsync =
+    "{\"id\":\"o1\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\","
+    "\"camera_index\":1,\"open_async\":true}";
+const char *const kStartBSync =
+    "{\"id\":\"o1\",\"method\":\"camera.start\",\"stable_key\":\"camera-b-key\","
+    "\"camera_index\":1}";
+const char *const kOpenAAndC =
+    "{\"id\":\"o0\",\"method\":\"camera.open_set\",\"camera_indices\":[0,2],"
+    "\"camera_stable_keys\":[\"camera-a-key\",\"camera-c-key\"]}";
+
+void testOpensBesideControl() {
+  // A camera that needs several seconds to open: the call is answered at
+  // once, and state.get, a cut to another open camera, picture-in-picture
+  // and a viewer offer are answered while the open is pending. The cut is
+  // not undone when the open ends.
+  {
+    const std::chrono::milliseconds openDelay{2500};
+    SyntheticCameraSource camera(threeCameras(openDelay));
+    OpenRig rpc(camera);
+    if (!contains(rpc(kOpenAAndC), "\"program_stable_key\":\"camera-a-key\"")) {
+      fail("the set of an open test did not put camera A on air");
+    }
+    const auto asked = std::chrono::steady_clock::now();
+    const std::string pending = rpc.prompt(kStartBAsync, "camera.start with open_async");
+    if (!contains(pending, "\"ok\":true") || !contains(pending, "\"open_pending\":true") ||
+        !contains(pending, "\"open_job\":1") ||
+        !contains(pending, "\"stable_key\":\"camera-b-key\",\"camera_index\":1") ||
+        contains(pending, "reopened")) {
+      std::cerr << pending << std::endl;
+      fail("camera.start with open_async did not answer at once with its job");
+    }
+    rpc.waitRunning(1);
+    const std::string during = rpc.prompt("{\"id\":\"o2\",\"method\":\"state.get\"}", "state.get");
+    if (!contains(during, "\"camera_opens\":[{\"job\":1,\"method\":\"camera.start\","
+                          "\"state\":\"running\"") ||
+        !contains(during, "\"active_camera_stable_key\":\"camera-a-key\"") ||
+        !contains(during, "\"camera_running\":true")) {
+      std::cerr << during << std::endl;
+      fail("state.get did not report the pending open beside the camera on air");
+    }
+    const std::string cut = rpc.prompt(
+        "{\"id\":\"o3\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-c-key\","
+        "\"camera_index\":2}",
+        "camera.program_select");
+    const std::string pip = rpc.prompt(
+        "{\"id\":\"o4\",\"method\":\"camera.pip_set\",\"stable_key\":\"camera-a-key\"}",
+        "camera.pip_set");
+    const std::string offer = rpc.prompt(
+        "{\"id\":\"o5\",\"method\":\"program.viewer.offer\",\"params\":{\"viewer_id\":\"v1\","
+        "\"sdp\":\"v=0\"}}",
+        "program.viewer.offer");
+    const std::string unknown = rpc.prompt(
+        "{\"id\":\"o6\",\"method\":\"camera.open.status\",\"open_job\":99}",
+        "camera.open.status");
+    const std::string afterCut = rpc.prompt("{\"id\":\"o7\",\"method\":\"state.get\"}", "state.get");
+    const std::string stillRunning = rpc.jobStatus(1);
+    const auto answered = std::chrono::steady_clock::now() - asked;
+    if (!contains(cut, "\"ok\":true") || !contains(pip, "\"pip_open\":true") ||
+        // No program stream in this test: the offer is answered with its error.
+        !contains(offer, "program_stream_unavailable") ||
+        !contains(unknown, "camera_open_job_unknown") ||
+        !contains(afterCut, "\"active_camera_stable_key\":\"camera-c-key\"") ||
+        !contains(afterCut, "\"pip_camera_stable_key\":\"camera-a-key\"") ||
+        !contains(stillRunning, "\"state\":\"running\"") || answered >= openDelay ||
+        sessions(camera.counters().opens, "camera-b-key") != 0) {
+      std::cerr << cut << pip << offer << unknown << afterCut << stillRunning << std::endl;
+      fail("a cut, picture-in-picture, a viewer offer or the status waited behind the open");
+    }
+    const std::string done = rpc.waitJob(1);
+    const std::string after = rpc.stateGet();
+    if (!contains(done, "\"state\":\"done\"") ||
+        !contains(done, "\"result\":{\"ok\":true,\"camera_index\":") ||
+        !contains(done, "\"backend\":\"native\",\"reopened\":true") ||
+        !contains(done, "\"stable_key\":\"camera-b-key\"") || contains(done, "switch_pending") ||
+        sessions(camera.counters().opens, "camera-b-key") != 1 ||
+        // The last choice wins: camera B is open as a standby.
+        camera.activeCameraStableKey() != "camera-c-key" ||
+        camera.pendingProgramCameraIndex() != -1 ||
+        (camera.activeCameraSet() != std::vector<int>{0, 1, 2}) ||
+        !contains(after, "\"active_camera_stable_key\":\"camera-c-key\"") ||
+        !contains(after, "\"active_camera_index\":2") ||
+        !contains(after, "\"camera_opens\":[{\"job\":1,\"method\":\"camera.start\","
+                         "\"state\":\"done\"")) {
+      std::cerr << done << after << std::endl;
+      fail("the open that ended beside a cut undid the cut or did not report its result");
+    }
+  }
+
+  // Without a cut beside it the job reports the result the call answers with
+  // on the control thread, and the camera takes the program.
+  {
+    const std::chrono::milliseconds openDelay{600};
+    SyntheticCameraSource asyncCamera(threeCameras(openDelay));
+    SyntheticCameraSource syncCamera(threeCameras(openDelay));
+    OpenRig asyncRpc(asyncCamera);
+    OpenRig syncRpc(syncCamera);
+    (void)asyncRpc(kOpenAAndC);
+    (void)syncRpc(kOpenAAndC);
+    std::chrono::milliseconds syncElapsed{0};
+    const std::string syncAnswer = syncRpc.timed(kStartBSync, syncElapsed);
+    const std::string pending = asyncRpc.prompt(kStartBAsync, "camera.start with open_async");
+    const std::string done = asyncRpc.waitJob(extractIntField(pending, "open_job", 0));
+    if (syncElapsed < openDelay || contains(syncAnswer, "open_pending") ||
+        !contains(syncAnswer, "\"reopened\":true") || !contains(done, "\"state\":\"done\"") ||
+        outcomeOf(done) != outcomeOf(syncAnswer) ||
+        asyncCamera.activeCameraStableKey() != "camera-b-key" ||
+        syncCamera.activeCameraStableKey() != "camera-b-key") {
+      std::cerr << syncAnswer << done << std::endl;
+      fail("the open job did not report what the call answers with on the control thread");
+    }
+    // Old and new: without `open_async` the call answered at the end. And a
+    // backend that does not open beside its control calls answers at the end
+    // also with it.
+    class ControlThreadCamera : public SyntheticCameraSource {
+     public:
+      using SyntheticCameraSource::SyntheticCameraSource;
+      bool opensBesideControl() const override { return false; }
+    };
+    ControlThreadCamera inlineCamera(threeCameras(openDelay));
+    OpenRig inlineRpc(inlineCamera);
+    (void)inlineRpc(kOpenAAndC);
+    std::chrono::milliseconds inlineElapsed{0};
+    const std::string inlineAnswer = inlineRpc.timed(kStartBAsync, inlineElapsed);
+    const std::string inlineState = inlineRpc.stateGet();
+    if (inlineElapsed < openDelay || contains(inlineAnswer, "open_pending") ||
+        outcomeOf(inlineAnswer) != outcomeOf(syncAnswer) ||
+        !contains(inlineState, "\"camera_opens\":[]")) {
+      std::cerr << inlineAnswer << inlineState << std::endl;
+      fail("a backend that opens on the control thread did not answer at the end");
+    }
+  }
+
+  // A failed open leaves the running program untouched and is reported with
+  // the error of the call.
+  {
+    const std::chrono::milliseconds openDelay{600};
+    SyntheticCameraSource asyncCamera(threeCameras(openDelay, /*openOfBFails=*/true));
+    SyntheticCameraSource syncCamera(threeCameras(openDelay, /*openOfBFails=*/true));
+    OpenRig asyncRpc(asyncCamera);
+    OpenRig syncRpc(syncCamera);
+    (void)asyncRpc(kOpenAAndC);
+    (void)syncRpc(kOpenAAndC);
+    const std::string syncAnswer = syncRpc(kStartBSync);
+    const auto before = asyncCamera.counters();
+    const std::string pending = asyncRpc.prompt(kStartBAsync, "camera.start with open_async");
+    asyncRpc.waitRunning(1);
+    const std::string during = asyncRpc.prompt("{\"id\":\"f1\",\"method\":\"state.get\"}",
+                                               "state.get");
+    const std::string failed = asyncRpc.waitJob(1);
+    const std::string after = asyncRpc.stateGet();
+    const auto counters = asyncCamera.counters();
+    if (!contains(syncAnswer, "camera_start_failed") ||
+        !contains(pending, "\"open_pending\":true") ||
+        !contains(during, "\"state\":\"running\"") || !contains(failed, "\"state\":\"failed\"") ||
+        !contains(failed, "\"error\":{\"code\":\"camera_start_failed\",\"message\":\"Synthetic "
+                          "camera camera-b-key failed to open at 1280x720.\"}") ||
+        outcomeOf(failed) != outcomeOf(syncAnswer) || counters.opens != before.opens ||
+        counters.closes != before.closes ||
+        asyncCamera.activeCameraStableKey() != "camera-a-key" ||
+        (asyncCamera.activeCameraSet() != std::vector<int>{0, 2}) ||
+        !contains(after, "\"camera_running\":true") ||
+        !contains(after, "\"active_camera_stable_key\":\"camera-a-key\"") ||
+        !contains(after, "\"state\":\"failed\"")) {
+      std::cerr << syncAnswer << failed << after << std::endl;
+      fail("a failed open job touched the running program or did not report its error");
+    }
+  }
+
+  // One pending job per device: a second start for the same device replaces
+  // the pending one. The first reports the job that took its place, the
+  // device is opened once, and the second reports the final result.
+  {
+    SyntheticCameraSource camera(threeCameras(std::chrono::milliseconds(700)));
+    OpenRig rpc(camera);
+    (void)rpc(kOpenAAndC);
+    const std::string first = rpc.prompt(kStartBAsync, "camera.start with open_async");
+    rpc.waitRunning(1);
+    const std::string second = rpc.prompt(kStartBAsync, "the second camera.start");
+    const std::string replaced = rpc.jobStatus(1);
+    const std::string during = rpc.stateGet();
+    // A start for another device is a job of its own, behind them.
+    const std::string other = rpc.prompt(
+        "{\"id\":\"r3\",\"method\":\"camera.start\",\"stable_key\":\"camera-c-key\","
+        "\"open_async\":true}",
+        "camera.start of another camera");
+    if (!contains(first, "\"open_job\":1") || !contains(second, "\"open_pending\":true") ||
+        !contains(second, "\"open_job\":2") || !contains(second, "\"state\":\"queued\"") ||
+        !contains(replaced, "\"state\":\"replaced\"") ||
+        !contains(replaced, "\"replaced_by\":2") ||
+        // Its own outcome is not reported.
+        contains(extractObjectField(replaced, "result"), "\"result\"") ||
+        !contains(during, "{\"job\":1,\"method\":\"camera.start\",\"state\":\"replaced\"") ||
+        !contains(during, "{\"job\":2,\"method\":\"camera.start\",\"state\":\"queued\"") ||
+        !contains(other, "\"open_job\":3") ||
+        !contains(rpc.jobStatus(2), "\"state\":\"queued\"")) {
+      std::cerr << first << second << replaced << during << other << std::endl;
+      fail("a second camera.start for the same device did not replace the pending job");
+    }
+    const std::string done = rpc.waitJob(2);
+    const std::string last = rpc.waitJob(3);
+    if (!contains(rpc.jobStatus(1), "\"state\":\"replaced\"") ||
+        !contains(done, "\"state\":\"done\"") ||
+        // Its call found the camera the first call had opened on air.
+        !contains(done, "\"reopened\":false") ||
+        !contains(done, "\"stable_key\":\"camera-b-key\"") ||
+        sessions(camera.counters().opens, "camera-b-key") != 1 ||
+        sessions(camera.counters().closes, "camera-b-key") != 0 ||
+        !contains(last, "\"state\":\"done\"") ||
+        camera.activeCameraStableKey() != "camera-c-key") {
+      std::cerr << done << last << std::endl;
+      fail("the job that replaced a pending one did not report the final result");
+    }
+  }
+
+  // camera.stop is answered while an open is pending, ends it and every
+  // queued one; no camera runs afterwards.
+  {
+    SyntheticCameraSource camera(threeCameras(std::chrono::milliseconds(700)));
+    OpenRig rpc(camera);
+    (void)rpc("{\"id\":\"t0\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    (void)rpc.prompt(kStartBAsync, "camera.start with open_async");
+    rpc.waitRunning(1);
+    (void)rpc.prompt(
+        "{\"id\":\"t2\",\"method\":\"camera.start\",\"stable_key\":\"camera-c-key\","
+        "\"open_async\":true}",
+        "camera.start of another camera");
+    const std::string stopped = rpc.prompt("{\"id\":\"t3\",\"method\":\"camera.stop\"}",
+                                           "camera.stop");
+    const std::string queued = rpc.jobStatus(2);
+    const std::string running = rpc.waitJob(1);
+    const std::string after = rpc.stateGet();
+    const auto counters = camera.counters();
+    const char *stoppedError =
+        "\"error\":{\"code\":\"camera_start_failed\",\"message\":\"The camera was stopped "
+        "before it delivered a frame.\"}";
+    if (!contains(stopped, "\"ok\":true") || !contains(queued, "\"state\":\"failed\"") ||
+        !contains(queued, stoppedError) || !contains(running, "\"state\":\"failed\"") ||
+        !contains(running, stoppedError) || camera.isRunning() ||
+        !camera.activeCameraSet().empty() || !contains(after, "\"camera_running\":false") ||
+        !contains(after, "\"active_camera_index\":null") ||
+        sessions(counters.opens, "camera-a-key") != sessions(counters.closes, "camera-a-key") ||
+        sessions(counters.opens, "camera-b-key") != sessions(counters.closes, "camera-b-key") ||
+        sessions(counters.opens, "camera-c-key") != 0) {
+      std::cerr << stopped << queued << running << after << std::endl;
+      fail("camera.stop beside a pending open left a camera running or a job pending");
+    }
+    // A start after the stop is a new job and opens.
+    const std::string again = rpc(
+        "{\"id\":\"t4\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\","
+        "\"open_async\":true}");
+    const std::string opened = rpc.waitJob(extractIntField(again, "open_job", 0));
+    if (!contains(opened, "\"state\":\"done\"") || !contains(opened, "\"reopened\":true") ||
+        camera.activeCameraStableKey() != "camera-a-key") {
+      std::cerr << again << opened << std::endl;
+      fail("a camera.start after a stop beside an open did not open the camera");
+    }
+  }
+
+  // A call that opens its camera only after camera.stop was asked for (the
+  // stop came while the call had not reached the backend yet): the job
+  // closes that camera again and reports the stop.
+  {
+    class LateOpenCamera : public SyntheticCameraSource {
+     public:
+      using SyntheticCameraSource::SyntheticCameraSource;
+      bool startCameraDeviceAsOf(const broadify::meeting::CameraRef &camera, uint32_t width,
+                                 uint32_t height, uint32_t fps,
+                                 uint64_t programChoices) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        return SyntheticCameraSource::startCameraDeviceAsOf(camera, width, height, fps,
+                                                            programChoices);
+      }
+    };
+    LateOpenCamera camera(threeCameras(std::chrono::milliseconds(0)));
+    OpenRig rpc(camera);
+    (void)rpc(kOpenAAndC);
+    (void)rpc.prompt(kStartBAsync, "camera.start with open_async");
+    rpc.waitRunning(1);
+    const std::string stopped = rpc.prompt("{\"id\":\"l1\",\"method\":\"camera.stop\"}",
+                                           "camera.stop");
+    const std::string late = rpc.waitJob(1);
+    const std::string after = rpc.stateGet();
+    const auto counters = camera.counters();
+    if (!contains(stopped, "\"ok\":true") || !contains(late, "\"state\":\"failed\"") ||
+        !contains(late, "The camera was stopped before it delivered a frame.") ||
+        camera.isRunning() || !camera.activeCameraSet().empty() ||
+        !contains(after, "\"camera_running\":false") ||
+        sessions(counters.opens, "camera-b-key") != 1 ||
+        sessions(counters.closes, "camera-b-key") != 1) {
+      std::cerr << stopped << late << after << std::endl;
+      fail("a camera that a job opened after camera.stop kept running");
+    }
+  }
+
+  // A camera set as a job: a cut beside it stays, and a start asked for
+  // before a cut that runs after it (a queued job) leaves the program too.
+  {
+    SyntheticCameraSource camera(threeCameras(std::chrono::milliseconds(700)));
+    OpenRig rpc(camera);
+    (void)rpc(kOpenAAndC);
+    const std::string set = rpc.prompt(
+        "{\"id\":\"q1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1,2],"
+        "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\",\"camera-c-key\"],"
+        "\"open_async\":true}",
+        "camera.open_set with open_async");
+    rpc.waitRunning(1);
+    // Queued behind the set, asked for before the cut below.
+    const std::string start = rpc.prompt(
+        "{\"id\":\"q2\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\","
+        "\"open_async\":true}",
+        "camera.start behind the set");
+    const std::string cut = rpc.prompt(
+        "{\"id\":\"q3\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-c-key\"}",
+        "camera.program_select");
+    const std::string setDone = rpc.waitJob(1);
+    const std::string startDone = rpc.waitJob(2);
+    if (!contains(set, "\"open_pending\":true") ||
+        !contains(set, "\"camera_indices\":[0,1,2],\"camera_stable_keys\":[\"camera-a-key\","
+                       "\"camera-b-key\",\"camera-c-key\"]") ||
+        !contains(start, "\"open_job\":2") || !contains(cut, "\"ok\":true") ||
+        !contains(setDone, "\"state\":\"done\"") ||
+        !contains(setDone, "\"program_stable_key\":\"camera-c-key\"") ||
+        !contains(setDone, "\"open\":[0,1,2]") || !contains(startDone, "\"state\":\"done\"") ||
+        camera.activeCameraStableKey() != "camera-c-key" ||
+        sessions(camera.counters().opens, "camera-a-key") != 1 ||
+        sessions(camera.counters().opens, "camera-b-key") != 1) {
+      std::cerr << set << setDone << startDone << std::endl;
+      fail("a cut beside a camera set job, or before a queued start, was undone");
+    }
+  }
+
+  // camera.select as a job, and a call without `open_async` beside a job: it
+  // runs on the control thread once the job's call has returned.
+  {
+    SyntheticCameraSource camera(threeCameras(std::chrono::milliseconds(600)));
+    OpenRig rpc(camera);
+    const std::string select = rpc.prompt(
+        "{\"id\":\"e1\",\"method\":\"camera.select\",\"stable_key\":\"camera-a-key\","
+        "\"open_async\":true}",
+        "camera.select with open_async");
+    const std::string selected = rpc.waitJob(extractIntField(select, "open_job", 0));
+    (void)rpc("{\"id\":\"e2\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    const std::string pending = rpc.prompt(kStartBAsync, "camera.start with open_async");
+    const int job = extractIntField(pending, "open_job", 0);
+    rpc.waitRunning(job);
+    const std::string inlineStart =
+        rpc("{\"id\":\"e4\",\"method\":\"camera.start\",\"stable_key\":\"camera-c-key\"}");
+    const std::string jobAfter = rpc.jobStatus(job);
+    if (!contains(select, "\"open_pending\":true") || !contains(selected, "\"state\":\"done\"") ||
+        !contains(selected, "\"selection_source\":\"native_helper\",\"opened\":false") ||
+        !contains(inlineStart, "\"reopened\":true") || contains(inlineStart, "open_pending") ||
+        !contains(jobAfter, "\"state\":\"done\"") ||
+        camera.activeCameraStableKey() != "camera-c-key" ||
+        (camera.activeCameraSet() != std::vector<int>{0, 1, 2})) {
+      std::cerr << select << selected << inlineStart << jobAfter << std::endl;
+      fail("camera.select as a job, or a call on the control thread beside a job, went wrong");
+    }
+  }
+}
 
 }  // namespace
 
@@ -1627,91 +2141,283 @@ int main() {
       "{\"id\":\"s1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1],"
       "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]}";
 
-  // Pinned (MAC-V6, CTRL-V2, S-MULTI-4); inverted by the fix package: the
-  // same camera.open_set sent again after a cut (a reload, a second client)
-  // moves the program back to its first camera, although no device changed.
+  // --- Cameras by device (camera cleanup plan, stage 3b) --------------------
+  // Rule R6: a camera is named by its device (stable key); the list index is
+  // derived from the newest camera list, reported, and still accepted. The
+  // blocks below invert the pins MAC-V6, CTRL-10, MAC-V3 and CTRL-12 of the
+  // test-camera package. Every check runs; the test fails at the end of the
+  // section, so one run names all of them.
+  // Proof: resolving a call to a device, the answers and the state are real
+  // code (control server). Sessions by device, the program that stays over a
+  // set and the failed set that closes nothing are the test camera's replica
+  // of CameraSetController, which camera_set_controller_test holds against
+  // the class with the same calls.
+  int deviceFailures = 0;
+  const auto expectDevice = [&deviceFailures](bool ok, const char *message) {
+    if (!ok) {
+      std::cerr << "control_server_test failed: " << message << std::endl;
+      ++deviceFailures;
+    }
+  };
+  const auto threeCameras = [] {
+    return std::vector<SyntheticCameraDevice>{testCamera("camera-a-key", "Camera A"),
+                                              testCamera("camera-b-key", "Camera B"),
+                                              testCamera("camera-c-key", "Camera C")};
+  };
+  // One entry of cameras_open in state.get: {"camera_index":N,"stable_key":"K"
+  const auto openEntry = [](int cameraIndex, const std::string &stableKey) {
+    return "{\"camera_index\":" + std::to_string(cameraIndex) + ",\"stable_key\":\"" +
+           stableKey + "\"";
+  };
+
+  // The same camera.open_set sent again after a cut (a reload, a second
+  // client, the bridge's replay) leaves the program where it is.
   {
-    SyntheticCameraSource pinCamera(twoCameras());
-    DirectRpc rpc(pinCamera, landscapeOptions);
-    (void)rpc(openBoth);
-    (void)rpc("{\"id\":\"s2\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-b-key\"}");
-    if (pinCamera.activeCameraStableKey() != "camera-b-key") {
-      fail("pin MAC-V6: the cut to camera B did not happen");
-    }
-    const auto before = pinCamera.counters();
-    (void)rpc(openBoth);
-    if (pinCamera.activeCameraStableKey() != "camera-a-key" ||
-        !contains(rpc("{\"id\":\"s3\",\"method\":\"state.get\"}"),
-                  "\"active_camera_stable_key\":\"camera-a-key\"") ||
-        pinCamera.counters().opens != before.opens ||
-        pinCamera.counters().closes != before.closes) {
-      fail("pin MAC-V6: a repeated open_set kept the program on camera B "
-           "(the fix package inverts this check)");
-    }
+    SyntheticCameraSource deviceCamera(twoCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    const std::string first = rpc(openBoth);
+    expectDevice(contains(first, "\"program_index\":0") &&
+                     contains(first, "\"program_stable_key\":\"camera-a-key\"") &&
+                     contains(first,
+                              "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\"]"),
+                 "camera.open_set does not name the program camera and its cameras by stable key");
+    const std::string cut = rpc(
+        "{\"id\":\"s2\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-b-key\"}");
+    expectDevice(deviceCamera.activeCameraStableKey() == "camera-b-key" &&
+                     contains(cut, "\"program_index\":1") &&
+                     contains(cut, "\"stable_key\":\"camera-b-key\""),
+                 "the cut to camera B did not happen or its answer does not name the device");
+    const auto before = deviceCamera.counters();
+    const std::string again = rpc(openBoth);
+    expectDevice(deviceCamera.activeCameraStableKey() == "camera-b-key" &&
+                     contains(again, "\"program_index\":1") &&
+                     contains(again, "\"program_stable_key\":\"camera-b-key\"") &&
+                     contains(rpc("{\"id\":\"s3\",\"method\":\"state.get\"}"),
+                              "\"active_camera_stable_key\":\"camera-b-key\""),
+                 "a repeated camera.open_set moved the program off the camera on air (MAC-V6)");
+    expectDevice(deviceCamera.counters().opens == before.opens &&
+                     deviceCamera.counters().closes == before.closes,
+                 "a repeated camera.open_set opened or closed a session");
   }
 
-  // Pinned (CTRL-10, MAC-V3); inverted by the fix package: a failed
-  // camera.open_set drops the camera that runs. (a) The requested camera is
-  // listed but does not open: the running camera is closed anyway and
-  // nothing is on air. (b) No requested camera resolves: the backend keeps
-  // its camera, but the state says no camera runs.
-  // Proof: camera_running:false after a failed set is real code (control
-  // server); closing the running camera in (a) and keeping it in (b) is the
-  // copy of the macOS startSet.
+  // A camera.open_set that fails changes nothing that runs. (a) The only
+  // requested camera does not open. (b) One of two does not open: the set
+  // stands with the other, the program stays. (c) No requested camera
+  // resolves. In each case the running camera keeps its session and the
+  // program, and the state says so.
   {
-    SyntheticCameraSource pinCamera(twoCameras());
-    DirectRpc rpc(pinCamera, landscapeOptions);
-    const auto setOpenFails = [&pinCamera](bool fails) {
-      if (!pinCamera.updateDevice("camera-b-key", [fails](SyntheticCameraDevice &device) {
+    SyntheticCameraSource deviceCamera(threeCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    const auto setOpenFails = [&deviceCamera](bool fails) {
+      if (!deviceCamera.updateDevice("camera-b-key", [fails](SyntheticCameraDevice &device) {
             device.openFails = fails;
           })) {
         fail("unknown test camera");
       }
+    };
+    const auto runsOnA = [&] {
+      const std::string state = rpc("{\"id\":\"s6\",\"method\":\"state.get\"}");
+      return deviceCamera.isRunning() &&
+             deviceCamera.activeCameraStableKey() == "camera-a-key" &&
+             sessions(deviceCamera.counters().closes, "camera-a-key") == 0 &&
+             sessions(deviceCamera.counters().opens, "camera-a-key") == 1 &&
+             contains(state, "\"camera_running\":true") &&
+             contains(state, "\"active_camera_index\":0") &&
+             contains(state, "\"active_camera_stable_key\":\"camera-a-key\"") &&
+             contains(state, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\"");
     };
     (void)rpc("{\"id\":\"s4\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
     setOpenFails(true);
     const std::string failed = rpc(
         "{\"id\":\"s5\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
         "\"camera_stable_keys\":[\"camera-b-key\"]}");
-    if (!contains(failed, "\"code\":\"camera_start_failed\"") || pinCamera.isRunning() ||
-        sessions(pinCamera.counters().closes, "camera-a-key") != 1 ||
-        !contains(rpc("{\"id\":\"s6\",\"method\":\"state.get\"}"), "\"camera_running\":false")) {
-      fail("pin CTRL-10: a failed open_set kept the running camera "
-           "(the fix package inverts this check)");
-    }
-    setOpenFails(false);
-    (void)rpc("{\"id\":\"s7\",\"method\":\"camera.start\",\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(failed, "\"code\":\"camera_start_failed\"") &&
+                     contains(failed, "Synthetic camera camera-b-key failed to open"),
+                 "a camera.open_set whose only camera does not open did not fail with its error");
+    expectDevice(runsOnA(),
+                 "a failed camera.open_set closed the running camera or reported it off (CTRL-10)");
+    const std::string partly = rpc(
+        "{\"id\":\"s7\",\"method\":\"camera.open_set\",\"camera_indices\":[1,0,2],"
+        "\"camera_stable_keys\":[\"camera-b-key\",\"camera-a-key\",\"camera-c-key\"]}");
+    expectDevice(contains(partly, "\"ok\":true") && contains(partly, "\"program_index\":0") &&
+                     contains(partly, "\"open\":[0,2]") && runsOnA() &&
+                     sessions(deviceCamera.counters().opens, "camera-c-key") == 1,
+                 "a camera.open_set with one failing camera did not leave the program camera "
+                 "untouched and open the others");
     const std::string unresolved = rpc(
         "{\"id\":\"s8\",\"method\":\"camera.open_set\",\"camera_indices\":[1],"
         "\"camera_stable_keys\":[\"missing-key\"]}");
-    const std::string afterUnresolved = rpc("{\"id\":\"s9\",\"method\":\"state.get\"}");
-    if (!contains(unresolved, "\"code\":\"camera_start_failed\"") || !pinCamera.isRunning() ||
-        !contains(afterUnresolved, "\"camera_running\":false") ||
-        !contains(afterUnresolved, "\"cameras_open\":[{\"camera_index\":0,\"stable_key\":\"camera-a-key\"")) {
-      fail("pin MAC-V3: a failed open_set no longer reports the running camera as off "
-           "(the fix package inverts this check)");
-    }
+    expectDevice(contains(unresolved, "\"code\":\"camera_start_failed\"") && runsOnA() &&
+                     sessions(deviceCamera.counters().closes, "camera-c-key") == 0,
+                 "a camera.open_set without a resolvable camera reported the running camera "
+                 "as off or closed a camera (MAC-V3)");
   }
 
-  // Pinned (CTRL-12, MAC-2; cluster "Camera identity by enumeration index");
-  // inverted by the fix package: after the device list changes order, a cut
-  // by stable key resolves to the new index, and the session under that
-  // index holds the other device. Asked for camera A, the program shows B.
-  // Proof: the stable key resolved against the new list (program_index:1)
-  // is real code (control server); sessions keyed by the index they were
-  // opened under are the copy of the macOS backend.
+  // The device list changes order (a replug, a phone camera that joins).
+  // Every call that names a device by stable key hits that device; its list
+  // index is the one of the newest list.
   {
-    SyntheticCameraSource pinCamera(twoCameras());
-    DirectRpc rpc(pinCamera, landscapeOptions);
-    (void)rpc(openBoth);  // A opened under index 0, B under index 1
-    pinCamera.setDeviceOrder({"camera-b-key", "camera-a-key"});
+    SyntheticCameraSource deviceCamera(threeCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    const std::string openAll =
+        "{\"id\":\"d1\",\"method\":\"camera.open_set\",\"camera_indices\":[0,1,2],"
+        "\"camera_stable_keys\":[\"camera-a-key\",\"camera-b-key\",\"camera-c-key\"]}";
+    (void)rpc(openAll);  // A, B, C listed and opened in this order
+    (void)rpc("{\"id\":\"d2\",\"method\":\"camera.rotation.set\",\"stable_key\":\"camera-a-key\","
+              "\"rotation\":90}");
+    const auto before = deviceCamera.counters();
+    const auto untouched = [&] {
+      return deviceCamera.counters().opens == before.opens &&
+             deviceCamera.counters().closes == before.closes;
+    };
+    deviceCamera.setDeviceOrder({"camera-c-key", "camera-b-key", "camera-a-key"});
+
+    // A cut by stable key (pin CTRL-12 inverted): the key resolves to the new
+    // index 2, and the program shows camera A.
     const std::string cut = rpc(
-        "{\"id\":\"s10\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a-key\"}");
-    if (!contains(cut, "\"program_index\":1") ||
-        pinCamera.activeCameraStableKey() != "camera-b-key") {
-      fail("pin CTRL-12: the cut after a reorder hit the requested camera "
-           "(the fix package inverts this check)");
-    }
+        "{\"id\":\"d3\",\"method\":\"camera.program_select\",\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(cut, "\"program_index\":2") &&
+                     deviceCamera.activeCameraStableKey() == "camera-a-key" && untouched(),
+                 "a cut by stable key after a reorder did not hit the requested camera (CTRL-12)");
+    const std::string stateAfterCut = rpc("{\"id\":\"d4\",\"method\":\"state.get\"}");
+    expectDevice(contains(stateAfterCut, "\"active_camera_index\":2") &&
+                     contains(stateAfterCut, "\"active_camera_stable_key\":\"camera-a-key\"") &&
+                     contains(stateAfterCut, openEntry(0, "camera-c-key")) &&
+                     contains(stateAfterCut, openEntry(1, "camera-b-key")) &&
+                     contains(stateAfterCut, openEntry(2, "camera-a-key")),
+                 "state.get does not report the open cameras under their index in the new list");
+    // The rotation stored for the device stays with it under its new index.
+    expectDevice(contains(extractObjectField(stateAfterCut, "camera_format"), "\"rotation\":90"),
+                 "the rotation of camera A was lost when its list index changed");
+
+    // An index that now points to another device, with the stable key beside
+    // it (an old index from a page that has not reloaded its list): the key
+    // wins, the device at that index is never taken.
+    const std::string staleIndex = rpc(
+        "{\"id\":\"d5\",\"method\":\"camera.program_select\",\"camera_index\":1,"
+        "\"stable_key\":\"camera-c-key\"}");
+    expectDevice(contains(staleIndex, "\"program_index\":0") &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key" && untouched(),
+                 "a cut with a stale index and a stable key went to the device at the index");
+    // A key that is not listed is refused; the index beside it is not used.
+    const std::string unknownKey = rpc(
+        "{\"id\":\"d6\",\"method\":\"camera.program_select\",\"camera_index\":1,"
+        "\"stable_key\":\"missing-key\"}");
+    expectDevice(contains(unknownKey, "\"code\":\"camera_program_select_failed\"") &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key",
+                 "a cut with an unknown stable key fell back to its index");
+    // Without a key the index means the position in the list the helper last
+    // reported (here: the list the calls above enumerated).
+    const std::string byIndex =
+        rpc("{\"id\":\"d7\",\"method\":\"camera.program_select\",\"camera_index\":1}");
+    expectDevice(contains(byIndex, "\"program_index\":1") &&
+                     contains(byIndex, "\"stable_key\":\"camera-b-key\"") &&
+                     deviceCamera.activeCameraStableKey() == "camera-b-key" && untouched(),
+                 "a cut by index did not hit the device at that position of the current list");
+
+    // camera.start of the camera on air, by stable key with its old index:
+    // the same camera, nothing opens.
+    const std::string startAgain = rpc(
+        "{\"id\":\"d8\",\"method\":\"camera.start\",\"camera_index\":1,"
+        "\"stable_key\":\"camera-b-key\"}");
+    expectDevice(contains(startAgain, "\"reopened\":false") && untouched() &&
+                     deviceCamera.activeCameraStableKey() == "camera-b-key",
+                 "camera.start of the camera on air reopened a camera after a reorder");
+    // camera.start and camera.select of an open standby by stable key: only
+    // the program moves.
+    const std::string startStandby = rpc(
+        "{\"id\":\"d9\",\"method\":\"camera.start\",\"camera_index\":0,"
+        "\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(startStandby, "\"ok\":true") &&
+                     contains(startStandby, "\"camera_index\":2") &&
+                     deviceCamera.activeCameraStableKey() == "camera-a-key" && untouched(),
+                 "camera.start of an open standby after a reorder opened or closed a session "
+                 "or took another device");
+    const std::string selectStandby = rpc(
+        "{\"id\":\"d10\",\"method\":\"camera.select\",\"camera_index\":2,"
+        "\"stable_key\":\"camera-c-key\"}");
+    expectDevice(contains(selectStandby, "\"ok\":true") &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key" && untouched(),
+                 "camera.select of an open standby after a reorder opened or closed a session "
+                 "or took another device");
+
+    // The set sent again as it was first sent (the bridge's replay, a page
+    // with its old list): old indices, the same stable keys. Nothing opens,
+    // nothing closes, the program stays.
+    const std::string replayed = rpc(openAll);
+    expectDevice(contains(replayed, "\"ok\":true") && untouched() &&
+                     deviceCamera.activeCameraStableKey() == "camera-c-key" &&
+                     contains(replayed, "\"program_index\":0") &&
+                     contains(replayed, "\"open\":[0,1,2]"),
+                 "a replayed camera.open_set after a reorder opened, closed or moved a camera");
+  }
+
+  // Picture-in-picture names its camera by stable key; the index stays
+  // accepted (-1 is off), and the answer says whether the camera is open.
+  {
+    SyntheticCameraSource deviceCamera(threeCameras());
+    DirectRpc rpc(deviceCamera, landscapeOptions);
+    (void)rpc(openBoth);  // A (program) and B open, C listed
+    const auto pipState = [&rpc] {
+      const std::string state = rpc("{\"id\":\"p0\",\"method\":\"state.get\"}");
+      return std::make_pair(extractIntField(state, "pip_camera_index", -1),
+                            extractStringField(state, "pip_camera_stable_key"));
+    };
+    expectDevice(contains(rpc("{\"id\":\"p1\",\"method\":\"state.get\"}"),
+                          "\"pip_camera_stable_key\":null"),
+                 "state.get does not report pip_camera_stable_key (null while off)");
+    const std::string byKey = rpc(
+        "{\"id\":\"p2\",\"method\":\"camera.pip_set\",\"camera_index\":1,"
+        "\"stable_key\":\"camera-b-key\"}");
+    expectDevice(contains(byKey, "\"ok\":true") && contains(byKey, "\"pip_index\":1") &&
+                     contains(byKey, "\"pip_stable_key\":\"camera-b-key\"") &&
+                     contains(byKey, "\"pip_open\":true"),
+                 "camera.pip_set by stable key did not answer with the device and that it is open");
+    expectDevice(pipState() == std::make_pair(1, std::string("camera-b-key")),
+                 "state.get does not report the PiP camera by index and stable key");
+    // The list changes order: the PiP camera is the same device, its index
+    // the one of the newest list.
+    deviceCamera.setDeviceOrder({"camera-b-key", "camera-c-key", "camera-a-key"});
+    (void)rpc("{\"id\":\"p3\",\"method\":\"camera.list\"}");
+    expectDevice(pipState() == std::make_pair(0, std::string("camera-b-key")),
+                 "the PiP camera changed its device, or kept its old index, after a reorder");
+    // A stale index beside the key: the key wins.
+    const std::string staleIndex = rpc(
+        "{\"id\":\"p4\",\"method\":\"camera.pip_set\",\"camera_index\":0,"
+        "\"stable_key\":\"camera-a-key\"}");
+    expectDevice(contains(staleIndex, "\"pip_index\":2") &&
+                     pipState() == std::make_pair(2, std::string("camera-a-key")),
+                 "camera.pip_set with a stale index and a stable key took the device at the index");
+    // An unknown key is refused and changes nothing.
+    const std::string unknownKey = rpc(
+        "{\"id\":\"p5\",\"method\":\"camera.pip_set\",\"camera_index\":0,"
+        "\"stable_key\":\"missing-key\"}");
+    expectDevice(contains(unknownKey, "\"code\":\"camera_pip_set_failed\"") &&
+                     pipState() == std::make_pair(2, std::string("camera-a-key")),
+                 "camera.pip_set with an unknown stable key was not refused");
+    // A listed camera that is not open: accepted, and the answer says so.
+    const std::string notOpen = rpc(
+        "{\"id\":\"p6\",\"method\":\"camera.pip_set\",\"stable_key\":\"camera-c-key\"}");
+    expectDevice(contains(notOpen, "\"ok\":true") && contains(notOpen, "\"pip_index\":1") &&
+                     contains(notOpen, "\"pip_open\":false"),
+                 "camera.pip_set of a camera that is not open did not say so");
+    // By index only (an older web app, a Stream Deck key): the open camera
+    // at that position of the current list, held by its device from then on.
+    const std::string byIndex =
+        rpc("{\"id\":\"p7\",\"method\":\"camera.pip_set\",\"camera_index\":0}");
+    expectDevice(contains(byIndex, "\"ok\":true") && contains(byIndex, "\"pip_index\":0") &&
+                     pipState() == std::make_pair(0, std::string("camera-b-key")),
+                 "camera.pip_set by index did not take the open camera at that position");
+    const std::string off =
+        rpc("{\"id\":\"p8\",\"method\":\"camera.pip_set\",\"camera_index\":-1}");
+    const std::string offState = rpc("{\"id\":\"p9\",\"method\":\"state.get\"}");
+    expectDevice(off.find("\"ok\":true,\"pip_index\":-1") != std::string::npos &&
+                     contains(offState, "\"pip_camera_index\":null") &&
+                     contains(offState, "\"pip_camera_stable_key\":null"),
+                 "camera.pip_set -1 did not turn picture-in-picture off");
+  }
+  if (deviceFailures > 0) {
+    std::exit(1);
   }
 
   // Pinned (S-KEYER-2, S-KEYER-5, CTRL-5; cluster "Close-before-open on any
@@ -2171,6 +2877,8 @@ int main() {
       fail("a camera.start of the program camera without a session left a pending switch");
     }
   }
+
+  testOpensBesideControl();
 
   std::cout << "control_server_test passed" << std::endl;
   return 0;

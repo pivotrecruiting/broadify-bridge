@@ -1,8 +1,11 @@
+import type { ConnectionsCapabilitiesT } from "@broadify/protocol";
 import { engineAdapter } from "./engine-adapter.js";
+import { connectionRegistry } from "./connections/bridge-connections.js";
 import { deviceCache } from "./device-cache.js";
 import { runtimeConfig } from "./runtime-config.js";
 import { graphicsManager } from "./graphics/graphics-manager.js";
 import {
+  ConnectionSetDesiredSchema,
   EmptyPayloadSchema,
   CanonXCDeviceIdSchema,
   CanonXCDeviceSchema,
@@ -84,6 +87,22 @@ export interface RelayCommandResult {
  * Central command processing logic used by both HTTP routes and Relay Client.
  * Uses direct function calls to services (no HTTP calls to self).
  */
+
+/**
+ * `get_status.capabilities.connections`. The engine, the graphics output and
+ * the program source are restored at the bridge's own start and kept up from
+ * then on; `mode_activate` is no longer needed for any of them.
+ */
+const CONNECTIONS_CAPABILITIES: ConnectionsCapabilitiesT = {
+  state_model: 1,
+  connects_on_start: [
+    "engine",
+    "graphics_output",
+    "program_source",
+    "meeting_camera",
+    "virtual_camera",
+  ],
+};
 export class CommandRouter {
   /**
    * Handle relay command.
@@ -136,6 +155,12 @@ export class CommandRouter {
               outputCapabilities: {
                 decklink: process.platform === "darwin",
               },
+              // The connection list (ADR-0014) rides on the status the web app
+              // polls anyway: it is right there within one poll even when a
+              // `connections_status` event did not arrive.
+              // Same payload as the event, with its time: a reader can tell
+              // which of a poll answer and an event is newer.
+              connections_status: connectionRegistry.getStatus(),
               engine: {
                 configured: !!runtimeConfigData?.engine,
                 status: engineState.status,
@@ -161,6 +186,9 @@ export class CommandRouter {
                 // The web app sends mode_activate only when this is present;
                 // older bridges restored Studio state at startup on their own.
                 mode_activation: true,
+                // The connection list and its state model (ADR-0014). Absent
+                // on older bridges: the web app then reads the engine status.
+                connections: CONNECTIONS_CAPABILITIES,
               },
             },
           };
@@ -247,6 +275,33 @@ export class CommandRouter {
           };
         }
 
+        case "connections_get": {
+          parseRelayPayload(
+            EmptyPayloadSchema,
+            payload ?? {},
+            "Invalid payload for connections_get",
+          );
+
+          return {
+            success: true,
+            data: await connectionRegistry.loadStatus(),
+          };
+        }
+
+        case "connection_set_desired": {
+          const { id, desired } = parseRelayPayload(
+            ConnectionSetDesiredSchema,
+            payload ?? {},
+            "Invalid payload for connection_set_desired",
+          );
+          const connection = await connectionRegistry.setDesired(id, desired);
+
+          return {
+            success: true,
+            data: { connection },
+          };
+        }
+
         case "engine_connect": {
           const parsedPayload = parseRelayPayload(
             EngineConnectSchema,
@@ -299,6 +354,7 @@ export class CommandRouter {
                 connectedSince: connectedSince || undefined,
                 lastError: lastError || undefined,
               },
+              stats: engineAdapter.getConnectionStats(),
             },
           };
         }

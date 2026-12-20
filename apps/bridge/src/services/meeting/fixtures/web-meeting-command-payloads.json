@@ -1,7 +1,7 @@
 {
   "description": "Golden file: the payload of every meeting_* relay command as the web app sends it today. web-meeting-command-payloads.test.ts runs each case through the payload validation of the command handler, so a schema of this bridge can never start to reject what the web app already sends. A failing case means exactly that: fix the schema, never the case.",
   "derivation": {
-    "web_app": "branch dev, commit 99798839 (2026-12-10)",
+    "web_app": "commit c885825c (2026-12-20), the bundle of scenes, connections and cameras by device that goes to dev",
     "method": "Read from the web app source, not captured from a running system. Keys, types and enum values are what the code builds; ids, device keys, paths, URLs and the SDP are placeholder values of the right form.",
     "rules": [
       "The browser posts { command, payload } to the web app's command route, which forwards `payload || {}` to the relay. A command sent without a payload therefore reaches the bridge as {}.",
@@ -48,6 +48,10 @@
       {
         "case": "getCameraSelectPayload (the sender has no caller at this commit)",
         "payload": { "camera_index": 1, "stable_key": "0x1420000046d0825", "selection_source": "user", "lock_mode": "manual_index" }
+      },
+      {
+        "case": "getCameraSelectPayload, camera without a device key (no stable_key field)",
+        "payload": { "camera_index": 0, "selection_source": "user", "lock_mode": "manual_index" }
       }
     ],
     "meeting_camera_start": [
@@ -62,6 +66,10 @@
       {
         "case": "getCameraRecapturePayload (\"Restart camera\")",
         "payload": { "camera_index": 0, "stable_key": "0x8020000005ac8514", "width": 1920, "height": 1080, "fps": 30, "selection_source": "user", "lock_mode": "manual_index", "recapture": true }
+      },
+      {
+        "case": "getCameraStartPayload, camera without a device key (no stable_key field)",
+        "payload": { "camera_index": 0, "width": 1920, "height": 1080, "fps": 30, "selection_source": "user", "lock_mode": "manual_index" }
       }
     ],
     "meeting_camera_stop": [
@@ -75,15 +83,21 @@
       {
         "case": "getCameraOpenSetPayload (\"Open all cameras\")",
         "payload": { "camera_indices": [0, 1], "camera_stable_keys": ["0x8020000005ac8514", "0x1420000046d0825"] }
+      },
+      {
+        "case": "getCameraOpenSetPayload, a camera of the set without a device key (indices only)",
+        "payload": { "camera_indices": [0, 1] }
       }
     ],
     "meeting_camera_program_select": [
       { "case": "getProgramSelectPayload (multi-camera card)", "payload": { "camera_index": 1, "stable_key": "0x1420000046d0825" } },
-      { "case": "Stream Deck key binding", "payload": { "camera_index": 1 } }
+      { "case": "Stream Deck key binding", "payload": { "camera_index": 1 } },
+      { "case": "getProgramSelectPayload, camera without a device key", "payload": { "camera_index": 0 } }
     ],
     "meeting_camera_pip_set": [
       { "case": "picture-in-picture on (card and Stream Deck key binding)", "payload": { "camera_index": 1 } },
-      { "case": "picture-in-picture off", "payload": { "camera_index": -1 } }
+      { "case": "picture-in-picture off", "payload": { "camera_index": -1 } },
+      { "case": "getPipSetPayload, bridge names cameras by device (capabilities.meeting.camera_keys)", "payload": { "camera_index": 1, "stable_key": "0x1420000046d0825" } }
     ],
     "meeting_screen_list": [
       { "case": "screen source list", "payload": {} }
@@ -118,7 +132,9 @@
       { "case": "on-screen deck button, default codec", "payload": {} },
       { "case": "on-screen deck button, saved codec", "payload": { "codec": "hevc" } },
       { "case": "Stream Deck key binding, default codec (no payload stored)" },
-      { "case": "Stream Deck key binding, stamped codec", "payload": { "codec": "prores_422" } }
+      { "case": "Stream Deck key binding, stamped codec", "payload": { "codec": "prores_422" } },
+      { "case": "on-screen deck button, saved microphone (recording microphone of the connections page)", "payload": { "mic_device_id": "BuiltInMicrophoneDevice" } },
+      { "case": "on-screen deck button, saved codec and microphone", "payload": { "codec": "hevc", "mic_device_id": "BuiltInMicrophoneDevice" } }
     ],
     "meeting_recording_status": [
       { "case": "recording status read", "payload": {} }

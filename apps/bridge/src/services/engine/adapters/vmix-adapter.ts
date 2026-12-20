@@ -41,6 +41,7 @@ export class VmixAdapter extends EventEmitter implements EngineAdapter {
   private readonly pollingIntervalMs = 2000; // Poll every 2 seconds
   private readonly maxPollingFailures = 2;
   private consecutivePollingFailures = 0;
+  private pollInFlight = false;
   private client: VmixHttpClient | null = null;
   private activators: VmixActivatorsClient | null = null;
   /** IP of the connected vMix; the activator feed attaches to it on demand. */
@@ -89,16 +90,17 @@ export class VmixAdapter extends EventEmitter implements EngineAdapter {
 
     try {
       await this.client.getVersion();
+      // The macro list is part of the connect: a vMix that fails here was
+      // never connected, and must not look like a session that dropped.
+      const macros = await this.client.getMacros();
 
-      // Connection successful
       this.setState({
         status: "connected",
+        macros,
         error: undefined,
         errorCode: undefined,
       });
-
-      // Load initial macros
-      await this.updateMacrosFromApi({ failOnError: true });
+      void this.refreshInputNames();
 
       // Start polling for status updates
       this.startPolling();
@@ -412,17 +414,18 @@ export class VmixAdapter extends EventEmitter implements EngineAdapter {
   /**
    * Update macros from vMix API
    */
-  private async updateMacrosFromApi(
-    options?: {
-      failOnError?: boolean;
-    }
-  ): Promise<void> {
-    if (this.state.status !== "connected" || !this.client) {
+  private async updateMacrosFromApi(): Promise<void> {
+    const client = this.client;
+    if (this.state.status !== "connected" || !client) {
       return;
     }
 
     try {
-      const macros = await this.client.getMacros();
+      const macros = await client.getMacros();
+      if (this.client !== client || this.state.status !== "connected") {
+        // Disconnected while the request was under way.
+        return;
+      }
       this.consecutivePollingFailures = 0;
       void this.refreshInputNames();
       this.setState({
@@ -431,10 +434,9 @@ export class VmixAdapter extends EventEmitter implements EngineAdapter {
         errorCode: undefined,
       });
     } catch (error: unknown) {
-      if (options?.failOnError) {
-        throw error;
+      if (this.client !== client || this.state.status !== "connected") {
+        return;
       }
-
       this.consecutivePollingFailures += 1;
       if (this.consecutivePollingFailures >= this.maxPollingFailures) {
         this.stopPolling();
@@ -475,16 +477,26 @@ export class VmixAdapter extends EventEmitter implements EngineAdapter {
     this.stopPolling(); // Clear any existing polling
 
     this.pollingInterval = setInterval(() => {
-      if (this.state.status === "connected") {
-        this.updateMacrosFromApi().catch((error) => {
+      if (this.state.status !== "connected") {
+        // Stop polling if not connected
+        this.stopPolling();
+        return;
+      }
+      if (this.pollInFlight) {
+        // A poll on a slow or dead vMix outlasts the interval: wait for it
+        // instead of stacking requests.
+        return;
+      }
+      this.pollInFlight = true;
+      this.updateMacrosFromApi()
+        .catch((error) => {
           console.error(
             `[VmixAdapter] Polling error: ${error instanceof Error ? error.message : String(error)}`
           );
+        })
+        .finally(() => {
+          this.pollInFlight = false;
         });
-      } else {
-        // Stop polling if not connected
-        this.stopPolling();
-      }
     }, this.pollingIntervalMs);
   }
 

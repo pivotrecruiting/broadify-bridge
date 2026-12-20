@@ -350,6 +350,132 @@ export type EngineStateT = {
     error?: string;
 };
 /**
+ * Connections the bridge owns (ADR-0014): the switcher ("engine"), the
+ * graphics output and the program source. The bridge keeps each one that
+ * should be connected connected, from its own start and without a web app;
+ * the web app shows this state and changes what should be connected.
+ * Wire keys are snake_case (bridge <-> web app contract).
+ */
+export type ConnectionKindT = "engine" | "graphics_output" | "program_source" | "meeting_camera" | "virtual_camera";
+/**
+ * What a connection is doing right now. Whether it should be connected is a
+ * separate fact (`ConnectionStateT.desired`).
+ * - `connected`: it works.
+ * - `connecting`: an attempt is under way.
+ * - `waiting`: it should be connected and is not; the bridge tries again at
+ *   `next_attempt_at`, without an end.
+ * - `off`: it should not be connected: never set up, disconnected by the
+ *   operator, or a connect to a target that never worked failed
+ *   (`last_error` then says why).
+ */
+export type ConnectionPhaseT = "connected" | "connecting" | "waiting" | "off";
+/** What a connection connects to, for display. */
+export type ConnectionTargetT = {
+    kind: "engine";
+    type: "atem" | "tricaster" | "vmix" | "rodecaster";
+    transport: "network" | "usb";
+    /** Absent for `transport: "usb"`. */
+    ip?: string;
+    port?: number;
+} | {
+    kind: "graphics_output";
+    output_key: string;
+    /** Ids of the target ports, in output order. */
+    output_ids: string[];
+} | {
+    kind: "program_source";
+    input_kind: VideoInputKindT;
+    stable_key: string;
+    display_name: string;
+} | {
+    kind: "meeting_camera";
+    /** The device, when the operator's command named it by key. */
+    stable_key?: string;
+    /** The list position the command named; travels along for old clients. */
+    camera_index?: number;
+}
+/** The virtual camera other programs read ("Broadify Camera"); there is one. */
+ | {
+    kind: "virtual_camera";
+};
+export type ConnectionErrorT = {
+    /** Stable code where the failing part has one, else null. */
+    code: string | null;
+    message: string;
+    /** When it happened (ms since epoch). */
+    at: number;
+};
+/** Counters of one connection since the bridge started. */
+export type ConnectionStatsT = {
+    since: number;
+    /** Times the connection came up. */
+    connects: number;
+    /** Times a working connection was lost without anyone asking for it. */
+    drops: number;
+    /** Drops that ended in a working connection again. */
+    recoveries: number;
+    /** Connect attempts that failed. */
+    failed_attempts: number;
+    last_connected_at: number | null;
+    last_drop_at: number | null;
+    /** Start of the current outage; null while connected or not desired. */
+    down_since: number | null;
+    last_recovery_ms: number | null;
+    longest_recovery_ms: number | null;
+};
+export type ConnectionStateT = {
+    /**
+     * Stable id. One connection per kind today, with the kind as its id; the
+     * list is built for several connections of a kind.
+     */
+    id: string;
+    kind: ConnectionKindT;
+    /**
+     * Whether the bridge should keep it connected. Set by a connect, cleared
+     * by a disconnect of the operator; survives a bridge restart.
+     */
+    desired: boolean;
+    phase: ConnectionPhaseT;
+    /** When the phase began (ms since epoch). */
+    since: number;
+    /** Null when nothing is set up. */
+    target: ConnectionTargetT | null;
+    /** Failed attempts since it last worked; 0 while connected. */
+    attempt: number;
+    /** Set in `waiting`, else null (ms since epoch). */
+    next_attempt_at: number | null;
+    /** Why it is not connected or why the last attempt failed; null while connected. */
+    last_error: ConnectionErrorT | null;
+    stats: ConnectionStatsT;
+};
+/** Payload of the bridge event `connections_status` and of `connections_get`. */
+export type ConnectionsStatusT = {
+    /** Every connection the bridge knows, in a stable order. */
+    connections: ConnectionStateT[];
+    /** When the bridge built this snapshot (ms since epoch). */
+    at: number;
+};
+/**
+ * Payload of `connection_set_desired`: turn a set-up connection on or off
+ * without sending its target again. Turning on a connection that has no
+ * target fails with `connection_not_configured`.
+ */
+export type ConnectionSetDesiredPayloadT = {
+    id: string;
+    desired: boolean;
+};
+/** Advertised in `get_status.capabilities.connections`; absent on older bridges. */
+export type ConnectionsCapabilitiesT = {
+    /** Version of the connection state model; 1 = this contract. */
+    state_model: 1;
+    /**
+     * The kinds whose desired connections the bridge connects at its own start,
+     * without `mode_activate`. A kind that is missing here is restored only when
+     * the web app announces Studio with `mode_activate`.
+     */
+    connects_on_start: ConnectionKindT[];
+};
+/**
  * Live program (PGM) preview: the bridge captures the switcher's program
  * output (UVC or DeckLink input) and streams it to the web app over WebRTC.
  * Wire keys are snake_case (bridge <-> web app contract).
@@ -607,6 +733,96 @@ export type MeetingCapabilitiesT = {
      * (also `platform` of the meeting status).
      */
     camera_set?: "additive";
+    /**
+     * Cameras are named by device, not by list position (macOS for now):
+     * - `meeting_camera_program_select` and `meeting_camera_pip_set` take
+     *   `stable_key`, `meeting_camera_open_set` takes `camera_stable_keys`
+     *   (`MeetingCameraTargetPayloadT`, `MeetingCameraOpenSetPayloadT`). The
+     *   helper goes by the key: after the camera list changed its order (a
+     *   replug, a phone camera that joined) the call still hits that device,
+     *   and a key that is not listed is refused instead of taking the camera
+     *   at the index.
+     * - The status names the program and the PiP camera by device:
+     *   `engine.active_camera_stable_key`, `engine.pip_camera_stable_key`,
+     *   `engine.cameras_open[].stable_key`. The indices beside them are those
+     *   of the newest camera list.
+     * - `meeting_camera_open_set` does not move the program off a camera that
+     *   stays open, and a set of which no camera opens closes nothing.
+     * Send the list index beside every stable key for as long as bridges
+     * without this flag exist: they read the index only (a key they do not
+     * know is ignored, and a `meeting_camera_pip_set` without an index turns
+     * picture-in-picture off there). Absent on Windows and on older bridges,
+     * where the commands go by list index as before.
+     */
+    camera_keys?: boolean;
+    /**
+     * Opening a camera blocks nothing (macOS for now): the helper runs
+     * `meeting_camera_start`, `meeting_camera_select` and
+     * `meeting_camera_open_set` as a job, and status reads, cuts to other open
+     * cameras, picture-in-picture and viewer offers are answered meanwhile.
+     * The commands themselves still answer at the end, with the same result
+     * and errors, so nothing changes for a sender that waits for them.
+     * - The status lists the opens that are pending and those that ended in
+     *   the last seconds: `engine.camera_opens[]` (`MeetingCameraOpenJobT`).
+     * - The last program choice wins: a cut made while a camera opens stays,
+     *   and that camera is then open as a standby.
+     * Absent on Windows and on older bridges, where a camera open is answered
+     * before anything else and `engine.camera_opens` is missing or empty.
+     */
+    camera_opens?: boolean;
+};
+/**
+ * One entry of `engine.camera_opens` (`capabilities.meeting.camera_opens`):
+ * a call that opens cameras, run as a job in the helper.
+ * - `queued`: waits for the opens asked for before it.
+ * - `running`: its cameras are opening.
+ * - `done`: ended; `result` is what the command answers with.
+ * - `failed`: ended; `error` is the error the command answers with.
+ * - `replaced`: a newer call for the same camera (`replaced_by`, its `job`)
+ *   took its place.
+ * The call names its cameras as it was sent: `stable_key` / `camera_index`
+ * for a start or a select, `camera_stable_keys` / `camera_indices` for a set.
+ */
+export type MeetingCameraOpenJobT = {
+    job: number;
+    method: "camera.start" | "camera.select" | "camera.open_set";
+    state: "queued" | "running" | "done" | "failed" | "replaced";
+    /** Milliseconds since the call was asked for, and since it began to open. */
+    age_ms: number;
+    run_ms?: number;
+    stable_key?: string;
+    camera_index?: number;
+    camera_stable_keys?: string[];
+    camera_indices?: number[];
+    replaced_by?: number;
+    result?: Record<string, unknown>;
+    error?: {
+        code: string;
+        message: string;
+    };
+};
+/**
+ * Payload of `meeting_camera_program_select` and `meeting_camera_pip_set`.
+ * With `capabilities.meeting.camera_keys` the camera is the device
+ * `stable_key`; `camera_index` (its position in the camera list the sender
+ * read) travels along for bridges without the flag and is the camera when no
+ * key is sent. `meeting_camera_pip_set` with `camera_index: -1` and no key
+ * turns picture-in-picture off.
+ */
+export type MeetingCameraTargetPayloadT = {
+    camera_index?: number | null;
+    stable_key?: string | null;
+};
+/**
+ * Payload of `meeting_camera_open_set`: the cameras to hold open.
+ * `camera_stable_keys` is position-matched to `camera_indices`; an entry
+ * with an empty key goes by its index. With
+ * `capabilities.meeting.camera_keys` the first camera takes the program only
+ * when no camera runs, or when the set no longer holds the camera on air.
+ */
+export type MeetingCameraOpenSetPayloadT = {
+    camera_indices?: number[] | null;
+    camera_stable_keys?: string[] | null;
 };
 /**
  * Payload of `meeting_engine_stop` (strict). `refuse_if_recording: true`

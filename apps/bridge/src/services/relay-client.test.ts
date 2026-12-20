@@ -148,6 +148,8 @@ describe("RelayClient", () => {
       getEnrollmentPublicKey: async () => {
         throw new Error("no identity");
       },
+      // The middle of the jitter: the first wait is exactly 1 s.
+      random: () => 0.5,
     });
 
     await client.connect();
@@ -1406,6 +1408,7 @@ describe("RelayClient", () => {
       .fn()
       .mockResolvedValueOnce({ success: true, data: { bridge: "ok" } })
       .mockResolvedValueOnce({ success: true, data: { engine: "ok" } })
+      .mockResolvedValueOnce({ success: true, data: { connections: [] } })
       .mockResolvedValueOnce({ success: true, data: { outputs: [] } })
       .mockResolvedValueOnce({ success: true, data: { graphics: [] } });
 
@@ -1426,7 +1429,7 @@ describe("RelayClient", () => {
       type: "bridge_auth_ok",
       bridgeId: "bridge-1",
     });
-    for (let index = 0; index < 6; index += 1) {
+    for (let index = 0; index < 7; index += 1) {
       await flushAsync();
     }
 
@@ -1442,10 +1445,12 @@ describe("RelayClient", () => {
       "bridge_resync_required",
       "bridge_status_snapshot",
       "engine_status_snapshot",
+      "connections_status_snapshot",
       "outputs_snapshot",
       "graphics_snapshot",
     ]);
-    expect(handleCommand).toHaveBeenNthCalledWith(3, "list_outputs", undefined);
+    expect(handleCommand).toHaveBeenNthCalledWith(3, "connections_get", undefined);
+    expect(handleCommand).toHaveBeenNthCalledWith(4, "list_outputs", undefined);
     expect(
       events.find((entry) => entry.event === "engine_status_snapshot")?.data
     ).toEqual(

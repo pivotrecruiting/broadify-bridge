@@ -75,6 +75,8 @@ describe("meeting-capabilities", () => {
       engine_stop_guard: true,
       camera_rotation: true,
       camera_set: "additive",
+      camera_keys: true,
+      camera_opens: true,
     });
     // Same helper code, but not verified on a Windows device yet.
     expect(getMeetingCapabilities({ platform: "win32" })).toEqual({
@@ -112,6 +114,21 @@ describe("meeting-capabilities", () => {
     // The Windows backend closes every camera on each set change.
     expect(getMeetingCapabilities({ platform: "win32" })).not.toHaveProperty("camera_set");
     expect(getMeetingCapabilities({ platform: "linux" })).not.toHaveProperty("camera_set");
+  });
+
+  it("advertises cameras by stable key on macOS only (camera cleanup plan, rule R6)", () => {
+    expect(getMeetingCapabilities({ platform: "darwin" }).camera_keys).toBe(true);
+    // The Windows backend still keys its sessions by list position and names
+    // neither the program nor the PiP camera by device in the status.
+    expect(getMeetingCapabilities({ platform: "win32" })).not.toHaveProperty("camera_keys");
+    expect(getMeetingCapabilities({ platform: "linux" })).not.toHaveProperty("camera_keys");
+  });
+
+  it("advertises the camera opens in the status on macOS only (camera cleanup plan, rule R9)", () => {
+    expect(getMeetingCapabilities({ platform: "darwin" }).camera_opens).toBe(true);
+    // The Windows backend opens on its control thread and reports no jobs.
+    expect(getMeetingCapabilities({ platform: "win32" })).not.toHaveProperty("camera_opens");
+    expect(getMeetingCapabilities({ platform: "linux" })).not.toHaveProperty("camera_opens");
   });
 
   describe("camera rotation and 4K portrait capture (ADR-0010 addendum 2026-11-26)", () => {

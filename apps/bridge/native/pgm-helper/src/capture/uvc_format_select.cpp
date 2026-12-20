@@ -74,6 +74,22 @@ const char *uvcSubtypeName(UvcSubtype subtype) {
   return "other";
 }
 
+std::optional<UvcFrameDuration> fastestFrameDuration(const std::vector<UvcFrameRateRange> &ranges) {
+  std::optional<UvcFrameDuration> best;
+  double bestRate = -1.0;
+  for (const UvcFrameRateRange &range : ranges) {
+    const UvcFrameDuration &duration = range.minFrameDuration;
+    if (duration.value <= 0 || duration.timescale <= 0) {
+      continue;
+    }
+    if (range.maxFrameRate > bestRate) {
+      bestRate = range.maxFrameRate;
+      best = duration;
+    }
+  }
+  return best;
+}
+
 const char *uvcOpenErrorCode(uint32_t hresult) {
   switch (hresult) {
     case 0x80070005u:  // E_ACCESSDENIED: camera privacy setting

@@ -413,7 +413,18 @@ export async function listDecklinkDisplayModes(
 }
 
 /**
+ * A watch helper that ran this long worked: its next exit is a new incident
+ * and gets the full restart budget again.
+ */
+const WATCH_STABLE_RUN_MS = 60_000;
+
+/**
  * Watch DeckLink devices via helper process and stream events.
+ *
+ * The helper is restarted with backoff when it exits. Eight exits in a row
+ * without a stable run in between end the watch for this bridge run: a helper
+ * that cannot run at all (no driver) is not respawned for ever. Exits after a
+ * stable run never add up, so hot-plug detection survives a long bridge run.
  *
  * @param onEvent Callback invoked for each helper event line.
  * @returns Unsubscribe function to stop the helper process.
@@ -455,6 +466,7 @@ export function watchDecklinkDevices(
     processRef = spawn(helperPath, ["--watch"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const startedAt = Date.now();
 
     let buffer = "";
     let exitHandled = false;
@@ -502,6 +514,9 @@ export function watchDecklinkDevices(
       );
       if (unsubscribed) {
         return;
+      }
+      if (Date.now() - startedAt >= WATCH_STABLE_RUN_MS) {
+        scheduler.reset();
       }
       const scheduled = scheduler.schedule(() => startWatch());
       if (!scheduled) {

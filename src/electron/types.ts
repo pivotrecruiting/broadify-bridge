@@ -61,6 +61,8 @@ export type EventPayloadMapping = {
     termsAcceptedAt: string | null;
   };
   bridgeAcceptTerms: { success: boolean; error?: string };
+  bridgeGetLaunchAtLogin: { available: boolean; enabled: boolean };
+  bridgeSetLaunchAtLogin: { success: boolean; enabled: boolean; error?: string };
   bridgeSetName: { success: boolean; error?: string };
   bridgeStart: {
     success: boolean;

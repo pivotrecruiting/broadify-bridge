@@ -3,6 +3,20 @@ import { EngineError, EngineErrorCode } from "../services/engine/engine-errors.j
 import type { EngineStatusT } from "../services/engine-types.js";
 import { registerEngineRoute } from "./engine.js";
 
+const ENGINE_STATS = {
+  since: 1,
+  connects: 2,
+  drops: 1,
+  recoveries: 1,
+  failedAttempts: 3,
+  lastConnectedAt: 5,
+  lastDropAt: 3,
+  downSince: null,
+  lastRecoveryMs: 2,
+  longestRecoveryMs: 2,
+  lastError: null,
+};
+
 const createEngineAdapterFake = () => {
   const state = {
     status: "disconnected" as EngineStatusT,
@@ -22,6 +36,7 @@ const createEngineAdapterFake = () => {
     }),
     getState: jest.fn(() => ({ ...state })),
     getConnectedSince: jest.fn(() => 1234567890),
+    getConnectionStats: jest.fn(() => ({ ...ENGINE_STATS })),
     getLastError: jest.fn(() => null),
     getMacros: jest.fn(() => state.macros),
     getStatus: jest.fn(() => state.status),
@@ -232,6 +247,24 @@ describe("registerEngineRoute integration", () => {
       success: true,
       state: expect.objectContaining({ status: "connected" }),
     });
+    await app.close();
+  });
+
+  it("GET /engine/status returns the connection counters next to the state", async () => {
+    const app = Fastify();
+    const engineAdapter = createEngineAdapterFake();
+    await app.register(registerEngineRoute, {
+      engineAdapter,
+      getAuthFailure: () => null,
+    } as any);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/engine/status",
+    });
+
+    expect(response.json().stats).toEqual(ENGINE_STATS);
+    expect(response.json().state.stats).toBeUndefined();
     await app.close();
   });
 

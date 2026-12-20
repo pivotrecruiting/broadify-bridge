@@ -19,3 +19,4 @@ bekommt die alte den Status „abgelöst durch ADR-NNNN“.
 | [0011](0011-aufnahme-upload-zur-plattform.md) | Aufnahme-Upload zur Plattform | akzeptiert |
 | [0012](0012-kamera-warmer-wechsel-und-select.md) | Meeting-Kamera: additiver Satz, warmer Wechsel, `camera.select` oeffnet | akzeptiert (macOS; Windows-Aufnahmepfad unveraendert) |
 | [0013](0013-kamera-kontinuitaet.md) | Kamera-Kontinuitaet: Regeln und Nachweis | akzeptiert (Regeln und Nachweis; Umsetzung in Stufen) |
+| [0014](0014-die-bridge-besitzt-die-verbindungen.md) | Die Bridge besitzt die Verbindungen: Soll und Ist getrennt, eine Überwachung, Verbinden beim Start | akzeptiert (Umsetzung in Stufen) |

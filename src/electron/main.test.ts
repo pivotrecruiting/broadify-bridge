@@ -40,14 +40,33 @@ const mockStop = jest.fn().mockResolvedValue(undefined);
 const mockGetConfig = jest.fn().mockReturnValue({ host: "127.0.0.1", port: 8787 });
 const mockIsRunning = jest.fn().mockReturnValue(true);
 
+type BridgeExitT = { code: number | null; signal: string | null; expected: boolean };
+let bridgeExitListener: ((exit: BridgeExitT) => void) | null = null;
 jest.mock("./services/bridge-process-manager.js", () => ({
   bridgeProcessManager: {
     start: (...args: unknown[]) => mockStart(...args),
     stop: () => mockStop(),
     getConfig: () => mockGetConfig(),
     isRunning: () => mockIsRunning(),
+    setExitListener: (listener: ((exit: BridgeExitT) => void) | null) => {
+      bridgeExitListener = listener;
+    },
   },
 }));
+
+const mockStartConfigLoad = jest.fn();
+const mockStartConfigSave = jest.fn();
+jest.mock("./services/bridge-start-config-store.js", () => ({
+  BridgeStartConfigStore: jest.fn().mockImplementation(() => ({
+    load: () => mockStartConfigLoad(),
+    save: (...args: unknown[]) => mockStartConfigSave(...args),
+  })),
+}));
+
+const mockGetLoginItemSettings = jest.fn();
+const mockSetLoginItemSettings = jest.fn();
+const mockAppIsPackaged = jest.fn();
+const mockWindowMinimize = jest.fn();
 
 const mockStartHealthCheckPolling = jest.fn().mockReturnValue(() => {});
 const mockCheckBridgeHealth = jest.fn().mockResolvedValue({ reachable: true });
@@ -241,6 +260,11 @@ jest.mock("electron", () => ({
     quit: () => mockAppQuit(),
     hide: () => mockAppHide(),
     on: mockAppOn,
+    get isPackaged() {
+      return mockAppIsPackaged();
+    },
+    getLoginItemSettings: () => mockGetLoginItemSettings(),
+    setLoginItemSettings: (...args: unknown[]) => mockSetLoginItemSettings(...args),
   },
   BrowserWindow: jest.fn().mockImplementation(function (
     this: {
@@ -252,6 +276,7 @@ jest.mock("electron", () => ({
       isMinimized: jest.Mock;
       restore: jest.Mock;
       focus: jest.Mock;
+      minimize: jest.Mock;
     },
   ) {
     this.webContents = { on: jest.fn(), send: jest.fn() };
@@ -262,6 +287,7 @@ jest.mock("electron", () => ({
     this.isMinimized = jest.fn().mockReturnValue(false);
     this.restore = jest.fn();
     this.focus = jest.fn();
+    this.minimize = jest.fn(() => mockWindowMinimize());
     return this;
   }),
   shell: { openExternal: jest.fn().mockResolvedValue(undefined) },
@@ -314,6 +340,13 @@ describe("main", () => {
     mockStop.mockResolvedValue(undefined);
     mockGetConfig.mockReturnValue({ host: "127.0.0.1", port: 8787 });
     mockIsRunning.mockReturnValue(true);
+    bridgeExitListener = null;
+    mockStartConfigLoad.mockReturnValue(null);
+    mockAppIsPackaged.mockReturnValue(true);
+    mockGetLoginItemSettings.mockReturnValue({
+      openAtLogin: false,
+      wasOpenedAtLogin: false,
+    });
   });
 
   afterEach(() => {
@@ -634,6 +667,192 @@ describe("main", () => {
       });
       expect(result.success).toBe(true);
       expect(mockStart).toHaveBeenCalled();
+    });
+
+    const getIpcHandler = (channel: string) => {
+      const call = mockIpcMainHandle.mock.calls.find(
+        (c: unknown[]) => c[0] === channel,
+      );
+      return call?.[1] as (...args: unknown[]) => unknown;
+    };
+    const START_CONFIG = { networkBindingId: "localhost", host: "127.0.0.1", port: 8787 };
+
+    describe("bridge service (ADR-0014)", () => {
+      it("remembers the operator's start config", async () => {
+        await readyHandlers[0]();
+
+        await getIpcHandler("bridgeStart")(undefined, START_CONFIG);
+
+        expect(mockStartConfigSave).toHaveBeenCalledWith(START_CONFIG);
+      });
+
+      it("remembers nothing when the start fails", async () => {
+        mockStart.mockResolvedValueOnce({ success: false, error: "nope" });
+        await readyHandlers[0]();
+
+        await getIpcHandler("bridgeStart")(undefined, START_CONFIG);
+
+        expect(mockStartConfigSave).not.toHaveBeenCalled();
+      });
+
+      it("does not start by itself before the operator started the service once", async () => {
+        await readyHandlers[0]();
+        await flushMicrotasks();
+
+        expect(mockStart).not.toHaveBeenCalled();
+      });
+
+      it("starts by itself at launch with the operator's last start config", async () => {
+        mockStartConfigLoad.mockReturnValue(START_CONFIG);
+
+        await readyHandlers[0]();
+        await flushMicrotasks();
+
+        expect(mockStart).toHaveBeenCalledTimes(1);
+        expect(mockStart.mock.calls[0][0]).toMatchObject({ port: 8787 });
+      });
+
+      it("does not start by itself while the terms are not accepted", async () => {
+        mockStartConfigLoad.mockReturnValue(START_CONFIG);
+        mockGetProfile.mockReturnValue({
+          bridgeId: "test-bridge-id",
+          bridgeName: "TestBridge",
+          termsAcceptedAt: null,
+        });
+
+        await readyHandlers[0]();
+        await flushMicrotasks();
+
+        expect(mockStart).not.toHaveBeenCalled();
+      });
+
+      it("starts the service again after an exit nobody asked for", async () => {
+        jest.useFakeTimers();
+        await readyHandlers[0]();
+        await getIpcHandler("bridgeStart")(undefined, START_CONFIG);
+        expect(mockStart).toHaveBeenCalledTimes(1);
+
+        bridgeExitListener?.({ code: 1, signal: null, expected: false });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        expect(mockStart).toHaveBeenCalledTimes(2);
+        expect(mockStart.mock.calls[1][0]).toMatchObject({ port: 8787 });
+      });
+
+      it("does not start the service again after the operator stopped it", async () => {
+        jest.useFakeTimers();
+        mockStop.mockResolvedValue({ success: true });
+        await readyHandlers[0]();
+        await getIpcHandler("bridgeStart")(undefined, START_CONFIG);
+
+        await getIpcHandler("bridgeStop")();
+        bridgeExitListener?.({ code: 0, signal: "SIGTERM", expected: true });
+        await jest.advanceTimersByTimeAsync(120_000);
+
+        expect(mockStart).toHaveBeenCalledTimes(1);
+      });
+
+      it("opens no second browser tab for a restart after a crash", async () => {
+        jest.useFakeTimers();
+        const { shell } = await import("electron");
+        const ready = { running: true, reachable: true, relayConnected: true };
+        type StatusCallbackT = (status: Record<string, unknown>) => void;
+        await readyHandlers[0]();
+        await getIpcHandler("bridgeStart")(undefined, START_CONFIG);
+        // The operator's start opens the web app once it is ready.
+        (mockStartHealthCheckPolling.mock.calls[0][1] as StatusCallbackT)(ready);
+        expect(shell.openExternal).toHaveBeenCalledTimes(1);
+        mockStartHealthCheckPolling.mockClear();
+
+        bridgeExitListener?.({ code: 1, signal: null, expected: false });
+        await jest.advanceTimersByTimeAsync(1000);
+        (mockStartHealthCheckPolling.mock.calls[0][1] as StatusCallbackT)(ready);
+        await jest.advanceTimersByTimeAsync(60_000);
+
+        expect(shell.openExternal).toHaveBeenCalledTimes(1);
+      });
+
+      it("stays in the background and opens no browser when launched at login", async () => {
+        mockStartConfigLoad.mockReturnValue(START_CONFIG);
+        mockGetLoginItemSettings.mockReturnValue({
+          openAtLogin: true,
+          wasOpenedAtLogin: true,
+        });
+        const restore = overridePlatform("darwin");
+        jest.useFakeTimers();
+
+        await readyHandlers[0]();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(mockAppHide).toHaveBeenCalledTimes(1);
+        expect(mockStart).toHaveBeenCalledTimes(1);
+
+        const onStatus = mockStartHealthCheckPolling.mock.calls[0][1] as (
+          status: Record<string, unknown>,
+        ) => void;
+        const { shell } = await import("electron");
+        onStatus({ running: true, reachable: true, relayConnected: true });
+        await jest.advanceTimersByTimeAsync(60_000);
+
+        expect(shell.openExternal).not.toHaveBeenCalled();
+        restore();
+      });
+
+      it("minimizes instead of hiding on Windows when launched at login", async () => {
+        process.argv = ["C:\\app\\BroadifyBridge.exe", "--hidden"];
+        const restore = overridePlatform("win32");
+
+        await readyHandlers[0]();
+
+        expect(mockWindowMinimize).toHaveBeenCalledTimes(1);
+        expect(mockAppHide).not.toHaveBeenCalled();
+        restore();
+      });
+
+      it("reports whether the app starts at login", async () => {
+        mockGetLoginItemSettings.mockReturnValue({ openAtLogin: true, wasOpenedAtLogin: false });
+        await readyHandlers[0]();
+
+        expect(getIpcHandler("bridgeGetLaunchAtLogin")()).toEqual({
+          available: true,
+          enabled: true,
+        });
+      });
+
+      it("turns the start at login on with the hidden flag", async () => {
+        await readyHandlers[0]();
+        mockGetLoginItemSettings.mockReturnValue({ openAtLogin: true, wasOpenedAtLogin: false });
+
+        const result = getIpcHandler("bridgeSetLaunchAtLogin")(undefined, true);
+
+        expect(mockSetLoginItemSettings).toHaveBeenCalledWith({
+          openAtLogin: true,
+          args: ["--hidden"],
+        });
+        expect(result).toEqual({ success: true, enabled: true });
+      });
+
+      it("refuses the start at login for a development run", async () => {
+        mockAppIsPackaged.mockReturnValue(false);
+        await readyHandlers[0]();
+
+        expect(getIpcHandler("bridgeGetLaunchAtLogin")()).toEqual({
+          available: false,
+          enabled: false,
+        });
+        expect(getIpcHandler("bridgeSetLaunchAtLogin")(undefined, true)).toMatchObject({
+          success: false,
+        });
+        expect(mockSetLoginItemSettings).not.toHaveBeenCalled();
+      });
+
+      it("refuses a value that is not a boolean", async () => {
+        await readyHandlers[0]();
+
+        expect(getIpcHandler("bridgeSetLaunchAtLogin")(undefined, "yes")).toMatchObject({
+          success: false,
+        });
+        expect(mockSetLoginItemSettings).not.toHaveBeenCalled();
+      });
     });
 
     it("bridgeStart returns the web app URL alongside the start result", async () => {

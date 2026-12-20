@@ -18,6 +18,20 @@ import {
   decideHelperRestart,
   noteHelperCrash,
 } from "../helpers/helper-restart-policy.js";
+import { ReconnectScheduler } from "../shared/backoff.js";
+import {
+  MeetingCameraConnectionTracker,
+  type MeetingCameraObservationT,
+} from "./meeting-camera-connection.js";
+import {
+  MeetingVirtualCameraConnectionTracker,
+  readVirtualCameraReadiness,
+} from "./meeting-virtual-camera-connection.js";
+import {
+  isCameraWantedInSession,
+  MeetingSessionStore,
+  type MeetingSessionT,
+} from "./meeting-session-store.js";
 import { streamDeckManager } from "../streamdeck/stream-deck-manager.js";
 import {
   HELPER_NOT_REACHABLE_CODE,
@@ -164,6 +178,20 @@ const STALE_HELPER_PORT_RELEASE_TIMEOUT_MS = 1000;
 // (shared with the PGM helper manager); the numbers are unchanged.
 const HELPER_RESTART_POLICY = DEFAULT_HELPER_RESTART_POLICY;
 const HELPER_RESTART_MAX_ATTEMPTS = HELPER_RESTART_POLICY.maxAttempts;
+// After the quick attempts the bridge does not give up (ADR-0014: a
+// connection that should be there is tried without an end): it keeps trying
+// at this distance until the helper runs again or the operator stops the
+// engine. Slow enough that a helper that dies on every start does not keep
+// the machine busy.
+const HELPER_SLOW_RESTART_DELAY_MS = 60_000;
+// A camera that could not be opened again in a restarted helper (not
+// enumerated yet, still held by another app) is tried again until it opens
+// or the operator chooses otherwise.
+const CAMERA_RESTORE_RETRY_BASE_MS = 2000;
+const CAMERA_RESTORE_RETRY_MAX_MS = 30_000;
+const CAMERA_RESTORE_RETRY_JITTER_RATIO = 0.2;
+/** The camera calls that put a camera on air; one of them means "a camera is wanted". */
+const CAMERA_WANTED_METHODS = ["cameraStart", "cameraOpenSet", "cameraSelect"] as const;
 const MEETING_HELPER_FORWARDED_ENV_KEYS = [
   "BROADIFY_MEETING_AUTO_DEGRADE",
   "BROADIFY_MEETING_CAMERA_MAX_HEIGHT",
@@ -893,7 +921,23 @@ function readVcamClientCount(engineState: unknown): number {
  * Spawns and supervises the C++ meeting-helper process, keeps FrameBus as the
  * data plane and exposes the stable meeting_* relay contract through JSON-RPC.
  */
+type MeetingHelperManagerDepsT = {
+  /** Where the session is kept across bridge restarts. */
+  sessionStore?: Pick<MeetingSessionStore, "save" | "clear" | "load">;
+};
+
 export class MeetingHelperManager {
+  private readonly sessionStore: Pick<MeetingSessionStore, "save" | "clear" | "load">;
+  /**
+   * An engine start was asked for and no stop by the operator followed: what
+   * is replayed into the helper is also written to disk.
+   */
+  private sessionActive = false;
+
+  constructor(deps: MeetingHelperManagerDepsT = {}) {
+    this.sessionStore = deps.sessionStore ?? new MeetingSessionStore();
+  }
+
   private state: MeetingHelperLifecycleStateT = "stopped";
   private process: ChildProcess | null = null;
   private client: MeetingHelperClient | null = null;
@@ -923,6 +967,13 @@ export class MeetingHelperManager {
   private lastStartOptions: MeetingHelperStartOptionsT = {};
   private restartAttempts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
+  /** When the armed restart is due (ms since epoch); null without one. */
+  private restartDueAt: number | null = null;
+  /**
+   * The operator was told that the quick restart attempts did not help; told
+   * once per series of failures, not on every slow attempt.
+   */
+  private restartExhaustionAnnounced = false;
   private consecutiveControlFailures = 0;
   /**
    * Helper sections of the last good status read, for `engine_stale`. Tied to
@@ -958,13 +1009,34 @@ export class MeetingHelperManager {
   // Last successful camera calls and merged keyer patches, replayed after a
   // crash restart so the program does not come back without its camera. The
   // webapp's full push restores program sections, but nothing else re-opens
-  // the camera devices.
+  // the camera devices. Each call is kept with its place in the order the
+  // calls were asked for (nextCameraCallOrder): the record follows that
+  // order, not the order in which the calls answered.
   private readonly restorableCameraCalls = new Map<
     RestorableCameraMethodT,
-    Record<string, unknown>
+    { options: Record<string, unknown>; asked: number }
   >();
+  private cameraCallOrder = 0;
+  // The place of the newest recorded camera stop in that order.
+  private camerasStoppedAt = 0;
   private shouldRestoreVirtualCamera = false;
   private keyerRestoreConfig: Record<string, unknown> | null = null;
+  /** The camera as an entry of the bridge's connection list (ADR-0014). */
+  readonly cameraConnection = new MeetingCameraConnectionTracker();
+  /** The virtual camera as an entry of the bridge's connection list (ADR-0014). */
+  readonly virtualCameraConnection = new MeetingVirtualCameraConnectionTracker();
+  private readonly cameraRestoreScheduler = new ReconnectScheduler({
+    baseMs: CAMERA_RESTORE_RETRY_BASE_MS,
+    maxMs: CAMERA_RESTORE_RETRY_MAX_MS,
+    jitterRatio: CAMERA_RESTORE_RETRY_JITTER_RATIO,
+  });
+  /** Bumped whenever the recorded camera calls change; ends a replay in flight. */
+  private cameraCallsGeneration = 0;
+  /** Camera fields of the last status read, tied to the client they were read through. */
+  private lastCameraRead: {
+    client: MeetingHelperClient;
+    camera: NonNullable<MeetingCameraObservationT["camera"]>;
+  } | null = null;
   // Helper processes since the bridge started (status `continuity`). The
   // control-channel kill marks the exit it causes.
   private readonly helperProcess: MeetingContinuityT["helper_process"] = {
@@ -1081,17 +1153,89 @@ export class MeetingHelperManager {
   }
 
   /**
+   * The place of a camera call in the order the calls are asked for. Taken
+   * right before the call is handed to the helper client and passed to
+   * noteCameraCall / noteCameraStopped when the call has answered.
+   *
+   * The helper goes by the order in which it was asked: a camera start does
+   * not undo a cut that was made while its camera opened. Such a start
+   * answers after the cut, so the order of the answers is not the order the
+   * record has to follow.
+   */
+  nextCameraCallOrder(): number {
+    this.cameraCallOrder += 1;
+    return this.cameraCallOrder;
+  }
+
+  /**
    * Record a successful camera call for replay after a crash restart; the
    * calls it makes stale are dropped (RESTORABLE_CAMERA_METHODS_CLEARED_BY).
+   *
+   * `asked` is the call's place in the order the calls were asked for
+   * (nextCameraCallOrder); without it the call counts as asked now. The
+   * record ends up as if the calls had answered in that order: a call drops
+   * only what was asked before it, and is itself dropped when a stop, a call
+   * of its kind or a call that makes it stale was asked after it and is
+   * recorded already. Returns whether the call was recorded.
    */
   noteCameraCall(
     method: RestorableCameraMethodT,
     options: Record<string, unknown>,
-  ): void {
-    for (const stale of RESTORABLE_CAMERA_METHODS_CLEARED_BY[method]) {
-      this.restorableCameraCalls.delete(stale);
+    asked: number = this.nextCameraCallOrder(),
+  ): boolean {
+    if (asked < this.camerasStoppedAt) {
+      return false;
     }
-    this.restorableCameraCalls.set(method, options);
+    for (const [recorded, entry] of this.restorableCameraCalls) {
+      if (
+        entry.asked > asked &&
+        (recorded === method ||
+          RESTORABLE_CAMERA_METHODS_CLEARED_BY[recorded].includes(method))
+      ) {
+        return false;
+      }
+    }
+    for (const stale of RESTORABLE_CAMERA_METHODS_CLEARED_BY[method]) {
+      const entry = this.restorableCameraCalls.get(stale);
+      if (entry && entry.asked < asked) {
+        this.restorableCameraCalls.delete(stale);
+      }
+    }
+    this.restorableCameraCalls.set(method, { options, asked });
+    this.cameraRecordChanged();
+    return true;
+  }
+
+  /**
+   * Record the program camera a camera set answered with, as the program
+   * choice the replay makes after that set. `setAsked` is the place of the
+   * set's call in the order the calls were asked for.
+   *
+   * The helper read that camera when the set stood. A cut that is recorded
+   * already was answered before the set, so the helper made it before the set
+   * stood: the answered camera is the program as of that cut and the set (it
+   * is the cut's camera, or the set closed that camera). It replaces the cut
+   * and takes its place, or the place of the set when no cut was made beside
+   * it, never a new one. What the helper runs after the set stays the newer
+   * choice that way, also when it was asked for while the set still opened:
+   * a cut to a camera of the set waits in the client until the set stands, a
+   * start or a select is the helper's next job. A start among them takes the
+   * program in the helper only when no cut was made since it was asked for,
+   * which is what the place of the replaced cut says here.
+   *
+   * Not recorded when the set is not the recorded one (a stop or a newer set
+   * was asked after it), or when a start or a select with a later place is
+   * recorded already: it ran after the set and defines the program. Returns
+   * whether it was recorded.
+   */
+  noteCameraSetProgram(options: Record<string, unknown>, setAsked: number): boolean {
+    if (this.restorableCameraCalls.get("cameraOpenSet")?.asked !== setAsked) {
+      return false;
+    }
+    // Recording the set dropped the cuts that were asked before it: a cut
+    // that is recorded was asked after the set.
+    const cut = this.restorableCameraCalls.get("cameraProgramSelect");
+    return this.noteCameraCall("cameraProgramSelect", options, cut?.asked ?? setAsked);
   }
 
   /** The recorded replay calls, in replay order (for tests and diagnostics). */
@@ -1101,21 +1245,273 @@ export class MeetingHelperManager {
     );
   }
 
-  noteCameraStopped(): void {
+  /**
+   * Record a camera stop: nothing that was asked before it is replayed, also
+   * when its answer comes after the stop's (a camera start whose job was
+   * done when the stop reached the helper). `asked` as in noteCameraCall.
+   */
+  noteCameraStopped(asked: number = this.nextCameraCallOrder()): void {
+    this.camerasStoppedAt = Math.max(this.camerasStoppedAt, asked);
+    for (const [recorded, entry] of this.restorableCameraCalls) {
+      if (entry.asked < asked) {
+        this.restorableCameraCalls.delete(recorded);
+      }
+    }
+    this.cameraRecordChanged();
+  }
+
+  /**
+   * The recorded camera calls changed through a call of the operator: a
+   * pending retry of the older record is over, the connection list and the
+   * session on disk follow.
+   */
+  private cameraRecordChanged(): void {
+    this.cancelCameraRestoreRetry();
+    this.noteCameraConnection();
+    this.persistSession();
+  }
+
+  /** What is replayed into a helper, as it goes to disk. */
+  private buildSession(): MeetingSessionT {
+    const cameraCalls: MeetingSessionT["camera_calls"] = {};
+    for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
+      const options = this.restorableCameraCalls.get(method)?.options;
+      if (options) {
+        cameraCalls[method] = options;
+      }
+    }
+    return {
+      start_options: { ...this.lastStartOptions },
+      camera_calls: cameraCalls,
+      keyer_config: this.keyerRestoreConfig,
+      virtual_camera: this.shouldRestoreVirtualCamera,
+    };
+  }
+
+  /** Write the session to disk; a no-op while no engine session is wanted. */
+  private persistSession(): void {
+    if (!this.sessionActive || this.shutdownRequested) {
+      return;
+    }
+    void this.sessionStore.save(this.buildSession());
+  }
+
+  /**
+   * At the bridge's start: bring back the session of the last bridge run when
+   * it had a camera on air (ADR-0014; decision of 2026-12-12: a camera that
+   * ran comes back on its own, also without a browser). A session the
+   * operator stopped left no file. An engine that ran without a camera is not
+   * started: nothing was on air.
+   *
+   * A helper that does not start is tried again like after a crash.
+   */
+  async restoreOnBoot(): Promise<void> {
+    const session = await this.sessionStore.load();
+    if (
+      !session ||
+      !isCameraWantedInSession(session) ||
+      this.shutdownRequested ||
+      this.state !== "stopped" ||
+      this.startPromise
+    ) {
+      return;
+    }
+    getLogger().info(
+      "[Meeting] Restoring the meeting session of the last bridge run (camera was on)",
+    );
     this.restorableCameraCalls.clear();
+    for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
+      const options = session.camera_calls[method];
+      if (options) {
+        // The file keeps the calls in replay order; they take their places in
+        // that order, before anything that is asked for in this run.
+        this.restorableCameraCalls.set(method, {
+          options,
+          asked: this.nextCameraCallOrder(),
+        });
+      }
+    }
+    this.keyerRestoreConfig = session.keyer_config;
+    this.shouldRestoreVirtualCamera = session.virtual_camera;
+
+    let running = false;
+    try {
+      running = (await this.start(session.start_options)).state === "running";
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      getLogger().warn(`[Meeting] Restoring the meeting session failed: ${message}`);
+    }
+    if (running) {
+      await this.restoreRuntimeConfig();
+      await this.publishStatus("engine_restored_on_start", true);
+      return;
+    }
+    // The start moved the state on; the check above no longer describes it.
+    const stateAfterStart: MeetingHelperLifecycleStateT = this.getStatus().state;
+    if (stateAfterStart === "error") {
+      this.scheduleRestart();
+    }
+    this.noteCameraConnection();
+  }
+
+  /** Tell the connection list what the manager knows about the camera now. */
+  private noteCameraConnection(): void {
+    const wanted = CAMERA_WANTED_METHODS.some((method) =>
+      this.restorableCameraCalls.has(method),
+    );
+    const running = this.state === "running";
+    // While attempt N is scheduled or runs, N - 1 attempts have failed.
+    const restartPending = this.restartTimer !== null || this.startPromise !== null;
+    const read = this.lastCameraRead;
+    this.cameraConnection.observe({
+      wanted,
+      helper: this.state,
+      helperError: this.lastError,
+      restartAttempt: running
+        ? 0
+        : Math.max(0, this.restartAttempts - (restartPending ? 1 : 0)),
+      restartDueAt: this.restartDueAt,
+      camera: running && read && read.client === this.client ? read.camera : null,
+      cameraRetryAttempt: Math.max(
+        0,
+        this.cameraRestoreScheduler.attempt -
+          (this.cameraRestoreScheduler.isArmed() ? 1 : 0),
+      ),
+      cameraRetryDueAt: this.cameraRestoreScheduler.getNextRetryAt(),
+      target: wanted ? this.resolveCameraTarget() : null,
+    });
+    // Whatever moves the camera's entry (the helper's lifecycle, a status
+    // read) moves the virtual camera's too.
+    this.noteVirtualCameraConnection();
+  }
+
+  /** Tell the connection list what the manager knows about the virtual camera now. */
+  private noteVirtualCameraConnection(): void {
+    const running = this.state === "running";
+    const restartPending = this.restartTimer !== null || this.startPromise !== null;
+    const read = this.lastHelperRead;
+    this.virtualCameraConnection.observe({
+      wanted: this.shouldRestoreVirtualCamera,
+      helper: this.state,
+      helperError: this.lastError,
+      restartAttempt: running
+        ? 0
+        : Math.max(0, this.restartAttempts - (restartPending ? 1 : 0)),
+      restartDueAt: this.restartDueAt,
+      status:
+        running && read && read.client === this.client
+          ? readVirtualCameraReadiness(read.sections.virtualCamera)
+          : null,
+    });
+  }
+
+  /** The camera the recorded calls put on air, as far as they name it. */
+  private resolveCameraTarget(): MeetingCameraObservationT["target"] {
+    const options = (
+      this.restorableCameraCalls.get("cameraProgramSelect") ??
+      this.restorableCameraCalls.get("cameraStart") ??
+      this.restorableCameraCalls.get("cameraSelect")
+    )?.options;
+    if (!options) {
+      return null;
+    }
+    const stableKey = options.stable_key;
+    const cameraIndex = options.camera_index;
+    const target: NonNullable<MeetingCameraObservationT["target"]> = {};
+    if (typeof stableKey === "string" && stableKey.length > 0) {
+      target.stable_key = stableKey;
+    }
+    if (typeof cameraIndex === "number" && Number.isInteger(cameraIndex)) {
+      target.camera_index = cameraIndex;
+    }
+    return target.stable_key !== undefined || target.camera_index !== undefined
+      ? target
+      : null;
+  }
+
+  /**
+   * Replay the recorded camera calls into the helper, in their order.
+   *
+   * @returns False when a call failed or the recorded calls changed meanwhile.
+   */
+  private async replayCameraCalls(client: MeetingHelperClient): Promise<boolean> {
+    const generation = this.cameraCallsGeneration;
+    let complete = true;
+    for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
+      if (generation !== this.cameraCallsGeneration || this.client !== client) {
+        return false;
+      }
+      const options = this.restorableCameraCalls.get(method)?.options;
+      if (!options) {
+        continue;
+      }
+      try {
+        await client[method](options);
+      } catch (error: unknown) {
+        complete = false;
+        const message = error instanceof Error ? error.message : String(error);
+        getLogger().warn(
+          `[Meeting] Restore of ${method} after helper restart failed: ${message}`,
+        );
+      }
+    }
+    return complete;
+  }
+
+  /** Try the camera replay again later, with a growing wait, until it works. */
+  private scheduleCameraRestoreRetry(client: MeetingHelperClient): void {
+    if (this.shutdownRequested || this.stopping) {
+      return;
+    }
+    const generation = this.cameraCallsGeneration;
+    this.cameraRestoreScheduler.schedule(async () => {
+      if (
+        generation !== this.cameraCallsGeneration ||
+        this.client !== client ||
+        this.state !== "running"
+      ) {
+        return;
+      }
+      this.noteCameraConnection();
+      const restored = await this.replayCameraCalls(client);
+      if (generation !== this.cameraCallsGeneration || this.client !== client) {
+        return;
+      }
+      if (restored) {
+        getLogger().info(
+          `[Meeting] Camera restored after ${this.cameraRestoreScheduler.attempt} attempt(s)`,
+        );
+        this.cameraRestoreScheduler.reset();
+        this.requestStatusPublish("camera_restored");
+      } else {
+        this.scheduleCameraRestoreRetry(client);
+      }
+      this.noteCameraConnection();
+    });
+    this.noteCameraConnection();
+  }
+
+  private cancelCameraRestoreRetry(): void {
+    this.cameraCallsGeneration += 1;
+    this.cameraRestoreScheduler.reset();
   }
 
   noteVirtualCameraStarted(): void {
     this.shouldRestoreVirtualCamera = true;
+    this.noteVirtualCameraConnection();
+    this.persistSession();
   }
 
   noteVirtualCameraStopped(): void {
     this.shouldRestoreVirtualCamera = false;
+    this.noteVirtualCameraConnection();
+    this.persistSession();
   }
 
   /** Merge a successful keyer patch into the replayable keyer config. */
   noteKeyerConfigured(patch: Record<string, unknown>): void {
     this.keyerRestoreConfig = { ...(this.keyerRestoreConfig ?? {}), ...patch };
+    this.persistSession();
   }
 
   /**
@@ -1145,19 +1541,9 @@ export class MeetingHelperManager {
         );
       }
     }
-    for (const method of RESTORABLE_CAMERA_METHOD_ORDER) {
-      const options = this.restorableCameraCalls.get(method);
-      if (!options) {
-        continue;
-      }
-      try {
-        await client[method](options);
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        getLogger().warn(
-          `[Meeting] Restore of ${method} after helper restart failed: ${message}`,
-        );
-      }
+    const cameraRestored = await this.replayCameraCalls(client);
+    if (!cameraRestored && this.client === client && this.state === "running") {
+      this.scheduleCameraRestoreRetry(client);
     }
     if (this.shouldRestoreVirtualCamera) {
       try {
@@ -1276,6 +1662,7 @@ export class MeetingHelperManager {
     // A user-initiated start supersedes any crash-recovery in flight.
     this.clearRestartTimer();
     this.restartAttempts = 0;
+    this.restartExhaustionAnnounced = false;
     if (this.state === "running") {
       return this.getStatus();
     }
@@ -1286,9 +1673,13 @@ export class MeetingHelperManager {
     // they are what `program_format` reports and what a crash-recovery
     // restart replays, so a no-op start must not change them.
     this.lastStartOptions = options;
+    this.sessionActive = true;
+    this.persistSession();
     this.startPromise = this.startInternal(options).finally(() => {
       this.startPromise = null;
+      this.noteCameraConnection();
     });
+    this.noteCameraConnection();
     return this.startPromise;
   }
 
@@ -1300,6 +1691,7 @@ export class MeetingHelperManager {
   beginShutdown(): void {
     this.shutdownRequested = true;
     this.clearRestartTimer();
+    this.cameraRestoreScheduler.cancel();
     this.clearPendingStatusPublish();
   }
 
@@ -1309,7 +1701,16 @@ export class MeetingHelperManager {
     this.stopping = true;
     this.clearRestartTimer();
     this.restartAttempts = 0;
+    this.restartExhaustionAnnounced = false;
+    // A stop by the operator ends the session for good. The bridge's own
+    // shutdown also stops the helper, but keeps the session on disk: the
+    // camera comes back with the bridge.
+    this.sessionActive = false;
+    if (!this.shutdownRequested) {
+      void this.sessionStore.clear();
+    }
     this.restorableCameraCalls.clear();
+    this.cancelCameraRestoreRetry();
     this.shouldRestoreVirtualCamera = false;
     this.keyerRestoreConfig = null;
     this.cameraPermissionStatus = null;
@@ -1338,6 +1739,7 @@ export class MeetingHelperManager {
     this.state = "stopped";
     this.lastRuntimeBackendStatus = null;
     this.stopping = false;
+    this.lastCameraRead = null;
     await this.publishStatus("engine_stopped", true);
     return this.getStatus();
   }
@@ -1446,6 +1848,18 @@ export class MeetingHelperManager {
         camera_permission_status: permission ?? null,
       };
       this.lastHelperRead = { client, sections, failingSince: null };
+      this.lastCameraRead = {
+        client,
+        camera: {
+          running: engineState.camera_running === true,
+          stalled: engineState.camera_stalled === true,
+          lastError:
+            typeof engineState.camera_last_error === "string" &&
+            engineState.camera_last_error.length > 0
+              ? engineState.camera_last_error
+              : null,
+        },
+      };
       return this.composeStatus(sections);
     } catch (error: unknown) {
       if (engineGone()) {
@@ -1724,7 +2138,7 @@ export class MeetingHelperManager {
       });
       this.watchHelperProcess(child, logger);
 
-      const client = new MeetingHelperClient(controlSocketPath);
+      const client = this.createHelperClient(controlSocketPath);
       if (!useLaunchServices) {
         await this.waitForReady();
         if (this.vcamRawBindFailed) {
@@ -2130,6 +2544,17 @@ export class MeetingHelperManager {
     this.pendingPublishReasons.clear();
   }
 
+  /**
+   * The control client of a helper. A camera open the helper runs as a job
+   * shows in the status from its start (`engine.camera_opens`): the status is
+   * published then, not only when the open has ended.
+   */
+  private createHelperClient(controlSocketPath: string): MeetingHelperClient {
+    const client = new MeetingHelperClient(controlSocketPath);
+    client.onCameraOpenPending = () => this.requestStatusPublish("camera_open_pending");
+    return client;
+  }
+
   requestStatusPublish(reason: string): void {
     // The announced change outdates the kept helper sections now, not only
     // when the coalesced publish runs: a read that fails in between must not
@@ -2166,6 +2591,7 @@ export class MeetingHelperManager {
 
   private async publishStatus(reason: string, force: boolean): Promise<void> {
     const status = await this.getFullStatus();
+    this.noteCameraConnection();
     // Unknown is not stopped: a snapshot the helper was not read for
     // (`engine_stale`) leaves the session log and the deck's REC mirror as
     // they are. A stopped or exited engine is not stale and resets both.
@@ -2248,6 +2674,10 @@ export class MeetingHelperManager {
     this.consecutiveControlFailures = 0;
     this.lastRuntimeBackendStatus = null;
     this.cameraPermissionStatus = null;
+    // The helper that was to open the camera again is gone; its restart
+    // replays the camera calls anew.
+    this.cameraRestoreScheduler.reset();
+    this.lastCameraRead = null;
     this.readyRejecter?.(new Error(`Meeting helper exited with code ${code}`));
     const wasRunning = this.state === "running";
     // Any exit we did not initiate ourselves is a crash - the helper never
@@ -2293,6 +2723,7 @@ export class MeetingHelperManager {
       ).attempts;
       this.scheduleRestart();
     }
+    this.noteCameraConnection();
   }
 
   /** Why the helper process ended; read before the exit changes the state. */
@@ -2313,14 +2744,18 @@ export class MeetingHelperManager {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    this.restartDueAt = null;
   }
 
   /**
-   * Bounded crash recovery: up to HELPER_RESTART_MAX_ATTEMPTS respawns with
-   * exponential backoff. The webapp observes the resulting engine_restarted
-   * status event and re-pushes its program/keyer configuration (its full push
-   * fires on the engine-running transition). A user-initiated start() or
-   * stop() cancels any pending attempt.
+   * Crash recovery: up to HELPER_RESTART_MAX_ATTEMPTS quick respawns with
+   * exponential backoff, then one every HELPER_SLOW_RESTART_DELAY_MS without
+   * an end. The operator is told once when the quick attempts did not help
+   * (`helper_restart_exhausted`); the bridge keeps trying after that. The
+   * webapp observes the resulting engine_restarted status event and re-pushes
+   * its program/keyer configuration (its full push fires on the
+   * engine-running transition). A user-initiated start() or stop() cancels
+   * any pending attempt.
    */
   private scheduleRestart(): void {
     if (this.restartTimer || this.shutdownRequested) {
@@ -2330,20 +2765,33 @@ export class MeetingHelperManager {
       { attempts: this.restartAttempts },
       HELPER_RESTART_POLICY,
     );
+    let delayMs: number;
     if (decision.action === "give_up") {
-      const message = `Meeting helper crashed and did not recover after ${HELPER_RESTART_MAX_ATTEMPTS} restart attempts.`;
-      this.lastError = message;
-      getLogger().error(`[Meeting] ${message}`);
-      publishMeetingErrorEvent("helper_restart_exhausted", message);
-      return;
+      if (!this.restartExhaustionAnnounced) {
+        this.restartExhaustionAnnounced = true;
+        const message = `Meeting helper crashed and did not recover after ${HELPER_RESTART_MAX_ATTEMPTS} restart attempts.`;
+        this.lastError = message;
+        getLogger().error(
+          `[Meeting] ${message} The bridge keeps trying every ${HELPER_SLOW_RESTART_DELAY_MS / 1000} s.`,
+        );
+        publishMeetingErrorEvent("helper_restart_exhausted", message);
+      }
+      this.restartAttempts += 1;
+      delayMs = HELPER_SLOW_RESTART_DELAY_MS;
+      getLogger().warn(
+        `[Meeting] Helper still down; restart attempt ${this.restartAttempts} in ${delayMs}ms`,
+      );
+    } else {
+      this.restartAttempts = restartState.attempts;
+      delayMs = decision.delayMs;
+      getLogger().warn(
+        `[Meeting] Helper crashed; restart attempt ${this.restartAttempts}/${HELPER_RESTART_MAX_ATTEMPTS} in ${delayMs}ms`,
+      );
     }
-    this.restartAttempts = restartState.attempts;
-    const delayMs = decision.delayMs;
-    getLogger().warn(
-      `[Meeting] Helper crashed; restart attempt ${this.restartAttempts}/${HELPER_RESTART_MAX_ATTEMPTS} in ${delayMs}ms`,
-    );
+    this.restartDueAt = Date.now() + delayMs;
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
+      this.restartDueAt = null;
       if (
         this.state !== "error" ||
         this.startPromise ||
@@ -2358,6 +2806,7 @@ export class MeetingHelperManager {
             getLogger().info(
               `[Meeting] Helper restarted after crash (attempt ${this.restartAttempts})`,
             );
+            this.restartExhaustionAnnounced = false;
             await this.restoreRuntimeConfig();
             await this.publishStatus("engine_restarted", true);
           } else {
@@ -2371,8 +2820,10 @@ export class MeetingHelperManager {
       void this.startPromise.catch(() => {
         this.scheduleRestart();
       });
+      this.noteCameraConnection();
     }, delayMs);
     this.restartTimer.unref?.();
+    this.noteCameraConnection();
   }
 
   private killProcess(): void {

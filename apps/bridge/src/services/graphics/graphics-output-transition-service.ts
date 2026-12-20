@@ -62,6 +62,18 @@ export class GraphicsOutputTransitionError extends Error {
   }
 }
 
+export type OutputTransitionOptionsT = {
+  /**
+   * The transition brings back the output that is already configured (its
+   * helper exited, its device was unplugged): the supervisor's attempt, not a
+   * choice of the operator. A failure then leaves everything as it is: the
+   * previous adapter is the dead one and is not started again as a rollback,
+   * and the saved config is never cleared. It is what the operator wants; the
+   * bridge keeps it and keeps trying until the device is back.
+   */
+  recovery?: boolean;
+};
+
 /**
  * Atomic output transition service.
  *
@@ -88,10 +100,15 @@ export class GraphicsOutputTransitionService {
    * Apply output configuration atomically.
    *
    * @param config Validated output configuration.
+   * @param options `recovery` for the supervisor's attempt to bring the
+   * configured output back.
    */
-  async runAtomicTransition(config: GraphicsOutputConfigT): Promise<void> {
+  async runAtomicTransition(
+    config: GraphicsOutputConfigT,
+    options: OutputTransitionOptionsT = {}
+  ): Promise<void> {
     await this.enqueue(async () => {
-      await this.applyAtomic(config);
+      await this.applyAtomic(config, options);
     });
   }
 
@@ -103,7 +120,10 @@ export class GraphicsOutputTransitionService {
     return runPromise;
   }
 
-  private async applyAtomic(config: GraphicsOutputConfigT): Promise<void> {
+  private async applyAtomic(
+    config: GraphicsOutputConfigT,
+    options: OutputTransitionOptionsT
+  ): Promise<void> {
     const previous = this.deps.getRuntime();
     const nextFrameBusConfig = this.deps.resolveFrameBusConfig(
       config,
@@ -146,6 +166,7 @@ export class GraphicsOutputTransitionService {
       const rollbackResult = await this.rollback({
         previous,
         nextOutputAdapter,
+        recovery: options.recovery === true,
       });
       const message = error instanceof Error ? error.message : String(error);
       const rollbackSuffix = rollbackResult.ok
@@ -162,6 +183,7 @@ export class GraphicsOutputTransitionService {
   private async rollback(params: {
     previous: OutputTransitionRuntimeT;
     nextOutputAdapter: GraphicsOutputAdapter | null;
+    recovery: boolean;
   }): Promise<{ ok: true } | { ok: false; message: string }> {
     const rollbackErrors: string[] = [];
 
@@ -199,11 +221,16 @@ export class GraphicsOutputTransitionService {
         rollbackErrors.push(`restore_renderer_config=${message}`);
       }
 
-      try {
-        await params.previous.outputAdapter.configure(params.previous.outputConfig);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        rollbackErrors.push(`restore_previous_adapter=${message}`);
+      // A recovery replaces the adapter of the output that went away. That
+      // adapter cannot be started either while the device is gone, so there
+      // is nothing to roll back to: the output simply stays down.
+      if (!params.recovery) {
+        try {
+          await params.previous.outputAdapter.configure(params.previous.outputConfig);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          rollbackErrors.push(`restore_previous_adapter=${message}`);
+        }
       }
     }
 
@@ -216,6 +243,12 @@ export class GraphicsOutputTransitionService {
     getBridgeContext().logger.error(
       `[Graphics] Output transition rollback failed: ${rollbackErrors.join(" | ")}`
     );
+
+    if (params.recovery) {
+      // The saved config is the operator's choice, not the cause of this
+      // failure: it stays, so the output comes back after a bridge restart.
+      return { ok: false, message: rollbackErrors.join(" | ") };
+    }
 
     if (this.ownsProcessFrameBusEnv()) {
       clearFrameBusEnv();

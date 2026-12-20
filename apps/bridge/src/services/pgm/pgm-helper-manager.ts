@@ -4,12 +4,10 @@ import type { PgmRecordingT, PgmStatusT, VideoInputDescriptorT } from "@broadify
 
 import { getBridgeContext } from "../bridge-context.js";
 import {
-  DEFAULT_HELPER_RESTART_POLICY,
-  createHelperRestartState,
-  decideHelperRestart,
-  noteHelperCrash,
-  type HelperRestartStateT,
-} from "../helpers/helper-restart-policy.js";
+  ConnectionSupervisor,
+  type ConnectionOpenModeT,
+  type ConnectionSupervisorSnapshotT,
+} from "../connections/connection-supervisor.js";
 import {
   inspectHelperIdentity,
   launchHelper,
@@ -54,6 +52,27 @@ const getLogger = (): LoggerT => {
 
 /** How often the bridge-side session map is checked against the helper's live viewers. */
 const SESSION_RECONCILE_MS = 10_000;
+
+/**
+ * After the input list changed, the helper gets this long to bring a replugged
+ * source back by itself before the bridge selects it again. It also folds a
+ * burst of changes into one check.
+ */
+const SOURCE_REACQUIRE_DELAY_MS = 1500;
+/**
+ * How long the source has to run before a loss is retried at the shortest
+ * wait again: a helper that crashes right after every start is started with
+ * a growing wait (1 s doubling to 30 s), not every second without an end.
+ */
+export const PGM_STABLE_SESSION_MS = 30_000;
+
+/** The program source the bridge keeps selected: the saved input with its profile. */
+export type PgmWantedSourceT = {
+  input: NonNullable<PgmSourceFileT["input"]>;
+  profile: PgmSourceFileT["profile"];
+};
+
+export type PgmSourceConnectionSnapshotT = ConnectionSupervisorSnapshotT<PgmWantedSourceT>;
 
 /** PeerConnection states after which the helper drops the viewer (see WebRtcPublisher::reapDead). */
 export function isDeadViewerState(state: string): boolean {
@@ -125,6 +144,8 @@ export type PgmHelperManagerDepsT = {
   platform: NodeJS.Platform;
   userDataDir: () => string;
   createClient: (socketPath: string) => PgmHelperClient;
+  /** Jitter of the waits between attempts; fixed in tests. */
+  random?: () => number;
 };
 
 const defaultDeps: PgmHelperManagerDepsT = {
@@ -136,10 +157,25 @@ const defaultDeps: PgmHelperManagerDepsT = {
 
 /**
  * Lifecycle of the native PGM helper: started on demand (first source
- * selection or viewer), kept alive while a source is selected, restarted after
- * a crash with the shared backoff policy (source re-selected), stopped with
+ * selection or viewer), kept alive while a source is selected, stopped with
  * the bridge. Status comes from helper events (stdout on Windows, event log
  * tail on macOS where Launch Services swallows stdio) and from `pgm.status`.
+ *
+ * The selected source is a connection the bridge keeps (ADR-0014), held by
+ * the general `ConnectionSupervisor`:
+ *
+ * - A source the operator selected is desired from then on, until they clear
+ *   it. The bridge selects the saved source by itself at its start.
+ * - A helper that crashes is started again and the source selected again,
+ *   without an end; one that crashes right after every start with a growing
+ *   wait.
+ * - A source whose device is unplugged waits: nothing is selected while the
+ *   device is not listed. It is selected again when the helper reports that
+ *   the inputs changed, and at the latest at the next look.
+ * - A source that is selected but has no picture (a capture box without an
+ *   input signal) is not a lost connection and is left alone.
+ * - The supervisor's own attempts are quiet: they change the status and the
+ *   connection state and publish no `pgm_error`.
  */
 export class PgmHelperManager {
   private state: PgmHelperLifecycleStateT = "stopped";
@@ -147,9 +183,6 @@ export class PgmHelperManager {
   private client: PgmHelperClient | null = null;
   private status: PgmStatusT;
   private stdoutBuffer = "";
-  private restart: HelperRestartStateT = createHelperRestartState();
-  private restartTimer: NodeJS.Timeout | null = null;
-  private runningSince: number | null = null;
   private startPromise: Promise<void> | null = null;
   private shutdownRequested = false;
   private lastPublishAt = 0;
@@ -157,7 +190,12 @@ export class PgmHelperManager {
   private eventLogOffset = 0;
   private eventLogTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
+  private reacquireTimer: NodeJS.Timeout | null = null;
   private readonly sessions: PgmSessionManager;
+  private readonly supervisor: ConnectionSupervisor<PgmWantedSourceT>;
+  private readonly connectionListeners = new Set<() => void>();
+  /** The reason of the wait that was logged last, so each is logged once. */
+  private lastLoggedWaitReason: string | null = null;
   /** Resolved lazily: the singleton is created at import time, before the bridge context (userDataDir) exists. */
   private store: PgmSourceStore | null = null;
   private source: PgmSourceFileT = EMPTY_PGM_SOURCE;
@@ -167,6 +205,56 @@ export class PgmHelperManager {
     const env = parsePgmEnv(deps.env);
     this.status = idlePgmStatus(env.enabled);
     this.sessions = new PgmSessionManager(env.maxViewers);
+    this.supervisor = new ConnectionSupervisor<PgmWantedSourceT>({
+      driver: {
+        open: (config, mode) => this.openSource(config, mode),
+        // The manager clears the source and stops the helper itself.
+        close: async () => undefined,
+        // A lost helper is gone already; a source that lost its device is
+        // replaced by the next select.
+        release: async () => undefined,
+      },
+      canAttempt: (config) => this.isSourceListed(config),
+      stableAfterMs: PGM_STABLE_SESSION_MS,
+      errorCode: (error) => (error instanceof PgmError ? error.code : null),
+      onChange: (snapshot) => this.handleConnectionChange(snapshot),
+      onEvent: (event) => {
+        if (event.kind === "drop") {
+          getLogger().warn(`[PGM] Program source dropped${event.error ? `: ${event.error}` : ""}`);
+          return;
+        }
+        getLogger().info(`[PGM] Program source recovered after ${event.downMs} ms and ${event.failedAttempts} failed attempt(s)`);
+      },
+      random: deps.random,
+    });
+  }
+
+  /** Desired, phase, attempts and counters of the program source connection. */
+  getSourceConnectionSnapshot(): PgmSourceConnectionSnapshotT {
+    return this.supervisor.getSnapshot();
+  }
+
+  /** Called whenever `getSourceConnectionSnapshot()` or the saved source may say something new. */
+  onSourceConnectionChange(listener: () => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  private notifyConnectionChange(): void {
+    for (const listener of this.connectionListeners) {
+      listener();
+    }
+  }
+
+  private handleConnectionChange(snapshot: PgmSourceConnectionSnapshotT): void {
+    const reason = snapshot.phase === "waiting" ? (snapshot.lastError?.message ?? null) : null;
+    if (reason && reason !== this.lastLoggedWaitReason) {
+      getLogger().warn(`[PGM] Program source is not up, trying again: ${reason}`);
+    }
+    this.lastLoggedWaitReason = reason;
+    this.notifyConnectionChange();
   }
 
   private getStore(): PgmSourceStore | null {
@@ -200,6 +288,7 @@ export class PgmHelperManager {
     } catch (error: unknown) {
       getLogger().warn(`[PGM] Persisting the program source failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.notifyConnectionChange();
   }
 
   getStatus(): PgmStatusT {
@@ -223,19 +312,24 @@ export class PgmHelperManager {
     return client.inputsList();
   }
 
+  /** The operator selects a source: it is saved and desired from now on. */
   async selectSource(inputId: string, profile: "auto" | "lan" | "remote"): Promise<PgmStatusT> {
     const client = await this.ensureRunning();
     const status = await client.sourceSelect(inputId, profile).catch((error) => this.rethrow(error));
-    await this.persistSource({
-      version: 1,
-      input: status.input ? { kind: status.input.kind, stable_key: status.input.stable_key, display_name: status.input.display_name } : null,
-      profile,
-    });
+    const input = status.input ? { kind: status.input.kind, stable_key: status.input.stable_key, display_name: status.input.display_name } : null;
+    await this.persistSource({ version: 1, input, profile });
     this.setStatus(status, "source_selected", true);
+    if (input) {
+      this.supervisor.adopt({ input, profile });
+    } else {
+      await this.supervisor.disconnect();
+    }
     return this.getStatus();
   }
 
+  /** The operator clears the source: it is forgotten and no longer desired. */
   async clearSource(): Promise<PgmStatusT> {
+    await this.supervisor.disconnect();
     await this.persistSource({ version: 1, input: null, profile: this.getSource().profile });
     if (this.client) {
       const status = await this.client.sourceClear().catch((error) => this.rethrow(error));
@@ -311,24 +405,88 @@ export class PgmHelperManager {
   }
 
   /**
-   * Restores a persisted source on bridge start (helper starts lazily). A
-   * Windows bridge started without BRIDGE_PGM_WINDOWS leaves a source saved
-   * with the switch alone instead of starting the helper.
+   * Selects the saved source at the start of the bridge and keeps it selected
+   * from then on. Never rejects: a helper that does not start or a source
+   * that is not plugged in is tried again by the supervisor. A Windows bridge
+   * started without BRIDGE_PGM_WINDOWS leaves a source saved with the switch
+   * alone instead of starting the helper.
    */
   async restoreOnBoot(): Promise<void> {
     const source = this.getSource();
     if (!parsePgmEnv(this.deps.env).enabled || !isPgmPlatformSupported(this.deps.platform, this.deps.env) || !source.input) {
       return;
     }
-    try {
-      await this.selectSource(`${source.input.kind}:${source.input.stable_key}`, source.profile);
-    } catch (error: unknown) {
-      getLogger().warn(`[PGM] Restoring the program source failed: ${error instanceof Error ? error.message : String(error)}`);
+    await this.supervisor.connect({ input: source.input, profile: source.profile }, "restore");
+  }
+
+  /** The supervisor's own select: at the start, after a crash, when the device is back. */
+  private async openSource(config: PgmWantedSourceT, mode: ConnectionOpenModeT): Promise<void> {
+    const client = await this.ensureRunning(mode);
+    const status = await client.sourceSelect(`${config.input.kind}:${config.input.stable_key}`, config.profile).catch((error) => this.rethrow(error));
+    this.setStatus(status, "source_restored", true);
+  }
+
+  /**
+   * Whether selecting the source can work: its device is listed and
+   * available. While the helper does not run, the attempt itself starts it.
+   */
+  private async isSourceListed(config: PgmWantedSourceT): Promise<boolean> {
+    const client = this.client;
+    if (!client || this.state !== "running") {
+      return true;
+    }
+    const { inputs } = await client.inputsList();
+    return inputs.some((input) => input.kind === config.input.kind && input.stable_key === config.input.stable_key && input.available);
+  }
+
+  /** True when the wanted source is not the one running, or runs without a signal. */
+  private sourceNeedsReacquire(): boolean {
+    const wanted = this.supervisor.getSnapshot().config?.input;
+    if (!wanted) {
+      return false;
+    }
+    const { input, signal } = this.status;
+    const selected = input?.kind === wanted.kind && input.stable_key === wanted.stable_key;
+    return !selected || signal?.no_signal === true;
+  }
+
+  /**
+   * The helper reported that inputs were plugged or unplugged. A source that
+   * is connected and has no picture lost its device: the supervisor takes
+   * over. A source that waits is tried at once; the check before the attempt
+   * says whether its device is back.
+   */
+  private handleInputsChanged(): void {
+    if (!this.supervisor.isSupervising()) {
+      return;
+    }
+    if (this.supervisor.getSnapshot().phase === "connected" && this.sourceNeedsReacquire()) {
+      this.supervisor.sessionLost(new PgmError("pgm_no_signal", "The program source lost its device."));
+    }
+    this.supervisor.wake();
+  }
+
+  /** One look for a burst of input changes, after the devices settled. */
+  private scheduleInputsCheck(): void {
+    if (this.reacquireTimer || this.shutdownRequested) {
+      return;
+    }
+    this.reacquireTimer = setTimeout(() => {
+      this.reacquireTimer = null;
+      this.handleInputsChanged();
+    }, SOURCE_REACQUIRE_DELAY_MS);
+    this.reacquireTimer.unref?.();
+  }
+
+  private clearReacquireTimer(): void {
+    if (this.reacquireTimer) {
+      clearTimeout(this.reacquireTimer);
+      this.reacquireTimer = null;
     }
   }
 
   async stop(): Promise<void> {
-    this.clearRestartTimer();
+    this.clearReacquireTimer();
     this.stopEventLogTail();
     this.stopSessionReconcile();
     const client = this.client;
@@ -338,13 +496,13 @@ export class PgmHelperManager {
     }
     this.killProcess();
     this.state = "stopped";
-    this.runningSince = null;
     this.setStatus(idlePgmStatus(parsePgmEnv(this.deps.env).enabled), "stopped", true);
   }
 
   beginShutdown(): void {
     this.shutdownRequested = true;
-    this.clearRestartTimer();
+    this.supervisor.beginShutdown();
+    this.clearReacquireTimer();
   }
 
   private rethrow(error: unknown): never {
@@ -354,7 +512,11 @@ export class PgmHelperManager {
     throw error;
   }
 
-  private async ensureRunning(): Promise<PgmHelperClient> {
+  /**
+   * @param mode `background` for the supervisor's own attempts: a helper
+   * that does not start is then a status, not an error event.
+   */
+  private async ensureRunning(mode: ConnectionOpenModeT = "manual"): Promise<PgmHelperClient> {
     if (!parsePgmEnv(this.deps.env).enabled) {
       throw new PgmError("pgm_disabled", "Live program preview is disabled on this bridge.");
     }
@@ -365,7 +527,7 @@ export class PgmHelperManager {
       return this.client;
     }
     if (!this.startPromise) {
-      this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = this.startInternal(mode).finally(() => {
         this.startPromise = null;
       });
     }
@@ -376,14 +538,26 @@ export class PgmHelperManager {
     return this.client;
   }
 
-  private async startInternal(): Promise<void> {
+  /**
+   * The helper did not start. Asked for by the operator, that is an error
+   * event. In the supervisor's own attempts it is a status, published when
+   * it says something new.
+   */
+  private noteStartFailure(reason: string, message: string, mode: ConnectionOpenModeT): void {
+    this.state = "error";
+    if (mode === "manual" || this.status.last_error?.message !== message) {
+      this.setStatus(idlePgmStatus(true, { code: "helper_not_reachable", message }), reason, true);
+    }
+    if (mode === "manual") {
+      publishPgmErrorEvent(reason, message);
+    }
+  }
+
+  private async startInternal(mode: ConnectionOpenModeT): Promise<void> {
     const logger = getLogger();
     const helperPath = resolveHelperPath(PGM_HELPER_SPEC);
     if (!existsSync(helperPath)) {
-      this.state = "error";
-      const message = `PGM helper is not installed (${helperPath}).`;
-      this.setStatus(idlePgmStatus(true, { code: "helper_not_reachable", message }), "helper_missing", true);
-      publishPgmErrorEvent("helper_missing", message);
+      this.noteStartFailure("helper_missing", `PGM helper is not installed (${helperPath}).`, mode);
       return;
     }
     const identity = inspectHelperIdentity(PGM_HELPER_SPEC, helperPath);
@@ -412,7 +586,11 @@ export class PgmHelperManager {
     });
     launched.child.on("error", (error) => {
       this.state = "error";
-      publishPgmErrorEvent("spawn_failed", error.message);
+      if (mode === "manual") {
+        publishPgmErrorEvent("spawn_failed", error.message);
+      } else {
+        logger.warn(`[PGM] Helper did not spawn: ${error.message}`);
+      }
     });
     if (launched.viaLaunchServices) {
       this.startEventLogTail(eventLogPath);
@@ -420,16 +598,12 @@ export class PgmHelperManager {
     const client = this.deps.createClient(controlSocketPath);
     const ping = await waitForHelperPing(() => client.ping(), PING_ATTEMPTS, PING_DELAY_MS);
     if (!ping.healthy) {
-      const message = `PGM helper did not respond to control.ping: ${ping.lastError ?? "unknown"}`;
-      this.state = "error";
       this.killProcess();
-      this.setStatus(idlePgmStatus(true, { code: "helper_not_reachable", message }), "helper_ping_failed", true);
-      publishPgmErrorEvent("helper_ping_failed", message);
+      this.noteStartFailure("helper_ping_failed", `PGM helper did not respond to control.ping: ${ping.lastError ?? "unknown"}`, mode);
       return;
     }
     this.client = client;
     this.state = "running";
-    this.runningSince = Date.now();
     this.startSessionReconcile();
     const status = await client.status().catch(() => null);
     if (status) {
@@ -467,6 +641,9 @@ export class PgmHelperManager {
     } else if (applied.kind === "pgm_inputs_changed") {
       const publish = getBridgeContext().publishBridgeEvent;
       publish?.({ event: "pgm_inputs_changed", data: { at: Date.now() } });
+      // The selected source may just have gone or come back (or arrived
+      // for the first time after a start without it).
+      this.scheduleInputsCheck();
     } else if (applied.kind === "pgm_perf") {
       getLogger().debug?.(`[PGM] perf ${line}`);
     }
@@ -585,36 +762,16 @@ export class PgmHelperManager {
     if (!crashed) {
       return;
     }
-    const uptimeMs = this.runningSince !== null ? Date.now() - this.runningSince : 0;
-    this.restart = noteHelperCrash(this.restart, uptimeMs, DEFAULT_HELPER_RESTART_POLICY);
-    const { decision, state } = decideHelperRestart(this.restart, DEFAULT_HELPER_RESTART_POLICY);
-    this.restart = state;
-    if (decision.action === "give_up") {
-      const message = `PGM helper crashed and did not recover after ${decision.attempts} restart attempts.`;
-      this.setStatus(idlePgmStatus(true, { code: "helper_not_reachable", message }), "helper_restart_exhausted", true);
-      publishPgmErrorEvent("helper_restart_exhausted", message);
+    if (!this.supervisor.isSupervising()) {
+      // No source to serve: the helper is started again on demand.
+      this.setStatus(idlePgmStatus(true), "helper_crashed", true);
       return;
     }
-    getLogger().warn(`[PGM] Helper crashed; restart attempt ${decision.attempt} in ${decision.delayMs}ms`);
+    getLogger().warn("[PGM] Helper crashed; the program source is brought back");
     this.setStatus(idlePgmStatus(true, { code: "helper_not_reachable", message: "PGM helper restarting after a crash." }), "helper_crashed", true);
-    this.restartTimer = setTimeout(() => {
-      this.restartTimer = null;
-      const source = this.getSource();
-      if (this.shutdownRequested || !source.input) {
-        return;
-      }
-      void this.selectSource(`${source.input.kind}:${source.input.stable_key}`, source.profile).catch((error) => {
-        getLogger().warn(`[PGM] Restart failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    }, decision.delayMs);
-    this.restartTimer.unref?.();
-  }
-
-  private clearRestartTimer(): void {
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
+    // Starts the helper and selects the source again, after a wait that
+    // grows while the helper keeps crashing right after its start.
+    this.supervisor.sessionLost(new PgmError("helper_not_reachable", "PGM helper exited."));
   }
 
   private killProcess(): void {
