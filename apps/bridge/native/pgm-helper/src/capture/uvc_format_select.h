@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace broadify::pgm {
@@ -28,6 +29,28 @@ constexpr uint32_t kUvcMaxLines = 1080;
  * Returns the index into `candidates`, or -1 when no mode is usable.
  */
 int selectUvcFormat(const std::vector<UvcFormatCandidate> &candidates, bool allowMjpg = true);
+
+/** A frame duration exactly as a device states it (a CMTime's value and timescale on macOS). */
+struct UvcFrameDuration {
+  int64_t value = 0;
+  int32_t timescale = 0;
+};
+
+/** One frame rate range of a mode, as the device announces it. */
+struct UvcFrameRateRange {
+  double maxFrameRate = 0.0;
+  UvcFrameDuration minFrameDuration;
+};
+
+/**
+ * The frame duration the macOS backend locks a mode to: the shortest one the
+ * device announces (its highest rate), exactly as announced. A duration built
+ * again from the rate as a decimal misses it for the NTSC rates: 29.97 fps
+ * gives 1000/29970 s where the device states 1001/30000 s, and AVFoundation
+ * refuses a duration outside the announced ranges by throwing. Ranges with no
+ * usable duration are skipped; nullopt when none is left.
+ */
+std::optional<UvcFrameDuration> fastestFrameDuration(const std::vector<UvcFrameRateRange> &ranges);
 
 /** "nv12" | "yuy2" | "uyvy" | "mjpg" | "other". */
 const char *uvcSubtypeName(UvcSubtype subtype);

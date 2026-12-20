@@ -2,6 +2,7 @@
 #import <CoreMedia/CoreMedia.h>
 
 #include "live_stream/monotonic_clock.h"
+#include "capture/uvc_format_select.h"
 #include "capture/video_source.h"
 
 #include "helper_common/helper_event_log.h"
@@ -70,19 +71,27 @@ std::string fourccToPixelFormat(OSType fourcc) {
  * frame rate, preferring native 4:2:0 (420v/420f) over 2vuy/yuvs/MJPEG so the
  * encoder gets NV12 without a CPU conversion. ATEM Mini / RØDECaster announce
  * exactly one resolution per video standard, so this lands on the live format.
+ * `frameDuration` is the format's shortest frame duration as the device states
+ * it (`fastestFrameDuration`); nullopt when it states none.
  */
-AVCaptureDeviceFormat *chooseFormat(AVCaptureDevice *device, double &chosenFps) {
+AVCaptureDeviceFormat *chooseFormat(AVCaptureDevice *device, std::optional<UvcFrameDuration> &frameDuration) {
   AVCaptureDeviceFormat *best = nil;
   double bestScore = -1.0;
-  chosenFps = 0.0;
+  frameDuration.reset();
   for (AVCaptureDeviceFormat *format in device.formats) {
     const CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
     if (dims.height > 1080 || dims.width <= 0 || dims.height <= 0) {
       continue;
     }
     double maxFps = 0.0;
+    std::vector<UvcFrameRateRange> ranges;
     for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges) {
       maxFps = std::max(maxFps, range.maxFrameRate);
+      UvcFrameRateRange announced;
+      announced.maxFrameRate = range.maxFrameRate;
+      announced.minFrameDuration.value = range.minFrameDuration.value;
+      announced.minFrameDuration.timescale = range.minFrameDuration.timescale;
+      ranges.push_back(announced);
     }
     const OSType fourcc = CMFormatDescriptionGetMediaSubType(format.formatDescription);
     const std::string pixel = fourccToPixelFormat(fourcc);
@@ -91,7 +100,7 @@ AVCaptureDeviceFormat *chooseFormat(AVCaptureDevice *device, double &chosenFps) 
     if (score > bestScore) {
       bestScore = score;
       best = format;
-      chosenFps = maxFps;
+      frameDuration = fastestFrameDuration(ranges);
     }
   }
   return best;
@@ -129,8 +138,8 @@ class UvcVideoSource final : public VideoSource {
         return true;
       }
       sink_ = std::move(sink);
-      double fps = 0.0;
-      AVCaptureDeviceFormat *format = chooseFormat(device_, fps);
+      std::optional<UvcFrameDuration> frameDuration;
+      AVCaptureDeviceFormat *format = chooseFormat(device_, frameDuration);
       if (format == nil) {
         errorCode = "unsupported_format";
         error = "The device offers no usable video format (up to 1080p).";
@@ -138,12 +147,24 @@ class UvcVideoSource final : public VideoSource {
       }
       NSError *lockError = nil;
       if ([device_ lockForConfiguration:&lockError]) {
-        device_.activeFormat = format;
-        if (fps > 0.0) {
-          // Lock to the format's maximum rate: the switcher delivers exactly its video standard.
-          const CMTime duration = CMTimeMake(1000, static_cast<int32_t>(fps * 1000.0));
-          device_.activeVideoMinFrameDuration = duration;
-          device_.activeVideoMaxFrameDuration = duration;
+        // AVFoundation throws for a format or duration the device refuses; an
+        // uncaught exception aborted the whole helper (and the bridge's
+        // restarts selected the same device again). The device then keeps
+        // its own rate, and an event says why.
+        @try {
+          device_.activeFormat = format;
+          if (frameDuration) {
+            // Lock to the format's maximum rate, as the device states it: the
+            // switcher delivers exactly its video standard.
+            const CMTime duration = CMTimeMake(frameDuration->value, frameDuration->timescale);
+            device_.activeVideoMinFrameDuration = duration;
+            device_.activeVideoMaxFrameDuration = duration;
+          }
+        } @catch (NSException *exception) {
+          const char *reason = exception.reason != nil ? [exception.reason UTF8String] : nullptr;
+          broadify::helper::emitHelperEvent(
+              "{\"type\":\"pgm_format_apply_failed\",\"reason\":\"" +
+              broadify::helper::jsonEscape(reason != nullptr ? reason : "unknown") + "\"}");
         }
         [device_ unlockForConfiguration];
       }

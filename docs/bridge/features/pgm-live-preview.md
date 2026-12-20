@@ -21,7 +21,10 @@ für Windows ADR-0009.
 ## Stand je Phase
 - Phase 0: Gate, Verträge, Befehlsgerüst, Neustart-Policy geteilt (fertig).
 - Phase 1 (macOS, umgesetzt): nativer Helper `apps/bridge/native/pgm-helper` (UVC per AVFoundation in NV12,
-  Formatwahl bis 1080p, Hot-Plug, Signalmessung aus echten Frames mit Snap auf Broadcast-Raten und 10 %-Hysterese,
+  Formatwahl bis 1080p mit der Bilddauer genau so, wie das Gerät sie nennt (`fastestFrameDuration`; eine aus der
+  Kommazahl neu gebaute Dauer verfehlt 29,97/59,94 fps, AVFoundation wirft dann; der Wurf wird abgefangen und als
+  `pgm_format_apply_failed` gemeldet, das Gerät behält seine eigene Rate),
+  Hot-Plug, Signalmessung aus echten Frames mit Snap auf Broadcast-Raten und 10 %-Hysterese,
   VideoToolbox-H.264 ohne B-Frames mit Keyframe auf PLI/neuen Zuschauer, gepaartes Audio als Opus 48 kHz/20 ms,
   libdatachannel-Publisher mit einer PeerConnection je Zuschauer), Bridge-Manager
   (`apps/bridge/src/services/pgm/pgm-helper-manager.ts`: Start bei Bedarf, Ready/Ping, Event-Log-Tail auf macOS,

@@ -88,6 +88,34 @@ int main() {
   if (std::strcmp(uvcOpenErrorCode(0x80070020u), "device_in_use") != 0) fail("sharing violation");
   if (std::strcmp(uvcOpenErrorCode(0x80004005u), "device_in_use") != 0) fail("unspecified failure");
 
+  // macOS frame duration: the device's own value, never one rebuilt from a decimal rate.
+  {
+    UvcFrameRateRange ntsc;  // ATEM Mini at 1080p29.97
+    ntsc.maxFrameRate = 30000.0 / 1001.0;
+    ntsc.minFrameDuration = {1001, 30000};
+    const auto duration = fastestFrameDuration({ntsc});
+    if (!duration || duration->value != 1001 || duration->timescale != 30000) fail("ntsc duration as stated");
+    // The duration the helper built before (1000/29970) is not the stated one: AVFoundation threw for it.
+    const int64_t rebuiltScale = static_cast<int64_t>(ntsc.maxFrameRate * 1000.0);
+    if (rebuiltScale * 1001 == static_cast<int64_t>(1000) * 30000) fail("rebuilt duration would match");
+
+    UvcFrameRateRange slow;
+    slow.maxFrameRate = 25.0;
+    slow.minFrameDuration = {1, 25};
+    UvcFrameRateRange fast;
+    fast.maxFrameRate = 60000.0 / 1001.0;
+    fast.minFrameDuration = {1001, 60000};
+    const auto fastest = fastestFrameDuration({slow, fast});
+    if (!fastest || fastest->value != 1001 || fastest->timescale != 60000) fail("fastest range wins");
+
+    UvcFrameRateRange invalid;
+    invalid.maxFrameRate = 120.0;
+    invalid.minFrameDuration = {0, 0};
+    const auto skipped = fastestFrameDuration({invalid, slow});
+    if (!skipped || skipped->value != 1 || skipped->timescale != 25) fail("invalid range skipped");
+    if (fastestFrameDuration({}) || fastestFrameDuration({invalid})) fail("no usable range");
+  }
+
   std::cout << "uvc_format_select_test passed" << std::endl;
   return 0;
 }
