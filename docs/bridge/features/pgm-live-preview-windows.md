@@ -1,7 +1,8 @@
 # Live-PGM-Vorschau unter Windows (Vorbereitung)
 
-Status: Vorbereitung. Alles liegt hinter zwei Schaltern, die standardmäßig aus sind. Nichts hiervon ist auf
-Windows-Hardware geprüft; die CI kompiliert und fährt ctest auf einem GPU-losen Runner. Entscheidungen: ADR-0009
+Status: in RC-Builds an (ADR-0015, ab v0.27.3-rc.34), in stabilen Builds hinter zwei Schaltern aus. Nichts hiervon
+ist auf Windows-Hardware geprüft; die CI kompiliert und fährt ctest auf einem GPU-losen Runner. Die Sitzung am Gerät
+läuft mit der RC. Entscheidungen: ADR-0009
 (`docs/bridge/architecture/adr/0009-live-pgm-windows-media-foundation.md`), Grundlage ADR-0002/0004/0005/0006.
 macOS-Fassung und Verträge: `docs/bridge/features/pgm-live-preview.md`.
 
@@ -73,8 +74,8 @@ Regeln, die unter Windows genauso gelten:
 
 | Schalter | Wo | Wirkung | Standard |
 |---|---|---|---|
-| `BROADIFY_PGM_WINDOWS=1` | Build (Umgebung beim Windows-Build) | Windows-Targets (Encoder, WebRTC mit vcpkg-OpenSSL, `pgm-helper.exe`, Meeting-`ProgramStream`) werden gebaut und `pgm-helper.exe` in die Packaging-/Signierlisten aufgenommen | aus |
-| `BRIDGE_PGM_WINDOWS=1` | Laufzeit (Umgebung der Bridge) | Bridge meldet unter Windows `capabilities.live_program.supported = true` und startet den Helper | aus |
+| `BROADIFY_PGM_WINDOWS=1` | Build (Umgebung beim Windows-Build) | Windows-Targets (Encoder, WebRTC mit vcpkg-OpenSSL, `pgm-helper.exe`, Meeting-`ProgramStream`) werden gebaut und `pgm-helper.exe` in die Packaging-/Signierlisten aufgenommen | aus; im Windows-Job eines RC-Tags setzt `release.yml` ihn (ADR-0015) |
+| `BRIDGE_PGM_WINDOWS=1` | Laufzeit (Umgebung der Bridge) | Bridge meldet unter Windows `capabilities.live_program.supported = true` und startet den Helper. `0`, `false`, `off` oder `no` schaltet ab | ohne Wert entscheidet der Kanal: RC-Build (`BROADIFY_UPDATER_CHANNEL=rc`) an, sonst aus (ADR-0015) |
 | `LIVE_STREAM_WITH_MF=ON` | Build (CMake-Option oder Umgebung, nur `live-stream`) | Baut allein den Media-Foundation-Encoder und seine Tests, ohne WebRTC/OpenSSL. Wird von `BROADIFY_PGM_WINDOWS=1` mit eingeschaltet | aus |
 | `LIVE_STREAM_WITH_WEBRTC=ON` | Build (CMake-Option, nur `live-stream`) | Baut unter Windows den WebRTC-Teil (`live_stream`: `publisher.cpp` auf dem Encoder, libdatachannel, statisches OpenSSL) und `webrtc_loopback_test`. Schaltet `LIVE_STREAM_WITH_MF` mit ein. Wird von `BROADIFY_PGM_WINDOWS=1` mit eingeschaltet; auf macOS ist es immer an | aus (Windows) |
 | `BRIDGE_PGM_ENCODER_VENDOR=nvidia\|intel\|amd` | Laufzeit (Umgebung des Helpers) | Zieht die Hardware-MFTs dieses Herstellers in der Reihenfolge nach vorn (Gerätetest auf Hybrid-Laptops). Die übrigen bleiben Ausweichkandidaten. Die Reihenfolge zeigt `--probe` (`encoder_candidates`); welcher Encoder läuft, steht in `pgm_encoder_configured` und im Status (`name`, `vendor`) | nicht gesetzt |
@@ -91,13 +92,17 @@ Regeln, die unter Windows genauso gelten:
   `BRIDGE_PGM_SYNTHETIC_SOURCE=1920x1080@60`, `BRIDGE_LOG_PERF=1`, `BRIDGE_PGM_HELPER_PATH`. Die synthetische Quelle
   gibt es unter Windows seit D7 (`capture/synthetic_source.cpp`); sie braucht kein Gerät, aber wie jede Quelle einen
   Hardware-Encoder.
-- Freischalten (Standard ändern) ist eine eigene Entscheidung nach der Sitzung am Gerät.
+- Freischalten (Standard ändern) ist eine eigene Entscheidung nach der Sitzung am Gerät. Für RC-Builds ist sie
+  getroffen (ADR-0015, 2026-12-21): Sie bauen den Helper ein, und ihre Bridge schaltet ihn über den Kanal ein. Für
+  stabile Builds steht sie aus.
 
 ## Bridge-Gate (D9)
 
 Was die Bridge mit `BRIDGE_PGM_WINDOWS` macht. Es entscheidet eine Stelle: `isPgmPlatformSupported(platform, env)` in
-`apps/bridge/src/services/pgm/pgm-env.ts`. macOS ist immer an, Windows nur mit `1`, `true` oder `on` (Groß-/Kleinschreibung
-und Leerzeichen egal), jede andere Plattform nie. Der Notaus `BRIDGE_PGM_PREVIEW=0` ist davon getrennt und geht vor.
+`apps/bridge/src/services/pgm/pgm-env.ts`. macOS ist immer an, Windows mit `1`, `true` oder `on` an und mit `0`, `false`,
+`off` oder `no` aus (Groß-/Kleinschreibung und Leerzeichen egal); ohne einen dieser Werte entscheidet der Kanal: eine
+RC (`BROADIFY_UPDATER_CHANNEL=rc`) ist an, sonst aus (ADR-0015). Jede andere Plattform nie. Der Notaus
+`BRIDGE_PGM_PREVIEW=0` ist davon getrennt und geht vor. „Mit Schalter“ in der Tabelle heißt deshalb auch: eine RC.
 
 | | macOS | Windows ohne Schalter (Standard) | Windows mit `BRIDGE_PGM_WINDOWS=1` |
 |---|---|---|---|
@@ -158,7 +163,9 @@ PowerShell-Skripte über `scripts/list-windows-pgm-helper-paths.cjs`, das ohne S
 | `scripts/verify-windows-release-signatures.ps1` | wie bisher | prüft `pgm-helper.exe` wie jede gepackte `.exe`, dazu die VC-Runtime im Helper-Ordner |
 | `release.yml`, `test-release.yml` | der Schritt „Install static OpenSSL (Windows, for pgm-helper, opt-in build only)“ wird übersprungen | der Schritt läuft (`scripts/prepare-windows-pgm-deps.ps1`) |
 
-- Die Release-Workflows setzen den Schalter nicht. Neu ist in beiden Dateien nur der eine Schritt mit der Bedingung
+- `release.yml` setzt den Schalter nur im Windows-Job eines RC-Tags, im Schritt, der den Kanal bestimmt, über
+  `$GITHUB_ENV` für alle folgenden Schritte (ADR-0015). Stabile Builds setzen ihn nie. `test-release.yml` setzt ihn
+  nur im Opt-in-Build (nächster Abschnitt). Dazu kommt in beiden Dateien der eine Schritt mit der Bedingung
   `env.BROADIFY_PGM_WINDOWS == '1'`.
 - Der Schalter muss für den ganzen Job gelten, nicht für einzelne Schritte: Build, Abhängigkeitsprüfung,
   Signaturprüfung und Smoke-Tests lesen ihn jeweils selbst.
@@ -171,13 +178,17 @@ PowerShell-Skripte über `scripts/list-windows-pgm-helper-paths.cjs`, das ohne S
   trotzdem und bricht ab.
 - Vertragstest: `scripts/pgm-helper-windows-release-contract.test.cjs`, Teil von `test:release-contracts` und damit
   von jedem Release-Build. Ohne Schalter enthalten Paket, Signierliste, VC-Runtime-Ordner, Abhängigkeits- und
-  Artefaktprüfung nichts vom Helper; mit Schalter kommen sie zusammen. `release.yml` nennt den Schalter nur in der
-  Bedingung des einen Schritts. Für `test-release.yml` gilt dasselbe, außer in einem Opt-in-Build (nächster
-  Abschnitt).
+  Artefaktprüfung nichts vom Helper; mit Schalter kommen sie zusammen. `release.yml` nennt den Schalter in der
+  Bedingung des einen Schritts und setzt ihn in genau einer Form: der RC-Bedingung im Kanal-Schritt, als zweitem
+  Schritt des Jobs (`RELEASE_RC_SWITCH`, ADR-0015). Für `test-release.yml` gilt die Bedingung des Schritts, außer in
+  einem Opt-in-Build (nächster Abschnitt).
 - In `pgm-helper.exe` sind libdatachannel (mit libjuice, usrsctp, libSRTP und plog), OpenSSL und Opus statisch
   gelinkt; alle stehen in `NOTICES.md`.
 
 ## Opt-in-Build für die Sitzung am Gerät
+
+Seit ADR-0015 ist der übliche Weg die RC: Sie enthält den Helper und schaltet ihn ein, ohne `.env` am Rechner. Die
+drei Wege unten bleiben für Builds außerhalb einer RC (ein Zweig vor dem Merge, ein Dev-Build am Rechner).
 
 Drei Wege. Keiner ändert `dev`, keiner ist ein Release. Ob der Build-Schalter in einer Shell wirkt, zeigt
 `node scripts/list-windows-pgm-helper-paths.cjs`: Die Ausgabe ist `native/pgm-helper/pgm-helper.exe` oder leer.
@@ -254,7 +265,9 @@ gh run download <run-id> --name test-win-x64 --dir dist-pgm-windows
 - Nach der Sitzung den Branch löschen.
 
 ### Laufzeit-Schalter setzen
-Auch ein Paket mit Helper bleibt aus, bis die Bridge den Laufzeit-Schalter sieht.
+Eine RC braucht ihn nicht: Ihre Bridge schaltet das Live-Programm über den Kanal ein (ADR-0015); `BRIDGE_PGM_WINDOWS=0`
+schaltet es auf einem Rechner ab. Jedes andere Paket mit Helper bleibt aus, bis die Bridge den Laufzeit-Schalter
+sieht.
 
 - Installierte Bridge: in `userData\.env` (RC-Kanal: `%APPDATA%\Broadify Bridge RC\.env`, siehe
   `docs/bridge/USERDATA_ON_REINSTALL.md`):

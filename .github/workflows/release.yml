@@ -114,6 +114,15 @@ jobs:
           fi
 
           echo "BROADIFY_UPDATER_CHANNEL=$CHANNEL" >> "$GITHUB_ENV"
+          # The Windows live program (pgm-helper.exe and the meeting program
+          # stream) ships in RC builds (ADR-0015): the build switch for the rest
+          # of the Windows job of an RC tag; the bridge of an RC build switches
+          # it on by its channel. Stable builds, which customers install, never
+          # set it.
+          if [[ "$CHANNEL" == "rc" && "${RUNNER_OS:-}" == "Windows" ]]; then
+            echo "BROADIFY_PGM_WINDOWS=1" >> "$GITHUB_ENV"
+            echo "Windows live program: built for channel rc."
+          fi
           echo "RESOLVED_RELAY_URL=$RESOLVED_RELAY_URL" >> "$GITHUB_ENV"
           echo "RESOLVED_BRIDGE_RELAY_JWKS_URL=$RESOLVED_RELAY_JWKS_URL" >> "$GITHUB_ENV"
           echo "RESOLVED_WEBAPP_URL=$RESOLVED_WEBAPP_URL" >> "$GITHUB_ENV"

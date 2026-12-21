@@ -1,51 +1,60 @@
-# Task: The switch "Start Broadify Bridge when I log in" works on Windows (`fix/windows-launch-at-login`)
+# Task: Windows live program in the RC channel (`feature/windows-live-program-rc`)
 
 ## Raw request
-The owner installed the release candidate v0.27.3-rc.33 on Windows (2026-12-21): "The function 'Start Bridge when
-I log in' cannot be activated." He asked for it to be fixed "properly, clean and sustainable".
-
-## Cause (read from the code)
-- `bridgeSetLaunchAtLogin` writes the login item with the args `["--hidden"]` (`src/electron/main.ts`), so the app
-  starts in the background at login.
-- Both handlers then read the state with `app.getLoginItemSettings()` and no options. On Windows, Electron compares
-  the args of the Run entry with the args passed to `getLoginItemSettings` (default: none). The entry carries
-  `--hidden`, so `openAtLogin` is false. Electron's own documentation: "If you provided `path` and `args` options to
-  `app.setLoginItemSettings`, then you need to pass the same arguments here for `openAtLogin` to be set correctly."
-- The switch shows what the system reports, so it jumps back to off. The entry is most likely written all the same,
-  and the switch can never turn it off again.
-- macOS ignores the args, which is why the switch works there.
+The owner tested v0.27.3-rc.33 on Windows (2026-12-21). The live program window said "not available on this
+operating system". He asked to switch the Windows live program on "properly, clean and sustainable". To the
+proposed throw-away test installer with a hand-written `.env` he answered: "I don't get it. Normally always cut an
+RC."
 
 ## Context
-- Worktree / branch: worktree `continuity`, `fix/windows-launch-at-login` from `origin/dev` e18299a9 (v0.27.3-rc.33).
-- Desktop app only (Electron main process). No bridge server, no web app, no native helper.
+- Worktree / branch: worktree `continuity`, `feature/windows-live-program-rc` from `origin/dev` e18299a9.
+- The Windows live program (ADR-0009, D0-D10) is built on dev, behind a build switch and a run-time switch, both off
+  in every release.
+- The RC channel is internal (customers install stable builds), so it is the place for the device test.
+- Decision recorded as ADR-0015 (successor of ADR-0009, point 8, for RC builds).
 
 ## Plan
-- One small module, `src/electron/services/launch-at-login.ts`, owns the args and reads and writes the setting.
-  Writing and reading go through it with the same args, so they cannot drift apart again.
-- On Windows, the state is `executableWillLaunchAtLogin`. It is true when the app is registered and its Run entry is
-  not deactivated, so a start the operator switched off under Task Manager > Startup apps shows as off. Turning
-  the switch on writes the entry with `enabled: true` (Electron's default), which approves it again.
-- macOS keeps `openAtLogin`, as before.
+- `release.yml`: in the step that resolves the channel, set `BROADIFY_PGM_WINDOWS=1` through `$GITHUB_ENV` for the
+  rest of the Windows job of an RC tag. Stable builds never.
+- Bridge (`pgm-env.ts`): on Windows without `BRIDGE_PGM_WINDOWS`, the channel decides; `BROADIFY_UPDATER_CHANNEL=rc`
+  means on.
+  - The channel is release-managed in the packaged `.env` and wins over `userData/.env` at every start, so the seed
+    copy of the packaged `.env` cannot pin it.
+  - `0/false/off/no` switches it off on one machine.
+- Contract tests:
+  - allow exactly that one form in `release.yml`;
+  - flag any other form, place, or the stable channel;
+  - pin that the bridge reads the channel, still never the build switch.
+- Docs: ADR-0015, ADR index, ADR-0009 status, `pgm-live-preview-windows.md`.
 
 ## Acceptance criteria
-- [x] On Windows, turning the switch on reports on; reading it afterwards reports on. Tested against a fake that
-      behaves like Electron on Windows: it compares args, and has a Run entry that can be deactivated.
-- [x] On Windows, a start deactivated in Task Manager reports off.
-- [x] Turning it off reports off, on both platforms.
-- [x] macOS behaves as before.
-- [x] The test in `main.test.ts` for Windows fails without the fix, for this reason.
+- [x] Windows: RC channel on, stable channel and dev run off, explicit switch wins either way (pgm-env tests).
+- [x] `release.yml` carries the switch only in the RC form, in the channel step, as the second step.
+- [x] The release contracts pass without the switch (stable builds, PR CI) and with it as an RC Windows build sees it.
+- [x] The RC form for the stable channel, without the guard, or in the job env fails the contract.
 - [x] `npm run lint` without a finding, `npm run test:jest` green.
 
 ## Results (2026-12-21, on the working tree before the commit)
-- `npx jest src/electron/main.test.ts` without the fix: the new Windows test fails with `enabled: false` after a
-  successful set, which is the owner's symptom. With the fix it passes.
-- `src/electron/services/launch-at-login.test.ts`: 6 tests. They run against fakes of Electron's Windows behaviour
-  (args compared, Run entry that Task Manager can deactivate, write approves it again) and its macOS behaviour.
-- `npm run lint`: exit 0.
-- `npx tsc --project src/electron/tsconfig.json --noEmit`: exit 0.
-- `npm run test:jest`: 270 suites, 3960 tests passed (rc.33: 269 / 3953).
-- No existing test was edited to pass. `main.test.ts` now passes the arguments of `getLoginItemSettings` through to
-  its mock, so a test can see them, and resets the mock of `setLoginItemSettings` before each test.
+- `pgm-env.test.ts` before the change: the new RC test failed (off for `BROADIFY_UPDATER_CHANNEL=rc`). After: all
+  10 pass.
+- `pgm-helper-windows-release-contract.test.cjs` before the `release.yml` change: the new placement test failed. After:
+  it passes.
+- Two other contract tests pinned "release.yml never sets the switch" and were changed to the RC rule, with reason
+  (ADR-0015):
+  - "no npm script switches the live program on, and release.yml only for RC builds";
+  - "the release workflows ... set it only for RC builds".
+
+  The web app URL contract ran the channel step with `set -u` and found `RUNNER_OS` unset. The step now reads
+  `${RUNNER_OS:-}`.
+- `npm run test:release-contracts`: 144 of 144 without the switch. With
+  `BROADIFY_PGM_WINDOWS=1 GITHUB_ACTIONS=true GITHUB_REF_NAME=v0.27.3-rc.34`: 144 of 144.
+- `npm run lint`: exit 0. `npm run test:jest`: 269 suites, 3956 tests passed.
 
 ## Not verified
-- Nothing seen on a Windows machine. The owner checks it with the next release candidate.
+- No Windows release build with the switch has run in `release.yml` yet.
+- The same chain runs once in the test workflow on `test-release/pgm-windows` (run 50833703479) before the RC is cut.
+- Nothing seen on a Windows machine; that is the device session with the RC.
+
+## Later merges into this branch
+- 2026-12-21: `origin/dev` 7824f03b (PR #335, `fix/windows-launch-at-login`). Git reported one overlap, this file
+  (kept this branch's); no source file conflicted. That task's record is in PR #335.
