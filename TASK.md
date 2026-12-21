@@ -54,3 +54,7 @@ RC."
 - No Windows release build with the switch has run in `release.yml` yet.
 - The same chain runs once in the test workflow on `test-release/pgm-windows` (run 50833703479) before the RC is cut.
 - Nothing seen on a Windows machine; that is the device session with the RC.
+
+## Later merges into this branch
+- 2026-12-21: `origin/dev` 7824f03b (PR #335, `fix/windows-launch-at-login`). Git reported one overlap, this file
+  (kept this branch's); no source file conflicted. That task's record is in PR #335.
