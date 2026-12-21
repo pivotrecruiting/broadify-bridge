@@ -144,6 +144,16 @@ const SWITCH_PATTERN = /BROADIFY_PGM_WINDOWS/i;
 /** The branches an opt-in build may run from in CI (docs: "Opt-in-Build für die Sitzung am Gerät", Weg C). */
 const OPT_IN_BUILD_REF = /^test-release\/pgm-windows/;
 
+/**
+ * The one form release.yml sets the build switch in (ADR-0015): in the step
+ * that resolves the channel, for the rest of the Windows job of an RC tag.
+ * Stable builds never carry it.
+ */
+const RELEASE_RC_SWITCH = [
+  '          if [[ "$CHANNEL" == "rc" && "${RUNNER_OS:-}" == "Windows" ]]; then',
+  '            echo "BROADIFY_PGM_WINDOWS=1" >> "$GITHUB_ENV"',
+].join("\n");
+
 /** Source text without block and line comments (TypeScript, JavaScript). */
 function stripCodeComments(source) {
   return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
@@ -162,7 +172,9 @@ function switchMentionsOutsideGuard(source) {
  * What is wrong with the way a release workflow carries the build switch;
  * empty when nothing is. `env` is the environment the contract tests run in.
  *
- * - release.yml builds what customers install: it never carries the switch.
+ * - release.yml builds what customers install. It carries the switch in one
+ *   form only, RELEASE_RC_SWITCH: the Windows job of an RC tag (ADR-0015).
+ *   A stable build, which is what customers install, never sets it.
  * - test-release.yml publishes nothing. The opt-in build for the device
  *   session sets the switch there, and only like this: for the whole job
  *   (build, dependency gate, signature check and smoke tests each read it),
@@ -173,13 +185,15 @@ function switchMentionsOutsideGuard(source) {
  *   onto another ref cannot produce a signed opt-in installer there.
  */
 function switchRuleViolations({ workflow, source, env }) {
-  const mentions = switchMentionsOutsideGuard(source);
+  const mentions = switchMentionsOutsideGuard(
+    workflow === "release.yml" ? source.split(RELEASE_RC_SWITCH).join("") : source,
+  );
   if (mentions.length === 0) {
     return [];
   }
   if (workflow !== "test-release.yml") {
     return [
-      `${workflow} must not set ${SWITCH}; an opt-in build goes through test-release.yml on a branch test-release/pgm-windows`,
+      `${workflow} must not set ${SWITCH} other than for the Windows job of an RC tag (ADR-0015); an opt-in build goes through test-release.yml on a branch test-release/pgm-windows`,
     ];
   }
   if (!pgmHelper.isWindowsPgmHelperEnabled(env)) {
@@ -701,12 +715,14 @@ test("the native build keeps the Windows program stream off without the switch",
   );
 });
 
-test("a packaged helper stays off until the bridge's own run-time switch BRIDGE_PGM_WINDOWS", () => {
+test("a packaged helper stays off until the bridge's own run-time switch BRIDGE_PGM_WINDOWS or its RC channel", () => {
   // What the gate does is pinned by behaviour (pgm-env.test.ts,
   // pgm-command-handler.test.ts). Here only what packaging relies on: the
-  // bridge decides by its own switch, and the command handler asks that gate.
+  // bridge decides by its own switch, else by its release channel (ADR-0015),
+  // and the command handler asks that gate.
   const env = stripCodeComments(read("apps/bridge/src/services/pgm/pgm-env.ts"));
   assert.match(env, /"BRIDGE_PGM_WINDOWS"/);
+  assert.match(env, /"BROADIFY_UPDATER_CHANNEL"/);
   assert.match(env, /export function isPgmPlatformSupported\b/);
   const handler = stripCodeComments(read("apps/bridge/src/services/pgm/pgm-command-handler.ts"));
   assert.match(handler, /\bisPgmPlatformSupported\(/);
@@ -748,7 +764,7 @@ test("the installer smoke tests check the helper only in a build that packaged i
   }
 });
 
-test("the release workflows install the helper's dependencies only behind the switch and never set it", () => {
+test("the release workflows install the helper's dependencies only behind the switch and set it only for RC builds", () => {
   const release = read(".github/workflows/release.yml");
   const testRelease = read(".github/workflows/test-release.yml");
   const stepName = "Install static OpenSSL (Windows, for pgm-helper, opt-in build only)";
@@ -777,9 +793,10 @@ test("the release workflows install the helper's dependencies only behind the sw
   // Same step in both workflows.
   assert.equal(findStep(release, stepName).trimEnd(), findStep(testRelease, stepName).trimEnd());
 
-  // Neither workflow sets the switch (rule: switchRuleViolations). This is the
-  // one place that reads the environment the tests run in: it decides whether
-  // test-release.yml may carry the switch.
+  // release.yml sets the switch for RC builds only, test-release.yml only for
+  // an opt-in build (rule: switchRuleViolations). This is the one place that
+  // reads the environment the tests run in: it decides whether test-release.yml
+  // may carry the switch.
   assert.deepEqual(switchRuleViolations({ workflow: "release.yml", source: release, env: process.env }), []);
   assert.deepEqual(switchRuleViolations({ workflow: "test-release.yml", source: testRelease, env: process.env }), []);
 
@@ -851,16 +868,49 @@ test("the switch may sit in test-release.yml only for an opt-in build, and never
   assert.equal(violations("test-release.yml", otherSpelling, withoutSwitch).length, 1, "any spelling is a mention");
   assert.match(violations("test-release.yml", otherSpelling, ci("test-release/pgm-windows")).join("\n"), /for the whole job/);
 
-  // release.yml: never, whatever the environment.
+  // release.yml: the RC form only (ADR-0015), whatever the environment.
+  const channelAnchor = '          echo "BROADIFY_UPDATER_CHANNEL=$CHANNEL" >> "$GITHUB_ENV"\n';
+  const rcForm = insertAfter(release, channelAnchor, `${RELEASE_RC_SWITCH}\n          fi\n`);
+  for (const env of [withoutSwitch, local, ci("dev"), ci("v0.27.3-rc.34"), ci("v0.27.4")]) {
+    assert.deepEqual(violations("release.yml", rcForm, env), []);
+  }
   for (const text of ['      BROADIFY_PGM_WINDOWS: "1"\n', '      Broadify_Pgm_Windows: "1"\n']) {
     const flagged = insertAfter(release, jobEnvAnchor, text);
     for (const env of [withoutSwitch, local, ci("test-release/pgm-windows"), ci("v0.27.3-rc.24")]) {
       assert.match(violations("release.yml", flagged, env).join("\n"), /release\.yml must not set/);
     }
   }
+  // The same line for the stable channel, or without the channel guard, is no RC form.
+  const stableForm = insertAfter(
+    release,
+    channelAnchor,
+    `${RELEASE_RC_SWITCH.replace('"$CHANNEL" == "rc"', '"$CHANNEL" == "latest"')}\n          fi\n`,
+  );
+  const unguarded = insertAfter(release, channelAnchor, '          echo "BROADIFY_PGM_WINDOWS=1" >> "$GITHUB_ENV"\n');
+  for (const flagged of [stableForm, unguarded]) {
+    assert.match(violations("release.yml", flagged, withoutSwitch).join("\n"), /release\.yml must not set/);
+  }
   // A comment may name the switch; the guard of the one step is the only code that does.
   const commented = insertAfter(release, jobEnvAnchor, "      # BROADIFY_PGM_WINDOWS stays unset here\n");
   assert.deepEqual(violations("release.yml", commented, withoutSwitch), []);
+});
+
+test("release.yml builds the Windows live program for the RC channel only, before anything reads the switch (ADR-0015)", () => {
+  const release = read(".github/workflows/release.yml");
+  assert.equal(release.split(RELEASE_RC_SWITCH).length, 2, "the RC form must exist exactly once");
+
+  // In the step that resolves the channel, after the channel is known.
+  const channelStep = "Resolve release channel and relay config";
+  const script = runBlock(findStep(release, channelStep));
+  const unindented = RELEASE_RC_SWITCH.split("\n").map((line) => line.slice(10)).join("\n");
+  assert.ok(script.includes(unindented), "the RC form sits in the channel step");
+  assert.ok(script.indexOf('CHANNEL="rc"') < script.indexOf(unindented), "after the RC channel is resolved");
+  assert.match(script, /if \[\[ "\$TAG_NAME" == \*"-rc\."\* \]\]; then\n {2}CHANNEL="rc"\n/);
+
+  // The first step after checkout, so every step that reads the switch sees it.
+  const names = workflowSteps(release).map((entry) => entry.split("\n")[0].replace("      - name: ", ""));
+  assert.equal(names.indexOf(channelStep), 1);
+  assert.equal(names[0], "Checkout code");
 });
 
 test("the Windows CI rehearses the release gate with the release's own install steps", () => {

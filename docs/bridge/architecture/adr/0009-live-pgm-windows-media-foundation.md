@@ -1,6 +1,6 @@
 # ADR-0009: Live-PGM unter Windows: Media-Foundation-Hardware-Encoder, OpenSSL statisch, WASAPI
 
-- Status: akzeptiert (Umsetzung in Vorbereitung, hinter zwei Schaltern; nichts davon ist auf Windows-Hardware geprüft)
+- Status: akzeptiert (Umsetzung in Vorbereitung, hinter zwei Schaltern; nichts davon ist auf Windows-Hardware geprüft); Punkt 8 für RC-Builds abgelöst durch ADR-0015 (2026-12-21)
 - Datum: 2026-11-19
 
 ## Kontext

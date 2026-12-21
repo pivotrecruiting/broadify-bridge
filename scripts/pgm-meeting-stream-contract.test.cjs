@@ -205,7 +205,7 @@ test("build.ps1 passes the WebRTC arguments only with BROADIFY_PGM_WINDOWS=1", (
   assert.doesNotMatch(rest, /BROADIFY_PGM_WINDOWS|LIVE_STREAM|MEETING_HELPER_CMAKE_EXTRA_ARGS/);
 });
 
-test("no npm script switches the live program on, and release.yml never does", () => {
+test("no npm script switches the live program on, and release.yml only for RC builds", () => {
   // Neither the build switch nor one of the partial ones live-stream reads
   // from the environment (LIVE_STREAM_WITH_MF=1 in dist:win would compile the
   // encoder into every release), nor extra configure arguments.
@@ -218,14 +218,19 @@ test("no npm script switches the live program on, and release.yml never does", (
     );
   }
   assert.doesNotMatch(read("scripts/build-meeting-helper.sh"), /BROADIFY_PGM_WINDOWS|LIVE_STREAM/);
-  // release.yml builds what customers install. For the build switch itself,
-  // test-release.yml is left to the release contract of the packaging unit: a
-  // throw-away opt-in build for a device session may set it there, for a
+  // release.yml builds what customers install. It sets the build switch once,
+  // for the Windows job of an RC tag (ADR-0015); the exact form and its place
+  // are pinned by the release contract of the packaging unit
+  // (pgm-helper-windows-release-contract.test.cjs), as is test-release.yml,
+  // where a throw-away opt-in build for a device session may set it for a
   // whole job. The partial switches have no place in either workflow.
-  assert.doesNotMatch(
-    read(".github/workflows/release.yml"),
-    /BROADIFY_PGM_WINDOWS\s*[:=]\s*["']?1/,
-    "release.yml must not set the build switch",
+  const release = read(".github/workflows/release.yml");
+  const sets = release.match(/BROADIFY_PGM_WINDOWS\s*[:=]\s*["']?1/g) || [];
+  assert.equal(sets.length, 1, "release.yml sets the build switch once, for RC builds");
+  assert.match(
+    release,
+    /\n {10}if \[\[ "\$CHANNEL" == "rc" && "\$\{RUNNER_OS:-\}" == "Windows" \]\]; then\n {12}echo "BROADIFY_PGM_WINDOWS=1" >> "\$GITHUB_ENV"\n/,
+    "release.yml must not set the build switch other than for the Windows job of an RC tag",
   );
   for (const workflow of ["release.yml", "test-release.yml"]) {
     assert.doesNotMatch(read(`.github/workflows/${workflow}`), partialSwitches, workflow);

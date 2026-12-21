@@ -34,8 +34,30 @@ describe("isPgmPlatformSupported", () => {
     }
   });
 
+  it("is on for an RC build on Windows without the switch (ADR-0015)", () => {
+    expect(isPgmPlatformSupported("win32", { BROADIFY_UPDATER_CHANNEL: "rc" })).toBe(true);
+    expect(isPgmPlatformSupported("win32", { BROADIFY_UPDATER_CHANNEL: " RC\n" })).toBe(true);
+    // A value the switch does not know leaves the decision to the channel.
+    for (const value of ["", "yes", "2", "enabled"]) {
+      expect(isPgmPlatformSupported("win32", { BROADIFY_UPDATER_CHANNEL: "rc", BRIDGE_PGM_WINDOWS: value })).toBe(true);
+    }
+  });
+
+  it("stays off for a stable build and for a development run on Windows", () => {
+    expect(isPgmPlatformSupported("win32", { BROADIFY_UPDATER_CHANNEL: "latest" })).toBe(false);
+    expect(isPgmPlatformSupported("win32", { BROADIFY_UPDATER_CHANNEL: "" })).toBe(false);
+    expect(isPgmPlatformSupported("win32", {})).toBe(false);
+  });
+
+  it("lets one machine switch the RC off with BRIDGE_PGM_WINDOWS=0, false, off or no", () => {
+    for (const value of ["0", "false", "off", "no", " OFF "]) {
+      expect(isPgmPlatformSupported("win32", { BROADIFY_UPDATER_CHANNEL: "rc", BRIDGE_PGM_WINDOWS: value })).toBe(false);
+    }
+  });
+
   it("stays off on other platforms, also with the switch", () => {
     expect(isPgmPlatformSupported("linux", { BRIDGE_PGM_WINDOWS: "1" })).toBe(false);
+    expect(isPgmPlatformSupported("linux", { BROADIFY_UPDATER_CHANNEL: "rc" })).toBe(false);
   });
 
   it("does not touch the kill switch", () => {
