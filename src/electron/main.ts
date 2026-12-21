@@ -15,6 +15,10 @@ import {
 } from "./services/bridge-service-controller.js";
 import { BridgeStartConfigStore } from "./services/bridge-start-config-store.js";
 import {
+  readLaunchAtLogin,
+  writeLaunchAtLogin,
+} from "./services/launch-at-login.js";
+import {
   startHealthCheckPolling,
   checkBridgeHealth,
 } from "./services/bridge-health-check.js";
@@ -1057,7 +1061,7 @@ if (!isRendererProcess) {
         // Only an installed app can register itself; a development run
         // would register the bare Electron binary.
         available: app.isPackaged,
-        enabled: app.isPackaged && app.getLoginItemSettings().openAtLogin,
+        enabled: app.isPackaged && readLaunchAtLogin(app),
       }));
 
       ipcMainHandle("bridgeSetLaunchAtLogin", (event, enabled: boolean) => {
@@ -1072,11 +1076,8 @@ if (!isRendererProcess) {
           };
         }
         try {
-          app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
-          return {
-            success: true,
-            enabled: app.getLoginItemSettings().openAtLogin,
-          };
+          writeLaunchAtLogin(app, enabled);
+          return { success: true, enabled: readLaunchAtLogin(app) };
         } catch (error) {
           return {
             success: false,

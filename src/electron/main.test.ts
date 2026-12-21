@@ -263,7 +263,7 @@ jest.mock("electron", () => ({
     get isPackaged() {
       return mockAppIsPackaged();
     },
-    getLoginItemSettings: () => mockGetLoginItemSettings(),
+    getLoginItemSettings: (...args: unknown[]) => mockGetLoginItemSettings(...args),
     setLoginItemSettings: (...args: unknown[]) => mockSetLoginItemSettings(...args),
   },
   BrowserWindow: jest.fn().mockImplementation(function (
@@ -347,6 +347,7 @@ describe("main", () => {
       openAtLogin: false,
       wasOpenedAtLogin: false,
     });
+    mockSetLoginItemSettings.mockReset();
   });
 
   afterEach(() => {
@@ -829,6 +830,37 @@ describe("main", () => {
           args: ["--hidden"],
         });
         expect(result).toEqual({ success: true, enabled: true });
+      });
+
+      it("reports on after turning it on on Windows, where the args of the entry count", async () => {
+        // Electron on Windows: the Run entry carries the args it was written
+        // with, and `openAtLogin` compares them with the args asked with.
+        let entryArgs: string[] | null = null;
+        mockSetLoginItemSettings.mockImplementation(
+          (settings: { openAtLogin: boolean; args?: string[] }) => {
+            entryArgs = settings.openAtLogin ? (settings.args ?? []) : null;
+          },
+        );
+        mockGetLoginItemSettings.mockImplementation((options?: { args?: string[] }) => {
+          const asked = options?.args ?? [];
+          return {
+            openAtLogin:
+              entryArgs !== null && entryArgs.join("\u0000") === asked.join("\u0000"),
+            executableWillLaunchAtLogin: entryArgs !== null,
+            wasOpenedAtLogin: false,
+          };
+        });
+        const restore = overridePlatform("win32");
+        await readyHandlers[0]();
+
+        const result = getIpcHandler("bridgeSetLaunchAtLogin")(undefined, true);
+
+        expect(result).toEqual({ success: true, enabled: true });
+        expect(getIpcHandler("bridgeGetLaunchAtLogin")()).toEqual({
+          available: true,
+          enabled: true,
+        });
+        restore();
       });
 
       it("refuses the start at login for a development run", async () => {
