@@ -17,7 +17,8 @@ Code: `apps/bridge/src/services/companion/`. Contract:
 | Satellite API, TCP 16622 | the connection (session), reading buttons | the API is always on; button subscriptions are **off** (`satellite_subscriptions_enabled`) |
 
 So pressing works out of the box; reading buttons needs the operator to switch
-on Satellite subscriptions in Companion (Settings). The web app shows that
+on "Button Subscriptions API" in Companion (Settings → Protocols → Satellite;
+Companion 5.1). The web app shows that
 hint when `subscriptions` is `false`. A press does not need the Satellite
 session.
 
