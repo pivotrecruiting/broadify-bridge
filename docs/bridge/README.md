@@ -17,6 +17,7 @@
 - Feature: Output-Konfiguration & Pixel-Policy: `docs/bridge/features/output-config.md`
 - Feature: Assets & Template-Security: `docs/bridge/features/assets-and-template-security.md`
 - Feature: Engine Connection Lifecycle: `docs/bridge/features/engine-connection-lifecycle.md`
+- Feature: Bitfocus Companion (Tasten auslösen und einlesen, eigene Verbindung neben dem Mischer): `docs/bridge/features/companion.md`
 - Feature: Mode-Aktivierung (`mode_activate`, Studio-Restore nur nach Modusmeldung): `docs/bridge/features/mode-activation.md`
 - Feature: Preset Lifecycle (ohne Queue): `docs/bridge/features/preset-queue.md`
 - Feature: Renderer Bindings & Animations: `docs/bridge/features/renderer-bindings-animations.md`

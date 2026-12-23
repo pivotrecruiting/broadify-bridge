@@ -77,6 +77,7 @@ davon, ob eine Web-App geöffnet, sichtbar oder mehrfach geöffnet ist.
 | 7 | Web-App liest den neuen Zustand; Relay stellt Events an jeden Browser zu | offen |
 | 8 | Meeting-Kamera in der Liste; der Helfer wird nach einem Absturz ohne Ende neu gestartet, eine nicht geöffnete Kamera erneut versucht; eine Sitzung mit Kamera kommt nach einem Bridge-Neustart von selbst zurück (Entscheidung des Owners vom 2026-12-12; ändert ADR-0013) | umgesetzt (nicht am Gerät geprüft). Die Kamera bleibt beim Helfer-Manager; die Liste liest mit (`MeetingCameraConnectionTracker`) |
 | 9 | Virtuelle Kamera in der Liste (`virtual_camera`): gewollt ab dem Scharfschalten, verbunden, wenn das System sie anbietet; gemeinsamer Baustein `DerivedConnectionTracker` für Einträge, deren Besitzer kein `ConnectionSupervisor` ist | gebaut (lokal), nicht am Gerät gesehen |
+| 10 | Bitfocus Companion als eigene Verbindung neben dem Mischer (`companion`): Satellite-Sitzung über `ConnectionSupervisor`, beim Start wiederhergestellt, Auslösen über HTTP unabhängig davon (`docs/bridge/features/companion.md`) | gebaut (lokal), gegen einen nachgebauten Companion getestet, nicht gegen einen echten |
 
 ## Verweise
 - Audit und Befunde: Bericht „Verbindungs-Audit 2026-12-11“ (nicht im Repo).

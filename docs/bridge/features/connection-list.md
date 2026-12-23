@@ -16,6 +16,7 @@ Code: `apps/bridge/src/services/connections/` (`connection-supervisor.ts`,
 | `program_source` | `program_source` | stage 5 |
 | `meeting_camera` | `meeting_camera` | stage 8 |
 | `virtual_camera` | `virtual_camera` | stage 9 |
+| `companion` | `companion` | Companion (`docs/bridge/features/companion.md`) |
 
 One connection per kind today, with the kind as its id; the list and the
 state are built for several.
@@ -157,13 +158,24 @@ Both entries of the meeting helper (camera, virtual camera) share
 error, the counters and the change detection of a list entry whose owner is
 not a `ConnectionSupervisor`.
 
+### Companion
+
+The Satellite session with a Bitfocus Companion on the network
+(`services/companion/`). Desired from `companion_configure` until the operator
+disconnects (`companion_disconnect` or `connection_set_desired`), which is
+remembered across restarts. Switchable like the mixer; `connection_set_desired`
+for it runs in the `companion` lane. Target: `{ kind: "companion", host,
+http_port, satellite_port }`. Pressing a Companion button goes over HTTP and
+does not depend on this connection.
+
 ## Capability
 
 `get_status.capabilities.connections`: `{ state_model: 1, connects_on_start }`.
 Absent on older bridges; a web app then reads the older engine status.
 `connects_on_start` lists the kinds whose desired connections the bridge
 connects at its own start, without `mode_activate`: `["engine",
-"graphics_output", "program_source", "meeting_camera", "virtual_camera"]`. A kind that is missing there is
+"graphics_output", "program_source", "meeting_camera", "virtual_camera",
+"companion"]`. A kind that is missing there is
 restored only on `mode_activate` (the program source never was: an older
 bridge selects it once at its start and does not keep trying).
 
@@ -179,3 +191,4 @@ bridge selects it once at its start and does not keep trying).
 - `services/engine-adapter.test.ts`
 - `services/command-router.test.ts` (`connections_get`, `connection_set_desired`, capability)
 - `services/relay-client.test.ts` (resync snapshot)
+- `services/companion/companion-service.test.ts`, `companion-command-handler.test.ts` (Companion entry)

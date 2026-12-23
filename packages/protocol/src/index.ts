@@ -433,7 +433,8 @@ export type ConnectionKindT =
   | "graphics_output"
   | "program_source"
   | "meeting_camera"
-  | "virtual_camera";
+  | "virtual_camera"
+  | "companion";
 
 /**
  * What a connection is doing right now. Whether it should be connected is a
@@ -478,7 +479,14 @@ export type ConnectionTargetT =
       camera_index?: number;
     }
   /** The virtual camera other programs read ("Broadify Camera"); there is one. */
-  | { kind: "virtual_camera" };
+  | { kind: "virtual_camera" }
+  /** A Bitfocus Companion on the network: its HTTP remote control and Satellite API. */
+  | {
+      kind: "companion";
+      host: string;
+      http_port: number;
+      satellite_port: number;
+    };
 
 export type ConnectionErrorT = {
   /** Stable code where the failing part has one, else null. */
@@ -561,6 +569,64 @@ export type ConnectionsCapabilitiesT = {
    * the web app announces Studio with `mode_activate`.
    */
   connects_on_start: ConnectionKindT[];
+};
+
+/**
+ * Bitfocus Companion on the network (`companion_*` commands). The bridge presses
+ * Companion's buttons over its HTTP remote control and reads them over the
+ * Satellite API, whose session is the `companion` connection of the list.
+ * Wire keys are snake_case (bridge <-> web app contract).
+ */
+export type CompanionStatusT = {
+  /** Whether a Companion is set up on this bridge. */
+  configured: boolean;
+  host: string | null;
+  http_port: number | null;
+  satellite_port: number | null;
+  /** Whether the bridge keeps the Satellite session up (survives a restart). */
+  desired: boolean;
+  phase: ConnectionPhaseT;
+  /** From the Satellite handshake; null before the first session. */
+  companion_version: string | null;
+  api_version: string | null;
+  /**
+   * Whether Companion allows button subscriptions (needed to read buttons);
+   * null while unknown (no session yet, or an API before 1.10).
+   */
+  subscriptions: boolean | null;
+  last_error: ConnectionErrorT | null;
+};
+
+/** One button Companion shows at a location. Empty locations are not listed. */
+export type CompanionButtonT = {
+  page: number;
+  row: number;
+  column: number;
+  type: "button" | "pageup" | "pagedown" | "pagenum";
+  /** The text Companion draws, variables already filled in. */
+  text: string;
+  /** Background and text colour as `#rrggbb`. */
+  color: string;
+  text_color: string;
+};
+
+/** Answer of `companion_list_buttons`. */
+export type CompanionButtonsT = {
+  buttons: CompanionButtonT[];
+  rows: number;
+  columns: number;
+  /** Pages read, in order. */
+  pages_scanned: number[];
+  /** False when the time budget ran out before the scan ended. */
+  complete: boolean;
+  /** When the bridge read them (ms since epoch). */
+  at: number;
+};
+
+/** Advertised in `get_status.capabilities.companion`; absent on older bridges. */
+export type CompanionCapabilitiesT = {
+  /** Version of the Companion commands; 1 = this contract. */
+  version: 1;
 };
 
 /**

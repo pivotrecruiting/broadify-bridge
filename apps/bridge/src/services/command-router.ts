@@ -48,6 +48,11 @@ import { type RelayCommand } from "./relay-command-allowlist.js";
 import { canonXCService } from "./canon-xc/canon-xc-service.js";
 import { canonResponseToCommandResult } from "./canon-xc/canon-xc-command-result.js";
 import { getLiveProgramCapabilities, handlePgmCommand, isPgmCommand } from "./pgm/pgm-command-handler.js";
+import {
+  getCompanionCapabilities,
+  handleCompanionCommand,
+  isCompanionCommand,
+} from "./companion/companion-command-handler.js";
 import { getMeetingCapabilities } from "./meeting/meeting-capabilities.js";
 import { isRecordingUploadAvailable } from "./postpro/recording-upload-service.js";
 import { meetingHelperManager } from "./meeting/meeting-helper-manager.js";
@@ -101,6 +106,7 @@ const CONNECTIONS_CAPABILITIES: ConnectionsCapabilitiesT = {
     "program_source",
     "meeting_camera",
     "virtual_camera",
+    "companion",
   ],
 };
 export class CommandRouter {
@@ -121,6 +127,9 @@ export class CommandRouter {
       }
       if (isPgmCommand(command)) {
         return await handlePgmCommand(command, payload);
+      }
+      if (isCompanionCommand(command)) {
+        return await handleCompanionCommand(command, payload);
       }
 
       switch (command) {
@@ -189,6 +198,9 @@ export class CommandRouter {
                 // The connection list and its state model (ADR-0014). Absent
                 // on older bridges: the web app then reads the engine status.
                 connections: CONNECTIONS_CAPABILITIES,
+                // Bitfocus Companion (`companion_*`). Absent on older bridges,
+                // which answer those commands as unknown.
+                companion: getCompanionCapabilities(),
               },
             },
           };

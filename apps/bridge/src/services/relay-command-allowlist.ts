@@ -103,6 +103,12 @@ export const RELAY_COMMAND_ALLOWLIST = [
   "meeting_program_sessions",
   "meeting_program_offer",
   "meeting_program_close",
+  // Bitfocus Companion on the network – see docs/bridge/features/companion.md
+  "companion_configure",
+  "companion_disconnect",
+  "companion_get_status",
+  "companion_list_buttons",
+  "companion_press",
 ] as const;
 
 const RELAY_COMMAND_ALLOWLIST_SET = new Set<string>(RELAY_COMMAND_ALLOWLIST);
