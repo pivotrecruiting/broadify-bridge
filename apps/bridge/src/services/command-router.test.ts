@@ -436,9 +436,18 @@ describe("command-router", () => {
               "program_source",
               "meeting_camera",
               "virtual_camera",
+              "companion",
             ],
           },
         }),
+      });
+    });
+
+    it("get_status advertises the Companion commands", async () => {
+      const result = await commandRouter.handleCommand("get_status", {});
+
+      expect(result.data).toMatchObject({
+        capabilities: expect.objectContaining({ companion: { version: 1 } }),
       });
     });
 

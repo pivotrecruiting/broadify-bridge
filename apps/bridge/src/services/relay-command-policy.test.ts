@@ -242,6 +242,21 @@ describe("relay-command-policy", () => {
       },
     );
 
+    it("switches the Companion connection in the Companion lane, any other connection in the engine lane", () => {
+      const policy = getRelayCommandPolicy("connection_set_desired");
+      expect(policy.concurrencyKey).toBe("engine");
+      expect(resolveRelayCommandLane(policy, { id: "companion", desired: true })).toBe("companion");
+      expect(getRelayCommandPolicy("companion_configure").concurrencyKey).toBe("companion");
+      expect(resolveRelayCommandLane(policy, { id: "engine", desired: true })).toBe("engine");
+      expect(resolveRelayCommandLane(policy, undefined)).toBe("engine");
+    });
+
+    it("never replays a Companion press and keeps it out of the set-up lane", () => {
+      const press = getRelayCommandPolicy("companion_press");
+      expect(press).toMatchObject({ replayPolicy: "never", replayable: false, executionMode: "side_effect" });
+      expect(press.concurrencyKey).not.toBe("companion");
+    });
+
     it("keeps every other command in its policy lane, whatever the payload says", () => {
       for (const policy of getRelayCommandPolicies()) {
         if ((LAYER_COMMANDS as readonly string[]).includes(policy.command)) {

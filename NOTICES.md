@@ -214,6 +214,23 @@ text (Xiph.Org Foundation, Microsoft Corporation, Broadcom Corporation).
 
 ---
 
+## Bitfocus Companion (test data)
+
+The tests of the Companion integration use the Satellite API conformance cases
+of Bitfocus Companion (`satellite-protocol/assets/satellite-protocol-corpus.json`),
+copied unchanged into
+`apps/bridge/src/services/companion/companion-satellite-corpus.fixture.ts`.
+The bridge talks to Companion over its documented network APIs; no Companion
+code is part of the application.
+
+**License:** MIT, Copyright (c) 2018 Bitfocus AS - William Viker & Håkon Nessjøen
+
+**Website:** https://bitfocus.io/companion
+
+**Source Code:** https://github.com/bitfocus/companion
+
+---
+
 ## Other Dependencies
 
 All npm dependencies are listed in `package.json` and `apps/bridge/package.json`. Most dependencies use permissive licenses (MIT, Apache-2.0, BSD-2-Clause, ISC).

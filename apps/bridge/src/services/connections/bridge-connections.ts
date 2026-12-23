@@ -1,5 +1,7 @@
 import type { ConnectionsStatusT } from "@broadify/protocol";
 import { getBridgeContext } from "../bridge-context.js";
+import { createCompanionConnection } from "../companion/companion-connection.js";
+import { companionService } from "../companion/companion-service.js";
 import { engineAdapter } from "../engine-adapter.js";
 import { createEngineConnection } from "../engine/engine-connection.js";
 import { graphicsManager } from "../graphics/graphics-manager.js";
@@ -44,3 +46,4 @@ connectionRegistry.register(
     meetingHelperManager.virtualCameraConnection
   )
 );
+connectionRegistry.register(createCompanionConnection(companionService));

@@ -41,6 +41,14 @@ export type RelayCommandPolicyT = {
  */
 const MEETING_GRAPHICS_LANE = "meeting.graphics";
 
+/**
+ * Lane of everything that sets up or switches the Companion connection,
+ * including `connection_set_desired` for it (resolveRelayCommandLane), so it
+ * never queues behind a mixer connect.
+ */
+const COMPANION_LANE = "companion";
+const COMPANION_CONNECTION_ID = "companion";
+
 const FAST_RELAY_TIMEOUT_MS = 12_000;
 const FAST_BRIDGE_LOCAL_SLA_MS = 8_000;
 
@@ -224,6 +232,16 @@ const RELAY_COMMAND_POLICY: Record<RelayCommand, RelayCommandPolicyT> = {
   meeting_program_sessions: readOnly("meeting_program_sessions", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["meeting.program.sessions"]),
   meeting_program_offer: sideEffect("meeting_program_offer", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "meeting.program", ["meeting.program.sessions"]),
   meeting_program_close: sideEffect("meeting_program_close", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "meeting.program", ["meeting.program.sessions"]),
+  // Companion: setting it up waits for the first Satellite attempt (connect 3 s
+  // + handshake 3 s), inside the fast SLA; idempotent, so a replay is safe.
+  companion_configure: sideEffect("companion_configure", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, COMPANION_LANE, ["companion.status", "connections"], "after_state_check"),
+  companion_disconnect: sideEffect("companion_disconnect", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, COMPANION_LANE, ["companion.status", "connections"], "after_state_check"),
+  companion_get_status: readOnly("companion_get_status", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["companion.status"]),
+  // Reading buttons runs within a 6 s budget and changes nothing in Companion.
+  companion_list_buttons: readOnly("companion_list_buttons", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, ["companion.buttons"]),
+  // A press runs actions in Companion: never replayed, its own lane so it
+  // never waits behind a configure.
+  companion_press: sideEffect("companion_press", "fast", FAST_RELAY_TIMEOUT_MS, FAST_BRIDGE_LOCAL_SLA_MS, "companion.press", ["companion.press"], "never"),
 };
 
 /**
@@ -248,8 +266,10 @@ const LAYER_COMMANDS: ReadonlySet<RelayCommand> = new Set<RelayCommand>([
  * renderers. In the Studio lane such a command queued behind a Studio output
  * apply (16 s SLA) that never touches it; it belongs in the lane of the planes
  * it works on, next to their configure, as a Studio layer shares the lane of
- * the Studio output configure. Every other command, and the layer commands for
- * a Studio layer, keep the lane of their policy.
+ * the Studio output configure. `connection_set_desired` for the Companion
+ * connection runs in the Companion lane, not behind a mixer connect. Every
+ * other command, and the layer commands for a Studio layer, keep the lane of
+ * their policy.
  *
  * Only the lane depends on the payload; timeouts, SLA, replay policy and queue
  * depth stay those of the policy.
@@ -257,10 +277,15 @@ const LAYER_COMMANDS: ReadonlySet<RelayCommand> = new Set<RelayCommand>([
 export const resolveRelayCommandLane = (
   policy: RelayCommandPolicyT,
   payload: Record<string, unknown> | undefined,
-): string =>
-  LAYER_COMMANDS.has(policy.command) && isMeetingLayerId(payload?.layerId)
-    ? MEETING_GRAPHICS_LANE
-    : policy.concurrencyKey;
+): string => {
+  if (LAYER_COMMANDS.has(policy.command) && isMeetingLayerId(payload?.layerId)) {
+    return MEETING_GRAPHICS_LANE;
+  }
+  if (policy.command === "connection_set_desired" && payload?.id === COMPANION_CONNECTION_ID) {
+    return COMPANION_LANE;
+  }
+  return policy.concurrencyKey;
+};
 
 /**
  * Exposes a complete policy snapshot for tests and documentation tooling.

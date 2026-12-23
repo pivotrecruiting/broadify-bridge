@@ -33,6 +33,7 @@ import { graphicsUsageRecorder } from "./services/intelligence/usage-event-recor
 import { ciSessionCoordinator } from "./services/intelligence/ci-session-coordinator.js";
 import { meetingHelperManager } from "./services/meeting/meeting-helper-manager.js";
 import { pgmHelperManager } from "./services/pgm/pgm-helper-manager.js";
+import { companionService } from "./services/companion/companion-service.js";
 import { quitRunningVcamHelperApp } from "./modules/vcam/vcam-helper.js";
 import {
   initCommandRouter,
@@ -278,6 +279,15 @@ export async function startServer(
         }`
       );
     });
+    // Bitfocus Companion: a Satellite session the operator left connected
+    // comes back by itself, without a web app.
+    void companionService.restoreOnBoot().catch((error: unknown) => {
+      server.log.warn(
+        `[Server] Restoring the Companion connection failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
     // Bring what the connections keep on disk into memory once, so the
     // connection list in `get_status` shows the target of a connection that
     // is off from the first poll on.
@@ -362,6 +372,8 @@ export async function startServer(
     engineAdapter.beginShutdown();
     meetingHelperManager.beginShutdown();
     pgmHelperManager.beginShutdown();
+    // Closes the Satellite session; what is desired stays for the next start.
+    companionService.shutdown();
     server.log.info(`Received ${signal}, shutting down gracefully...`);
     // Budget must cover MP4 finalization on quit-while-recording: the meeting
     // stop step below waits up to ~20s for recording.stop + control.shutdown.
