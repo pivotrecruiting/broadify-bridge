@@ -71,8 +71,14 @@ running one.
 | `companion_list_buttons` | `{ max_pages?=10 (1–99), rows?=4 (1–32), columns?=8 (1–32) }` | `CompanionButtonsT` | read-only |
 | `companion_press` | `{ page (1–999), row (0–99), column (0–99) }` | `{ pressed: true }` | `companion.press`, never replayed |
 
-`host` is an IP literal or a DNS name, never a URL (no scheme, path, port or
-user). All of them are in the fast class (relay 12 s, bridge 8 s).
+`companion_configure` takes `host` as the operator types it: a bare host, or
+the address Companion's launcher shows (`http://127.0.0.1:8000`), also
+`host:port`, a path, or an IPv6 literal in brackets. The bridge keeps the host
+only; a port in the address is the one of Companion's web interface and
+replaces `http_port`. Only `http`/`https` count as a scheme; user info, spaces
+or another scheme are refused (`companion_invalid_payload`). What the bridge
+stores and reports is always an IP literal or a DNS name, never a URL.
+All of them are in the fast class (relay 12 s, bridge 8 s).
 `connection_set_desired` with `id: "companion"` switches the connection and
 runs in the `companion` lane, not behind a mixer connect.
 
