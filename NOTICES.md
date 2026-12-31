@@ -220,6 +220,8 @@ The tests of the Companion integration use the Satellite API conformance cases
 of Bitfocus Companion (`satellite-protocol/assets/satellite-protocol-corpus.json`),
 copied unchanged into
 `apps/bridge/src/services/companion/companion-satellite-corpus.fixture.ts`.
+They are test data only: the build leaves out every `*.fixture.ts`
+(`apps/bridge/tsconfig.build.json`), so they are not part of the application.
 The bridge talks to Companion over its documented network APIs; no Companion
 code is part of the application.
 
