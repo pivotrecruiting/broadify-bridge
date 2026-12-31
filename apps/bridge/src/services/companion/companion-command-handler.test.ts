@@ -27,12 +27,40 @@ describe("handleCompanionCommand", () => {
   });
 
   it.each([
-    [{ host: "http://10.0.0.5" }],
-    [{ host: "10.0.0.5/api" }],
-    [{ host: "10.0.0.5:8000" }],
+    // What Companion's launcher shows: the port is the one of its web interface.
+    [{ host: "http://127.0.0.1:8000" }, { host: "127.0.0.1", http_port: 8000, satellite_port: 16622 }],
+    [{ host: " http://10.0.0.5:8888/ ", http_port: 8000 }, { host: "10.0.0.5", http_port: 8888, satellite_port: 16622 }],
+    [{ host: "https://companion.local:8443/buttons" }, { host: "companion.local", http_port: 8443, satellite_port: 16622 }],
+    [{ host: "HTTP://Studio-PC" }, { host: "Studio-PC", http_port: 8000, satellite_port: 16622 }],
+    [{ host: "http://10.0.0.5", http_port: 9000, satellite_port: 16623 }, { host: "10.0.0.5", http_port: 9000, satellite_port: 16623 }],
+    [{ host: "10.0.0.5:8000", http_port: 0 }, { host: "10.0.0.5", http_port: 8000, satellite_port: 16622 }],
+    [{ host: "10.0.0.5/api" }, { host: "10.0.0.5", http_port: 8000, satellite_port: 16622 }],
+    [{ host: "[fe80::1]:8000" }, { host: "fe80::1", http_port: 8000, satellite_port: 16622 }],
+    [{ host: "fe80::1" }, { host: "fe80::1", http_port: 8000, satellite_port: 16622 }],
+  ])("takes the address as typed %j", async (payload, expected) => {
+    const svc = service();
+    const result = await handleCompanionCommand("companion_configure", payload, { service: () => svc as never });
+    expect(result).toEqual({ success: true, data: { configured: true } });
+    expect(svc.configure).toHaveBeenCalledWith(expected);
+  });
+
+  it.each([
     [{ host: "a b" }],
+    [{ host: "" }],
+    [{ host: "http://" }],
+    [{ host: "ftp://10.0.0.5" }],
+    [{ host: "ws://10.0.0.5:16623" }],
+    [{ host: "user@10.0.0.5" }],
+    [{ host: "http://user:pw@10.0.0.5" }],
+    [{ host: "10.0.0.5:0" }],
+    [{ host: "10.0.0.5:70000" }],
+    [{ host: "10.0.0.5:8000:1" }],
+    [{ host: "[companion.local]:8000" }],
+    [{ host: "companion.local." }],
+    [{ host: 5 }],
     [{ host: "10.0.0.5", http_port: 0 }],
     [{ host: "10.0.0.5", extra: true }],
+    [{ host: "http://10.0.0.5:8000", extra: true }],
   ])("refuses an invalid set-up %j", async (payload) => {
     const svc = service();
     const result = await handleCompanionCommand("companion_configure", payload, { service: () => svc as never });
