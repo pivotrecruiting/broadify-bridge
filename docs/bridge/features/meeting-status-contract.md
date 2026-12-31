@@ -1079,8 +1079,9 @@ Jetzt gilt:
   deshalb erst spaet. Der gemeldete Stand ist dann aelter als 15 s.
 - Nach den 15 s, und solange ein Engine-Lauf noch nie gelesen wurde, sind die
   Abschnitte leer. `engine_stale` bleibt `true`. Antwortet der Helper gar
-  nicht, liegen zwischen zwei gescheiterten Snapshots rund 25 s (fuenf
-  Anfragen mit je 5 s Timeout). Dann traegt nur der erste die Abschnitte.
+  nicht, liegen zwischen zwei gescheiterten Snapshots rund 20 s unter macOS
+  (vier Anfragen nacheinander mit je 5 s Timeout) und 25 s unter Windows
+  (fuenf Anfragen). Dann traegt nur der erste die Abschnitte.
 - Die Grenze schuetzt Clients, die `engine_stale` nicht lesen: sie zeigen nie
   lange einen vergangenen Stand als aktuell. Nach fuenf Verbindungsfehlern oder
   Zeitueberschreitungen in Folge beendet die Bridge den Helper ohnehin und

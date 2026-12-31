@@ -172,7 +172,7 @@ Die Zuordnung der Helper-Fehlerarten (`WindowsDisplayHelperError.kind`) auf dies
 Zustände liegt in `apps/bridge/src/modules/display/display-diagnostics.ts`; die
 Exit-Code-Klassifikation (`classifyWindowsHelperExitCode`) in
 `windows-display-helper.ts`. Details zu Windows-Loaderfehlern:
-`docs/bridge/analysis/windows-display-helper-loader-diagnostics.md`.
+`docs/bridge/support/windows-display-helper-loader-diagnostics.md`.
 
 ## Security & Risiken
 - **Native Helper:** DeckLink‑Helper wird per Child‑Process ausgeführt.

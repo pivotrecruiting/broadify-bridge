@@ -18,7 +18,7 @@ Details: `docs/README.md` (entry point), `docs/integration/architecture-overview
 
 ## Platforms
 
-Release targets are macOS (arm64, x64) and Windows x64 (`dist:mac:arm64`, `dist:mac:x64`, `dist:win`). A `dist:linux` script exists, but the release workflow (`.github/workflows/release.yml`) builds only on `macos-15` and `windows-2022`.
+The release workflow (`.github/workflows/release.yml`) builds macOS arm64 (`macos-15`, `dist:mac:arm64`) and Windows x64 (`windows-2022`, `dist:win`). The scripts `dist:mac:x64` and `dist:linux` exist for local builds only; no workflow runs them.
 
 ## Prerequisites
 
@@ -89,7 +89,7 @@ Native tests: `npm run test:meeting-helper-native`, `npm run test:pgm-helper-nat
 
 ## Releases
 
-- `docs/RELEASE_PROCESS.md` (full process), `docs/SHORT_RELEASE_PROCESS.md` (short form), `docs/RELEASES.md`
+- `docs/RELEASE_PROCESS.md` (full process), `docs/SHORT_RELEASE_PROCESS.md` (short form)
 - Signing: `docs/signing/apple-signing.md`, `docs/signing/windows-signing.md`
 - Helper assets: the `DEPLOY.md` files under `apps/bridge/native/*/` and `apps/bridge/vendor/presentation-runtime/`
 

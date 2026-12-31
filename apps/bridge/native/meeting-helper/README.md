@@ -33,8 +33,7 @@ The current implementation is native-only:
   off in the standard macOS build,
 - keys on Windows with MODNet through ONNX Runtime (DirectML)
   (`keyer/modnet_keyer.cpp`, `keyer/dml_device_input.cpp`); an OpenVINO keyer
-  (`keyer/openvino_keyer.cpp`) is built when `MEETING_HELPER_ENABLE_OPENVINO=1`,
-- keeps call-control and legacy prototype features disabled.
+  (`keyer/openvino_keyer.cpp`) is built when `MEETING_HELPER_ENABLE_OPENVINO=1`.
 
 ## Portrait Program (9:16)
 

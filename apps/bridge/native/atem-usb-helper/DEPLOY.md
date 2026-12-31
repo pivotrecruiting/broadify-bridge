@@ -94,8 +94,9 @@ packaged output.
 
 ## 4. Protocol v2 release checklist
 
-1. Build macOS arm64 with `npm run prepare:atem-usb-helper-release`; repeat x64
-   on an x64 machine if available.
+1. Build macOS arm64 with `npm run prepare:atem-usb-helper-release`; x64 is only
+   needed for local `dist:mac:x64` builds: use an x64 machine or cross-build on
+   Apple Silicon with `ATEM_HELPER_ARCH=x86_64`.
 2. Run the `ATEM USB Helper Windows` workflow manually and download
    `atem-usb-helper-win-x64`.
 3. Confirm `--probe` emits `"protocol_version":2` for every asset.

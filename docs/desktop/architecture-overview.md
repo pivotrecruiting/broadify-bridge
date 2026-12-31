@@ -14,10 +14,10 @@ Die Desktop-App ist eine Electron-Anwendung, die die Bridge lokal startet/stoppt
 - Web-App-Open-Gate (`services/web-app-open-gate.ts`): oeffnet die WebApp, sobald die Bridge erreichbar und am Relay angemeldet ist
 - Env-Loader (`services/env-loader.ts`): laedt die Env-Dateien vor allem anderen
 - Aux-Mode `--graphics-renderer`: dasselbe Binary laeuft als Renderer-Subprozess der Bridge
-
-Details: `subsystems/main-process.md`, `subsystems/bridge-integration.md`.
 - Health/Status: Polling gegen `/status` und `/relay/status`
 - Logs/Diagnostics: App-Logdatei + Bridge-Log-Proxy
+
+Details: `subsystems/main-process.md`, `subsystems/bridge-integration.md`.
 
 ## Architekturdiagramm (Mermaid)
 ```mermaid

@@ -30,7 +30,7 @@ Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a0
 - Bridge Server: `apps/bridge/src/*`, keine Electron-UI-Abhaengigkeiten.
 - Shared Protocol: `packages/protocol/*`, Single Source of Truth fuer gemeinsame Contracts.
 - Native/Helper: `apps/bridge/native/*` und Build-Skripte.
-- Doku: `docs/bridge/*`, `docs/desktop/*`, `docs/integration/*`, `docs/legal/*`, `docs/security/*`, `docs/signing/*` sowie die Release-Dokumente direkt in `docs/` (`RELEASE_PROCESS.md`, `SHORT_RELEASE_PROCESS.md`, `RELEASES.md`).
+- Doku: `docs/bridge/*`, `docs/desktop/*`, `docs/integration/*`, `docs/legal/*`, `docs/security/*`, `docs/signing/*` sowie die Release-Dokumente direkt in `docs/` (`RELEASE_PROCESS.md`, `SHORT_RELEASE_PROCESS.md`).
 
 ## Verbindliche Graphics-Regeln
 

@@ -53,5 +53,5 @@ Asset manuell als GitHub Release hochladen (Tag wie oben), danach Secrets setzen
 ## Hinweise
 
 - Dieses Dokument beschreibt nur den macOS-Weg (Apple Silicon, `arm64`). Windows-Builds bündeln LibreOffice über `PRESENTATION_RUNTIME_URL_WIN` / `PRESENTATION_RUNTIME_SHA256_WIN` (`npm run ensure:presentation-runtime:windows`); siehe `docs/bridge/windows-libreoffice-bundle.md`.
-- Release-Builds erwarten das pre-signed Asset; ohne Secrets fällt CI auf den langsamen DMG-Fallback zurück.
+- Release-Builds verlangen das pre-signed Asset: Fehlen `PRESENTATION_RUNTIME_URL_ARM64` oder `PRESENTATION_RUNTIME_SHA256_ARM64`, brechen `release.yml` und `test-release.yml` im Schritt „Validate macOS release secrets“ ab.
 - `electron-builder` signiert `LibreOffice.app` nicht erneut (`signIgnore`); das Asset muss daher korrekt mit Developer ID signiert sein.

@@ -143,7 +143,7 @@ Das Skript kennt auch `npm run release:test` (RC-Tag direkt vom aktuellen Branch
 
 ## DeckLink Helper Hosting (ohne SDK) - Einmalig vorbereiten
 
-Best Practice: Eigener GitHub Release (separates Repo) mit nur dem fertigen Helper-Binary. Keine SDK-Dateien hochladen.
+Das fertige Helper-Binary liegt als Asset in einem Release des Bridge-Repos (z. B. Tag `helper-assets-20260924`). Keine SDK-Dateien hochladen. Verbindliche Anleitung: `apps/bridge/native/decklink-helper/DEPLOY.md`.
 
 Security-Hinweis: Die CI lädt die Helper-Binaries von einer URL. Die Integrität wird per SHA256 geprüft. Nutze nur kontrollierte Release-Assets und aktualisiere die Hashes bei jedem neuen Helper-Build.
 
@@ -169,13 +169,12 @@ Der Befehl:
 
 ### Schritt B: Release-Assets hochladen (GitHub UI)
 
-1. Öffne GitHub → Repo für den Helper (z. B. `broadify-decklink-helper`).
-2. Klicke **Releases** → **Draft a new release**.
-3. Tag setzen, z. B. `v1.0.0` (beliebig, aber konsistent).
-4. Titel vergeben, z. B. `DeckLink Helper v1.0.0`.
-5. Asset hochladen:
+1. Öffne GitHub → Bridge-Repo → **Releases** → **Draft a new release**.
+2. Tag setzen, der nicht mit `v` beginnt, z. B. `helper-assets-<Datum>`. Ein `v*`-Tag würde den Release-Workflow starten.
+3. Das Release nicht als „Latest" markieren, sonst lesen App-Updater und Web-App es als Stable.
+4. Asset hochladen:
    - `decklink-helper-arm64`
-6. **Publish release**.
+5. **Publish release**.
 
 ## SDL2 macOS Runtime Bundle (einmalig pro Runtime-Version)
 
@@ -267,7 +266,7 @@ shasum -a 256 apps/bridge/native/decklink-helper/decklink-helper-arm64
 1. Öffne GitHub → App-Repo (dieses Repo).
 2. Klicke **Settings** → **Secrets and variables** → **Actions**.
 3. **New repository secret** anlegen:
-   - `DECKLINK_HELPER_URL_ARM64` = `https://github.com/<owner>/<helper-repo>/releases/download/<tag>/decklink-helper-arm64`
+   - `DECKLINK_HELPER_URL_ARM64` = `https://github.com/<owner>/<repo>/releases/download/<tag>/decklink-helper-arm64`
    - `DECKLINK_HELPER_SHA256_ARM64` = Hash aus Schritt C
    - `SDL2_MACOS_URL_ARM64` = URL aus dem Workflow **Build SDL2 macOS Asset**
    - `SDL2_MACOS_SHA256_ARM64` = SHA256 aus der Workflow-Zusammenfassung
@@ -283,8 +282,8 @@ shasum -a 256 apps/bridge/native/decklink-helper/decklink-helper-arm64
 
 ## MODNet Model Hosting (Windows, ohne externes Rate-Limit)
 
-Best Practice: Eigener GitHub Release (separates Repo oder dediziertes Assets-Repo)
-mit nur `modnet.onnx`. Kein Hugging-Face-Direct-Download in CI.
+Das Modell liegt als Asset an einem Release des Bridge-Repos. Kein
+Hugging-Face-Direct-Download in CI.
 
 Security-Hinweis: Die CI lädt das Modell von `MODNET_MODEL_URL`. Die Integrität
 wird gegen `sha256` in `models/manifest.json` geprüft. Nur kontrollierte
@@ -309,18 +308,17 @@ Der Befehl gibt `SHA256` und den Asset-Pfad aus.
 
 ### Schritt B: Release-Asset hochladen (GitHub UI)
 
-1. GitHub → Assets-Repo (z. B. `broadify-meeting-models`).
-2. **Releases** → **Draft a new release**.
-3. Tag setzen, z. B. `v1.0.0`.
-4. Asset hochladen: `modnet.onnx`.
-5. **Publish release**.
+1. GitHub → Bridge-Repo → **Releases** → **Draft a new release**.
+2. Tag setzen, der nicht mit `v` beginnt, und das Release nicht als „Latest" markieren.
+3. Asset hochladen: `modnet.onnx`.
+4. **Publish release**.
 
 ### Schritt C: Secret im App-Repo setzen
 
 1. GitHub → App-Repo → **Settings** → **Secrets and variables** → **Actions**.
 2. **New repository secret**:
    - `MODNET_MODEL_URL` =
-     `https://github.com/<owner>/<assets-repo>/releases/download/<tag>/modnet.onnx`
+     `https://github.com/<owner>/<repo>/releases/download/<tag>/modnet.onnx`
 
 Kein separates SHA-Secret nötig, der Hash kommt aus `manifest.json`.
 
@@ -418,6 +416,7 @@ Neue Versionsnummer vergeben (bei RCs die nächste RC-Nummer) und neu taggen. Ei
 - [ ] RC: Tag sitzt auf dem Merge-Commit des Release-PRs auf `dev`
 - [ ] Stable: Versionsbasis angehoben, Skript läuft auf `main`
 - [ ] GitHub Secrets für beide Jobs und den Kanal sind gesetzt (siehe „Voraussetzungen")
+- [ ] ATEM-Realgeräte-Test mit mindestens einem ATEM ist dokumentiert (`docs/integration/atem-macro-feedback-qa-runbook.md`)
 
 ## Nach dem Release
 

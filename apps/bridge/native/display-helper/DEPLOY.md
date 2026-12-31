@@ -73,7 +73,7 @@ Die Pfad-Auflösung in `display-helper.ts` nutzt:
 
 ## x64 Build
 
-Auf einem x86_64 Mac denselben Ablauf ausführen. Offene Frage: Der Release-Workflow baut beide Architekturen auf `macos-15`; ob dieser Abschnitt für Releases noch gebraucht wird, ist aus dem Code nicht abschließend entscheidbar.
+Auf einem x86_64 Mac denselben Ablauf ausführen. Nur für lokale Builds mit `dist:mac:x64`: Der Release-Workflow baut auf macOS nur arm64 (`macos-15`).
 
 ```bash
 ./build.sh
@@ -123,6 +123,6 @@ Der Helper selbst wird nicht als Release-Asset bereitgestellt, sondern im Releas
 - Homebrew-SDL2 von neueren macOS-Versionen kann selbst Ventura-inkompatibel sein. Fuer Release-Builds sollte deshalb ein gepinntes SDL2-Bundle via `SDL2_BUNDLE_DIR` bzw. CI-Download verwendet werden.
 - Auf Windows wird `SDL2.dll` zwingend neben `display-helper.exe` verpackt.
 - Vor RC-Promotion das Kunden-PC-Runbook unter
-  `docs/bridge/analysis/windows-display-helper-loader-diagnostics.md` ausführen.
+  `docs/bridge/support/windows-display-helper-loader-diagnostics.md` ausführen.
 - Binary-Pfad muss fix bleiben; Override nur via `BRIDGE_DISPLAY_HELPER_PATH`.
 - Build-Artefakte (`display-helper`, `libSDL2-2.0.0.dylib`, `display-helper.exe`, `SDL2.dll`) sind in `.gitignore`; nicht committen.

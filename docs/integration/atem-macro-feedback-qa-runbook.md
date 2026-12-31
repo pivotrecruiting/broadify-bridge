@@ -15,7 +15,7 @@ Der Test gilt als bestanden, wenn die Webapp nicht nur den Dispatch eines Macros
 ## Voraussetzungen
 
 - Ein echter ATEM-Switcher im Netzwerk oder eine belastbare Simulation der `atem-connection`-State-Events.
-- Bridge V2 laeuft und ist mit Relay verbunden.
+- Bridge laeuft und ist mit Relay verbunden.
 - Broadify-Webapp ist mit derselben Bridge gepairt.
 - In der Webapp ist die Engine als `atem` verbunden.
 - Mindestens vier ATEM-Macros sind vorbereitet:
@@ -26,7 +26,7 @@ Der Test gilt als bestanden, wenn die Webapp nicht nur den Dispatch eines Macros
 
 ## Beobachtungspunkte
 
-- Bridge HTTP:
+- Relay-Commands (Web-App an Bridge):
   - `engine_get_status`
   - `engine_get_macros`
   - `engine_run_macro`

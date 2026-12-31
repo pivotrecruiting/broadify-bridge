@@ -17,7 +17,6 @@ Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a0
 - Conversation Intelligence Contract: `docs/integration/conversation-intelligence-contract.md`
 - vMix Browser Input QA Runbook: `docs/integration/vmix-browser-input-qa-runbook.md`
 - ATEM Macro Feedback QA Runbook: `docs/integration/atem-macro-feedback-qa-runbook.md`
-- Vorab-Review & Inline-Doku: `docs/DOC-PREP-TODO.md`
 
 ## Verträge außerhalb dieses Ordners
 Companion, PGM, Stream Deck und Meeting haben hier keine eigene Seite.

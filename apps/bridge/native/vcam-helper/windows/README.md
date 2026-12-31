@@ -31,11 +31,11 @@ BGRA, which maps directly to `MFVideoFormat_RGB32`.
 Source layout:
 
 - `shm_frame_reader.*`: shared-memory reader (standard transport).
-- `raw_frame_client.*`, `raw_frame_connect_state.h` — Channel-A consumer (BFRG records, reconnect/backoff), TCP fallback.
+- `raw_frame_client.*`, `raw_frame_connect_state.h`: Channel-A consumer (BFRG records, reconnect/backoff), TCP fallback.
 - `media_source.*` / `media_stream.*` — `IMFMediaSourceEx` / `IMFMediaStream2`
   (RGB32, resolution taken dynamically from the stream header).
 - `mf_attributes.h` — `IMFAttributes` delegation.
-- `dllmain.cpp`, `broadify_vcam.def`, `vcam_guid.h` — class factory, DLL exports, CLSID and COM registration.
+- `dllmain.cpp`, `broadify_vcam.def`, `vcam_guid.h`: class factory, DLL exports, CLSID and COM registration.
 - `vcam_log.*` — fault-tolerant logging to `%ProgramData%\Broadify\vcam.log`.
 
 Media-source contract modelled on Microsoft's VCamSample (MIT).

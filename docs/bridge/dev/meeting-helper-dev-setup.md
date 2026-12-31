@@ -1,8 +1,13 @@
 # Meeting Helper Dev Setup
 
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 Der Meeting-Pfad verwendet keinen Python-Sidecar mehr. Die Bridge startet den
-nativen C++ `meeting-helper`; Frames laufen über FrameBus, Steuerung über
-JSON-RPC auf einem lokalen Control-Socket.
+nativen C++ `meeting-helper` und steuert ihn über JSON-RPC auf einem lokalen
+Control-Socket. Das Programmbild geht über den Raw-Frame-Stream (TCP 18787,
+unter Windows standardmäßig Shared Memory) an die virtuelle Kamera und als MJPEG
+an die Vorschau. Der FrameBus-Ausgang ist optional und hat in der Bridge keinen
+Leser mehr.
 
 ## Build
 
@@ -18,6 +23,10 @@ Direkt:
 ```bash
 bash apps/bridge/native/meeting-helper/build.sh
 ```
+
+Unter macOS legt `build.sh` das fertige Bundle als
+`apps/bridge/native/meeting-helper/Broadify Bridge Meeting Helper.app` ab
+(kopiert aus `build/`). Alle Befehle in dieser Datei nutzen diesen Pfad.
 
 Windows:
 
@@ -51,48 +60,6 @@ apps\bridge\native\meeting-helper\meeting-helper.exe --keyer-self-test --models-
 
 INT8-IR (optional, offline): `scripts/quantize-modnet-openvino.md`.
 
-### Bildschirmfreigabe (Windows)
-
-Der Windows-Helper verwendet Windows.Graphics.Capture (WGC) fuer
-Bildschirm- und Fensterquellen. Mindestversion ist Windows 10 1903 (Build
-18362) fuer `CreateForWindow`/`CreateForMonitor`; der Cursor-Schalter wird nur
-gesetzt, wenn Windows 10 2004 (Build 19041) die Eigenschaft
-`IsCursorCaptureEnabled` meldet. Es gibt keinen Permission-Prompt. Der gelbe
-Systemrahmen ist Windows-Verhalten und wird im Helper nicht abgeschaltet.
-
-Manueller Smoke-Test ueber die Control-Pipe:
-
-```json
-{"id":"screen-list","method":"screen.list","params":{}}
-{"id":"screen-start","method":"screen.start","params":{"source_id":"monitor:0x...","include_cursor":true}}
-{"id":"media","method":"program.update","section":"media_layer","values":{"enabled":true,"source":"screen","mode":"fullscreen"}}
-```
-
-Danach die lokale MJPEG-Preview (`/preview.mjpg`) oder VCam-Ausgabe pruefen.
-`screen_capture_metrics` erscheint ungefaehr alle 300 Capture-Frames und
-berichtet `map_swizzle_ms`, `content_width`, `content_height` und `mip_level`;
-diese Werte dienen dem Windows-Spike fuer FrameArrived-/Readback-Spitzen.
-
-### Spike-Skript fuer Bildschirmfreigabe (macOS + Windows)
-
-`apps/bridge/native/meeting-helper/tools/spike-screen-share.py` startet einen
-Helper-Build, spricht den Control-Kanal direkt an (Unix-Socket bzw. Named Pipe)
-und misst den Screen-Share-Pfad. Es braucht nur Python 3 (keine Pakete).
-
-```bash
-# Nur Kontrakt pruefen (kein UI, keine Aufnahme):
-python3 tools/spike-screen-share.py --list-only --helper <helper-binary> --out ./list1
-# macOS: System-Picker, danach 60 s Messung mit automatischer Bewegung:
-python3 tools/spike-screen-share.py --full --motion --helper "<.app>/Contents/MacOS/BroadifyMeetingHelper" --out ./full1
-# Windows: Quelle aus screen.list waehlen und messen:
-python tools\spike-screen-share.py --full --motion --source monitor:0x10001 --helper .\meeting-helper.exe --out .\full1
-```
-
-Ausgabe: `SUMMARY render_fps/capture_fps/cpu`, `screen_capture_metrics`-Events
-(Windows), `share-fullscreen.jpg` und `share-pip.jpg` aus der MJPEG-Preview.
-Go-Kriterien des Stage-0-Spikes stehen in
-`docs/bridge/features/meeting-screen-sharing.md`.
-
 ## Runtime-Vertrag
 
 Die Bridge spawnt:
@@ -104,11 +71,19 @@ apps/bridge/native/meeting-helper/meeting-helper \
   --preview-port <port> \
   --control-socket <path> \
   --framebus-name broadify-meeting-framebus \
+  --vcam-frame-port 18787 \
+  --width 1920 \
+  --height 1080 \
+  --fps 30 \
   --models-dir <path> \
-  --width 1280 \
-  --height 720 \
-  --fps 30
+  --event-log <path>
 ```
+
+1920x1080 bei 30 fps ist der Standard
+(`apps/bridge/src/services/meeting/meeting-capabilities.ts`); Breite, Hoehe und
+Bildrate kommen sonst aus `meeting_engine_start`. Nur bei Bedarf haengt die
+Bridge `--stall-recovery 0|1` (aus `BROADIFY_MEETING_STALL_RECOVERY`) und
+`--camera-uhd-portrait-max-fps <n>` an.
 
 Wichtige Env-Fallbacks:
 
@@ -135,16 +110,16 @@ Wichtige Env-Fallbacks:
 | `BROADIFY_MEETING_GUIDED_EPSILON` | Epsilon des portablen Guided Filters |
 | `BROADIFY_MEETING_KEYER_DML_LEGACY=1` | DirectML Device 0 erzwingen |
 | `BROADIFY_MEETING_AUTO_DEGRADE=0` | Auto-Degradation-Governor (Windows fused) deaktivieren |
-| `BROADIFY_MEETING_KEYER_CADENCE` | Inferenz-Kadenz: `auto`/`0`/`N` (siehe `meeting-keyer-auto-degradation.md`) |
+| `BROADIFY_MEETING_KEYER_CADENCE` | Inferenz-Kadenz: `auto`/`0`/`N` (siehe `docs/bridge/architecture/meeting-keyer-auto-degradation.md`) |
 | `BROADIFY_MEETING_KEYER_MAX_INFERENCE_MS` | Test-Override fuer die Step-Down-Schwelle des Governors |
 | `BROADIFY_MEETING_KEYER_BACKEND` | `modnet`/`openvino_modnet` erzwingt das Matting-Backend (Windows-Factory) |
 | `BROADIFY_MEETING_KEYER_OPENVINO=0` | OpenVINO-Kill-Switch: immer ONNX Runtime/DirectML |
-| `BROADIFY_MEETING_KEYER_FP16=1` | Halbpraezises MODNet-Modell laden (Windows/DirectML; wirkt nur mit deploytem `modnet-fp16`, siehe `meeting-windows-performance.md`) |
-| `BROADIFY_MEETING_KEYER_IO_BINDING=1` | DirectML-Inferenz ueber ORT-IoBinding (A/B-Experiment, siehe `meeting-windows-performance.md`) |
-| `BROADIFY_MEETING_KEYER_ZEROCOPY=1` | Zero-Copy-Device-Input: MODNet-Tensor per D3D12-Compute auf der GPU bauen (Windows/DirectML, siehe `meeting-windows-performance.md`) |
-| `BROADIFY_MEETING_KEYER_LETTERBOX=1` | Windows-Kill-Switch: MODNet-Eingang wieder als Letterbox mit grauen Balken statt Fill (ganzer Frame auf den N x N-Tensor gestreckt, Default); einmal pro Helper-Prozess gelesen. Erreicht den Windows-Helper ueber die geerbte Umgebung (z. B. Zeile in `%APPDATA%\Broadify Bridge RC\.env`, wirkt nach Neustart von Broadify Bridge, da die `.env` beim App-Start gelesen wird); aktive Geometrie: `keyer_input_geometry` in `meeting-helper-events.log`. Nicht-Windows-Builds ignorieren ihn. Siehe `meeting-keyer-windows.md` |
+| `BROADIFY_MEETING_KEYER_FP16=1` | Halbpraezises MODNet-Modell laden (Windows/DirectML; wirkt nur mit deploytem `modnet-fp16`, siehe `docs/bridge/features/meeting-windows-performance.md`) |
+| `BROADIFY_MEETING_KEYER_IO_BINDING=1` | DirectML-Inferenz ueber ORT-IoBinding (A/B-Experiment, siehe `docs/bridge/features/meeting-windows-performance.md`) |
+| `BROADIFY_MEETING_KEYER_ZEROCOPY=1` | Zero-Copy-Device-Input: MODNet-Tensor per D3D12-Compute auf der GPU bauen (Windows/DirectML, siehe `docs/bridge/features/meeting-windows-performance.md`) |
+| `BROADIFY_MEETING_KEYER_LETTERBOX=1` | Windows-Kill-Switch: MODNet-Eingang wieder als Letterbox mit grauen Balken statt Fill (ganzer Frame auf den N x N-Tensor gestreckt, Default); einmal pro Helper-Prozess gelesen. Erreicht den Windows-Helper ueber die geerbte Umgebung (z. B. Zeile in `%APPDATA%\Broadify Bridge RC\.env`, wirkt nach Neustart von Broadify Bridge, da die `.env` beim App-Start gelesen wird); aktive Geometrie: `keyer_input_geometry` in `meeting-helper-events.log`. Nicht-Windows-Builds ignorieren ihn. Siehe `docs/bridge/features/meeting-keyer-windows.md` |
 | `BROADIFY_MEETING_OPENVINO_DEVICE` | `AUTO` (Default, expandiert zu `AUTO:NPU,GPU,CPU`)/`NPU`/`GPU`/`CPU` |
-| `BROADIFY_MEETING_STALL_RECOVERY` | `1` = eine Kamera ohne Bilder nach 3 s automatisch neu oeffnen, `0` = nur melden. Ohne Wert: an unter macOS, aus unter Windows. Die Bridge reicht ihn als `--stall-recovery 0\|1` weiter, nicht als `--env`. Siehe `meeting-camera-lifecycle.md` |
+| `BROADIFY_MEETING_STALL_RECOVERY` | `1` = eine Kamera ohne Bilder nach 3 s automatisch neu oeffnen, `0` = nur melden. Ohne Wert: an unter macOS, aus unter Windows. Die Bridge reicht ihn als `--stall-recovery 0\|1` weiter, nicht als `--env`. Siehe `docs/bridge/features/meeting-camera-lifecycle.md` |
 
 Beim Start des macOS-App-Bundles reicht die Bridge ausschließlich diese
 dokumentierten `BROADIFY_MEETING_*`-Variablen als validierte `--env`-Argumente
@@ -198,7 +173,7 @@ Kamera mehrmals und aendert unter macOS ihr Format, das fuer alle Apps gilt.
 ```bash
 # macOS: das Binary im Bundle direkt starten (ueber `open` fehlt stdout).
 # Das Terminal braucht die Kamera-Freigabe.
-apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper.app/Contents/MacOS/BroadifyMeetingHelper \
+"apps/bridge/native/meeting-helper/Broadify Bridge Meeting Helper.app/Contents/MacOS/BroadifyMeetingHelper" \
   --camera-lab --event-log ~/broadify-messungen/kamera-labor-mac.jsonl
 # Windows
 meeting-helper.exe --camera-lab --event-log %USERPROFILE%\broadify-messungen\kamera-labor-win.jsonl
@@ -211,7 +186,7 @@ Labor auf den Test-Kameras, ohne Formatwechsel, zweiten Leser und Benachrichtigu
 dann kein Geraet:
 
 ```bash
-printf '\nn\n\n' | apps/bridge/native/meeting-helper/build/BroadifyMeetingHelper.app/Contents/MacOS/BroadifyMeetingHelper \
+printf '\nn\n\n' | "apps/bridge/native/meeting-helper/Broadify Bridge Meeting Helper.app/Contents/MacOS/BroadifyMeetingHelper" \
   --camera-lab --synthetic-cameras
 ```
 
@@ -285,15 +260,11 @@ Output. Gate fuer den Default-Flip:
 - `mask_width x mask_height` = 1920x1080 auf macOS und 960x540 auf Windows
 - Windows: keine Tier-Wechsel-Events waehrend des Messfensters
 
-Der macOS-VCam-Reader verwendet denselben Standardnamen:
-`broadify-meeting-framebus`. Wenn `BRIDGE_MEETING_FRAMEBUS_NAME` gesetzt wird,
-muss die Camera Extension entsprechend gebaut bzw. angepasst werden.
-
 FrameBus-Namen werden plattformspezifisch normalisiert. macOS/Linux verwenden
 POSIX Shared Memory mit fuehrendem `/`. Windows verwendet native File Mappings
 im `Local\` Namespace und entfernt `/` sowie `\` aus dem Segmentnamen. Der
 native Meeting Helper nutzt dieselbe Normalisierung wie das FrameBus N-API
-Addon, damit Renderer-, Meeting- und VCam-Pfade dieselben Segmente oeffnen.
+Addon, damit Renderer- und Meeting-Pfad dieselben Segmente oeffnen.
 
 ## Kamera-Freigabe macOS
 
@@ -313,63 +284,62 @@ Freigabe den stabilen Fehlercode `camera_permission_denied`.
 
 ## Bildschirmfreigabe
 
-Die Bildschirmfreigabe laeuft ueber die Helper-RPCs `screen.list`,
-`screen.start`, `screen.stop` und `screen.pick`. Die Bridge reicht sie als
-`meeting_screen_list`, `meeting_screen_start`, `meeting_screen_stop` und
-`meeting_screen_pick` weiter. Der Status liegt unter
-`engine.screen_capture`; die aktive Programmebene meldet
-`engine.program.media_layer.source: "screen"`.
+Architektur, Relay-Commands, Status und Fehlercodes stehen in
+`docs/bridge/features/meeting-screen-sharing.md`. Hier stehen nur die Angaben
+fuer den Test am Helper.
 
-macOS 14+ nutzt den ScreenCaptureKit-Systempicker (Backend in PR2/PR3). Dieser
-Picker-Pfad benoetigt keinen klassischen Screen-Recording-TCC-Dialog. macOS 13
-meldet `unsupported_os` ueber `screen_capture.capabilities.unsupported_reason`;
-der alte TCC-Capture-Pfad ist bewusst nicht Teil dieses PRs.
+| Plattform | Weg | Voraussetzung |
+| --- | --- | --- |
+| macOS | System-Picker von ScreenCaptureKit (`SCContentSharingPicker`, `screen.pick`); keine Enumeration | macOS 14 oder neuer, keine Screen-Recording-Freigabe. macOS 13 meldet `unsupported_os` in `screen_capture.capabilities.unsupported_reason` |
+| Windows | Windows Graphics Capture, Quelle aus `screen.list`, Start mit `screen.start` | Windows 10 1903 (Build 18362); `include_cursor` wirkt nur, wenn Windows die Eigenschaft `IsCursorCaptureEnabled` meldet (ab 2004). Kein Permission-Prompt; der gelbe Systemrahmen ist Windows-Verhalten |
 
-Windows nutzt Windows Graphics Capture (Backend in PR2/PR3) und erwartet
-Windows 10 1903 oder neuer. `include_cursor` ist ab Windows 10 2004
-plattformseitig verfuegbar.
-
-Manueller Smoke-Test gegen den Control-Socket:
+Manueller Smoke-Test ueber den Control-Kanal:
 
 ```json
-{"id":"req-1","method":"screen.list","params":{}}
-{"id":"req-2","method":"screen.pick","params":{"include_cursor":true}}
+{"id":"list","method":"screen.list","params":{}}
+{"id":"pick","method":"screen.pick","params":{"include_cursor":true}}
+{"id":"start","method":"screen.start","params":{"source_id":"monitor:0x...","include_cursor":true}}
+{"id":"media","method":"program.update","section":"media_layer","values":{"enabled":true,"source":"screen","mode":"fullscreen"}}
 ```
 
-Danach die MJPEG-Preview oeffnen und `meeting_get_state` pruefen:
-`engine.screen_capture.running` muss nach Auswahl `true` werden und
+`screen.pick` gilt fuer macOS, `screen.start` mit `source_id` fuer Windows.
+Danach die MJPEG-Preview (`/preview.mjpg`) oder die VCam-Ausgabe pruefen:
+`engine.screen_capture.running` muss `true` sein und
 `engine.program.media_layer.source` muss `screen` melden.
 
-## Bildschirmfreigabe macOS
+Events des Helpers:
 
-Die Bildschirmfreigabe nutzt auf macOS 14+ den System-Picker von
-ScreenCaptureKit (`SCContentSharingPicker`). Dieser Picker braucht keine
-Screen-Recording-Freigabe in System Settings und soll deshalb keinen TCC-Dialog
-fuer Bildschirmaufnahme ausloesen. Auf macOS 13 meldet der Helper
-`unsupported_os`; Enumeration ist in dieser Stufe nicht aktiv.
-
-Manueller Test ueber den Control-Socket:
-
-1. `screen.pick` senden und im System-Picker Display, Fenster oder App waehlen.
-2. `program.update` fuer `media_layer` senden:
-
-   ```json
-   {"section":"media_layer","values":{"enabled":true,"source":"screen","mode":"fullscreen"}}
-   ```
-
-3. MJPEG-Preview oeffnen und pruefen, dass die Freigabe im Program-Bild
-   sichtbar ist.
-
-Relevante Events:
-
-- `screen_capture_picker` mit `event: "presented"`, `"cancelled"` oder
-  `"failed"`.
+- `screen_capture_picker` (macOS) mit `event: "presented"`, `"cancelled"` oder
+  `"failed"`, bei Fehlern mit `code`.
 - `screen_capture_started` mit `kind`, `width`, `height` und `fps`.
-- `screen_capture_source_changed`, wenn der Nutzer die Auswahl ueber den
-  Picker-Menueleistenpfad aendert.
-- `screen_capture_stopped` mit `reason: "user_stop"`, `"stream_stopped"` oder
-  `"item_closed"`.
-- `screen_capture_error` mit stabilem Fehlercode und Diagnose-Message.
+- `screen_capture_source_changed` (macOS) mit `kind`, `width` und `height`, wenn
+  der Nutzer die Auswahl ueber den Picker in der Menueleiste aendert.
+- `screen_capture_stopped` mit `reason: "user_stop"`, `"stream_stopped"` (macOS)
+  oder `"item_closed"` (Windows).
+- `screen_capture_error` mit `code` und `message`: `screen_start_failed` (macOS),
+  `screen_capture_start_failed` und `screen_capture_frame_failed` (Windows).
+- `screen_capture_metrics` (Windows), ungefaehr alle 300 Capture-Frames, mit
+  `map_swizzle_ms`, `content_width`, `content_height` und `mip_level`.
+
+### Spike-Skript fuer Bildschirmfreigabe (macOS + Windows)
+
+`apps/bridge/native/meeting-helper/tools/spike-screen-share.py` startet einen
+Helper-Build, spricht den Control-Kanal direkt an (Unix-Socket bzw. Named Pipe)
+und misst den Screen-Share-Pfad. Es braucht nur Python 3 (keine Pakete).
+
+```bash
+# Nur Kontrakt pruefen (kein UI, keine Aufnahme):
+python3 tools/spike-screen-share.py --list-only --helper <helper-binary> --out ./list1
+# macOS: System-Picker, danach 60 s Messung mit automatischer Bewegung:
+python3 tools/spike-screen-share.py --full --motion --helper "<.app>/Contents/MacOS/BroadifyMeetingHelper" --out ./full1
+# Windows: Quelle aus screen.list waehlen und messen:
+python tools\spike-screen-share.py --full --motion --source monitor:0x10001 --helper .\meeting-helper.exe --out .\full1
+```
+
+Ausgabe: `SUMMARY render_fps/capture_fps/cpu`, `screen_capture_metrics`-Events
+(Windows), `share-fullscreen.jpg` und `share-pip.jpg` aus der MJPEG-Preview.
+Go-Kriterien des Stage-0-Spikes stehen in
+`docs/bridge/features/meeting-screen-sharing.md`.
 
 ## Virtuelle Kamera macOS
 
@@ -466,10 +436,10 @@ Der Helper schreibt Async-Events auf stdout:
 {"type":"ready","framebus":"broadify-meeting-framebus","preview_port":9123}
 {"type":"metrics","fps":30,"keyer":"passthrough","inference_ms":null,"drops":0}
 {"type":"error","code":"model_missing","message":"modnet.onnx not found"}
-{"type":"screen_capture_started","source_id":"display:1"}
+{"type":"screen_capture_started","kind":"display","width":1920,"height":1080,"fps":30}
 {"type":"screen_capture_stopped","reason":"item_closed"}
-{"type":"screen_capture_source_changed","source_id":"display:2"}
-{"type":"screen_capture_picker","event":"opened"}
+{"type":"screen_capture_source_changed","kind":"window","width":1280,"height":720}
+{"type":"screen_capture_picker","event":"presented"}
 {"type":"screen_capture_error","code":"screen_start_failed","message":"Could not start screen sharing."}
 ```
 
@@ -479,19 +449,24 @@ Keyer-Status ueber `keyer.get` ab und protokolliert Backend-Wechsel als
 `[Meeting] Runtime keyer status`. `meeting_get_state` liefert neben dem
 Engine-Status auch den aktuellen `keyer`-Status.
 
-Der erwartete macOS-Lauf mit automatischer WebApp-Konfiguration enthaelt:
+Der erwartete macOS-Lauf mit automatischer WebApp-Konfiguration enthaelt (aus dem
+Code abgeleitet, nicht an einem Geraet aufgenommen):
 
 ```json
 {
   "active_keyer": "coreml_modnet",
   "provider": "coreml",
   "fallback_active": false,
-  "keyer_pipeline_mode": "fused_coreml",
+  "keyer_pipeline_mode": null,
   "compositor": "metal",
-  "model_hash_ok": true,
+  "model_hash_ok": null,
   "mask_age_ms": 0
 }
 ```
+
+`keyer_pipeline_mode` setzt nur der Windows-Zweig (z. B. `fused`, `async_lite`);
+auf macOS bleibt es `null`. `model_hash_ok` ist auf macOS `null`, weil CoreML und
+Apple Vision keinen Hash pruefen.
 
 ### Control-Channel: Ready-Handshake und Robustheit
 
@@ -529,8 +504,9 @@ tragen.
 Liveness (`meeting-helper-manager.ts`): Laeuft der Helper-Prozess, aber der
 2-s-Status-Poll scheitert 5x in Folge mit `helper_not_reachable`, gilt der
 Kanal als verloren: Warn-Log mit PID, Event `helper_control_channel_lost`,
-Prozess wird beendet und ueber den normalen Crash-Restart (max. 3 Versuche)
-neu gestartet. Jeder erfolgreiche Snapshot setzt den Zaehler zurueck.
+Prozess wird beendet und ueber den normalen Crash-Restart neu gestartet: drei
+schnelle Versuche mit Backoff, danach alle 60 s weiter, bis der Helper laeuft
+oder die Engine gestoppt wird. Jeder erfolgreiche Snapshot setzt den Zaehler zurueck.
 
 Fehlercodes des Control-Kanals:
 
@@ -538,7 +514,7 @@ Fehlercodes des Control-Kanals:
 | --- | --- | --- |
 | `helper_not_reachable` | Socket/Pipe konnte nicht verbunden werden (Systemcode in der Message, z. B. `ENOENT`). Einzelner RPC, evtl. nach Retries. | Bei Haeufung Helper-Event-Log pruefen (`control_pipe_retry`, `control_pipe_failed`); Engine neu starten. |
 | `helper_control_channel_lost` | 5 Polls in Folge `helper_not_reachable` bei lebendem Prozess; Bridge startet den Helper automatisch neu. | Tail des Helper-Event-Logs im Bridge-Log lesen; `helper_restart_exhausted` meldet, dass die drei schnellen Neustarts nicht geholfen haben; die Bridge versucht es danach jede Minute weiter, bis der Helper laeuft oder die Engine gestoppt wird. Bleibt er aus: Windows-Ereignisanzeige/AV-Software auf Pipe-Blocker pruefen. |
-| `helper_ping_failed` | `ready` kam, aber 15 Pings (100 ms) blieben ohne `pong`; letzter Ping-Fehler steht im Debug-Log. | Debug-Log lesen (`control.ping failed ... last error`). |
+| `helper_ping_failed` | `ready` kam, aber die Pings (Abstand 100 ms; 15 bei direktem Start, 80 beim macOS-Start ueber LaunchServices) blieben ohne `pong`; letzter Ping-Fehler steht im Debug-Log. | Debug-Log lesen (`control.ping failed ... last error`). |
 | `control_pipe_failed` / `control_socket_failed` / `control_bind_failed` | Helper konnte den Kanal nicht anlegen; kein `ready`. | `win32_error` bzw. errno auswerten; Bridge-Start laeuft in den 20-s-Timeout. |
 
 ### Status-Poll und Publish-Kadenz
@@ -553,24 +529,12 @@ und publiziert das Ergebnis als `bridge_event` `meeting_status`
 - **In-flight-Guard:** Laeuft der vorherige Poll noch (langsamer RPC), wird
   der Tick uebersprungen statt gestapelt; ein Debug-Log alle
   `STATUS_POLL_SKIP_LOG_EVERY` (10) Skips.
-- **Dedupe ueber stabile Projektion:** Verglichen wird der Snapshot ohne
-  Per-Frame-Zaehler (`rendered_frames`, `reused_frames`,
-  `published_preview_frames`, `written_framebus_frames`, `inference_ms`,
-  `elapsed_seconds`, `video_frames`, `updated_at`, `captured_frames`,
-  `program_dirty`,
-  `graphics_dirty`) und ohne `keyer.status.metrics`.
+- **Dedupe ueber stabile Projektion:** Reine Zaehler-Aenderungen werden auf 6 s
+  gedrosselt, alles andere geht sofort hinaus. Liste der fluechtigen Felder,
+  Forced-Reasons und Takte: Abschnitt "Publish-Kadenz" im
+  [Meeting Status Contract](../features/meeting-status-contract.md).
   `published_preview_frames` steigt nur fuer MJPEG/TCP-Preview-Consumer; bei
   reinen SHM-VCam-Readern stoppt der Zaehler.
-  Publiziert wird sofort bei `force` (Lifecycle, Recording-Wechsel), immer
-  solange `recording.active` (Timer in der WebApp), bei jeder Aenderung der
-  Projektion (Kamera, Provider, Fallback, Fehler, VCam), und sonst
-  mindestens alle `STATUS_METRICS_PUBLISH_INTERVAL_MS` (6000 ms), damit
-  Performance-Panels weiterlaufen. Es werden also nie Updates stillgelegt,
-  nur reine Zaehler-Aenderungen gedrosselt.
-- **Push-on-Write:** Schreibende Meeting-Kommandos rufen nach erfolgreicher
-  Mutation `requestStatusPublish(reason)` auf. Die Bridge sammelt diese
-  Forced-Reasons fuer `STATUS_PUBLISH_COALESCE_MS` (120 ms), verbindet sie mit
-  `+` und serialisiert die resultierenden Publishes.
 
 ### Company-Background-Fetch (`meeting_background_image_fetch`)
 
@@ -634,7 +598,9 @@ Override fuer Sonderfaelle.
 
 Windows nutzt `manifest.json` und `modnet.onnx`. macOS nutzt
 `coreml-manifest.json` und `MODNet.mlpackage`. Beide Artefakte werden vor einem
-Release per SHA-256 verifiziert.
+Release per SHA-256 verifiziert. Zur Laufzeit prueft nur Windows den Hash des
+Modells; der macOS-Helper prueft das CoreML-Paket nicht, die Bridge nur, ob es da
+ist.
 
 Hash-Helfer:
 
@@ -660,7 +626,7 @@ CoreML-Modell vorbereiten:
 MODNET_COREML_MODEL_SOURCE=/path/to/model-parent npm run prepare:modnet-coreml-model
 ```
 
-Temporärer Build ohne MODNet, nur für Compiler-/Bridge-Arbeit:
+Build ohne ONNX Runtime (unter macOS der Standard, unter Windows nur für Compiler-/Bridge-Arbeit, dort dann ohne MODNet-Keyer):
 
 ```bash
 MEETING_HELPER_ENABLE_MODNET=0 npm run build:meeting-helper
@@ -675,24 +641,29 @@ npm run test:meeting-helper-keyer
 ```
 
 `test:meeting-helper-native` baut das Helper-Build-Verzeichnis und fuehrt die
-ctest-Suite aus (stdlib-only, keine ONNX-/Metal-/MediaFoundation-Abhaengigkeit):
-`guided_mask_refine_test`, `framebus_reader_log_gate_test`,
-`keyer_governor_test`, `keyer_cadence_test`. Abschaltbar ueber
-`MEETING_HELPER_BUILD_TESTS=0` (Default an, analog zu
+ctest-Suite aus. Welche Tests dazugehoeren, steht in
+`apps/bridge/native/meeting-helper/CMakeLists.txt` (Liste `helper_test` und die
+`add_test`-Eintraege danach). Die meisten brauchen nur die Standardbibliothek,
+einige Compositor- und Recorder-Tests auf macOS auch Metal bzw. AVFoundation.
+Abschaltbar ueber `MEETING_HELPER_BUILD_TESTS=0` (Default an, analog zu
 `MEETING_HELPER_ENABLE_MODNET`).
 
 `test:meeting-helper-keyer` ruft den Helper mit `--keyer-self-test` auf:
 20 getimte MODNet-Inferenzen pro Input-Groesse (512/320/256) auf einem
 deterministischen synthetischen Frame, eine JSON-Zeile pro Groesse
 (`mean_ms`, `p95_ms`, `probe_inference_ms`) plus `keyer_self_test_summary`.
-Exit 0 nur, wenn das Modell geladen und Masken erzeugt wurden; ein Build ohne
-ONNX Runtime meldet `{"ok":false,"reason":"onnxruntime_disabled"}` und Exit 1.
-Direktaufruf:
+Exit 0 nur, wenn das Modell geladen und Masken erzeugt wurden. Der Test misst das
+ONNX-Backend und ist deshalb ein Windows-Test: Der macOS-Standardbuild hat keine
+ONNX Runtime, meldet `{"ok":false,"reason":"onnxruntime_disabled"}` und endet mit
+Exit 1. Direktaufruf:
 
-```bash
-"apps/bridge/native/meeting-helper/Broadify Bridge Meeting Helper.app/Contents/MacOS/BroadifyMeetingHelper" \
-  --keyer-self-test --models-dir apps/bridge/native/meeting-helper/models
+```powershell
+apps\bridge\native\meeting-helper\meeting-helper.exe --keyer-self-test --models-dir apps\bridge\native\meeting-helper\models
 ```
+
+`npm run test:meeting-helper-keyer` setzt unter Windows
+`BROADIFY_MEETING_KEYER_SELF_TEST_PROVIDER=cpu` (CI-Timings ohne GPU);
+`npm run test:meeting-helper-keyer-hardware` laesst die Variable weg.
 
 `--probe-recording` gibt die Hardware-Video-Encoder des Rechners als eine
 JSON-Zeile aus (`recording_probe`, siehe
@@ -704,14 +675,3 @@ capabilities") und beendet sich; weder Engine noch Geraete werden gestartet,
 "apps/bridge/native/meeting-helper/Broadify Bridge Meeting Helper.app/Contents/MacOS/BroadifyMeetingHelper" \
   --probe-recording
 ```
-
-`BROADIFY_MEETING_KEYER_SELF_TEST_PROVIDER=cpu` erzwingt dabei den reinen
-CPU-Provider (CI-Timings ohne GPU); die `-hardware`-Varianten lassen die
-Variable weg.
-
-## Nicht Mehr Vorhanden
-
-- kein `apps/meeting-engine`
-- kein FastAPI/Uvicorn
-- kein Python venv im Release-Paket
-- keine Demo-, Canon-, Wake-on-LAN- oder Session-Prototyp-Endpunkte

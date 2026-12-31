@@ -6,7 +6,7 @@ Silicon, mindestens 16 GB) bleibt, am Gerät nicht gemessen; der Gerätetest in 
 Abnahmetest. Abweichungen vom Entwurf: Abschnitt 11; Review-Befunde vom 2026-11-24 und was daraus wurde: Abschnitt 12.
 Entscheidungen: ADR-0010, Nachtrag „4K nur ohne Keying, macOS".
 Basis: der Stapel Fähigkeiten → Codecs → 50/60 fps → Aufnahme-Upload (ADR-0010, ADR-0011). Gegenstück in der Web-App:
-`docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
+`webapp:docs/meeting/recording-format.md`, Abschnitt „4K (macOS, nur ohne Keying)".
 Nachtrag 2026-12: Conference ist aus der Bridge entfernt (`feature/remove-conference-service`). Was dieser Entwurf über
 Conference sagt (Ziele, Abschnitt 2, Abschnitt 12), ist Geschichte; die Bridge-Prüfung `conference_display_start`
 gibt es nicht mehr.

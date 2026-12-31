@@ -46,6 +46,8 @@ In `electron-builder.json` unter `win` muss NSIS plus MSI aktiv sein. NSIS bleib
 
 `additionalLightArgs: ["-sval"]` ist bewusst gesetzt: Auf GitHub Hosted Runnern mit `windows-2022` kann WiX `light.exe` bei ICE01-ICE105 an der Windows-Installer/Scripting-Umgebung des Runners scheitern (`LGHT0217`, "Windows Installer Service could not be accessed"). Die MSI-ICE-Validation wird deshalb im CI-Linking unterdrückt und durch konkrete Pipeline-Prüfungen ersetzt.
 
+Virtuelle Kamera: Nur der NSIS-Installer registriert `broadify-vcam.dll` (`regsvr32` in `build/windows-installer.nsh`). Die MSI führt die NSIS-Makros nicht aus und registriert nichts; Folgen und Self-Heal stehen in `docs/bridge/features/virtual-camera-windows.md`.
+
 ## 3. CI/Build-Umgebung (Secrets)
 
 Als GitHub-Secrets setzen und im Windows-Build-Job (`.github/workflows/release.yml`) als Env bereitstellen:

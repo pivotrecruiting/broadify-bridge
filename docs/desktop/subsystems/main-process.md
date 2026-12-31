@@ -115,7 +115,7 @@ Alle Zeitbudgets fuer das Herunterfahren liegen in einem Modul; Invariante **Bri
 - `--renderer-entry` wird gegen Allowlist (Root + Basename, symlink-aufgeloest) geprueft; fremde Skripte koennen nicht in den signierten Main-Prozess geladen werden.
 - IPC Sender Frames werden via `validateEventFrame` verifiziert.
 - Bridge‑API wird lokal via HTTP angesprochen.
-- BrowserWindow setzt Preload explizit; Security-defaults bleiben aktiv, da Flags nicht gelockert werden.
+- BrowserWindow setzt Preload, `contextIsolation: true` und `nodeIntegration: false` explizit (`main.ts`); `sandbox` ist nicht gesetzt.
 - Pairing‑Code wird nicht über CLI‑Args, sondern via Env‑Vars an die Bridge übergeben.
 - Relay wird beim Bridge‑Start (GUI) aktiviert und beim Stop deaktiviert.
 - Bridge-Start wird im Main Process durch Terms-Akzeptanz + Bridge-Name gate-kept.

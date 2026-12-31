@@ -56,7 +56,7 @@ After the rewrite, the build re-signs both the dylib and helper binary. Local bu
 
 ## Usage
 
-The helper is started by the Display Output Adapter when FrameBus and Native Helper are enabled. Manual invocation for testing:
+The Display Output Adapter starts the helper for every display output; there is no switch to turn it off. Manual invocation for testing:
 
 ```bash
 # With env (Bridge sets these when spawning)

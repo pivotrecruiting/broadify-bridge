@@ -7,7 +7,7 @@ Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a0
 - **Output format not supported**: Format passt nicht zu Display‑Modes
 - **DeckLink helper not executable**: Helper‑Binary fehlt oder keine Exec‑Rechte
 - **output_device_not_found / Display output `<id>` is not connected**: Persistierte `video_hdmi`-Config, deren Ziel-Port nicht im Device-Cache ist (Display abgezogen oder noch nicht erkannt) → kein DeckLink-Fallback mehr; Config bleibt gespeichert, Output-Supervisor wartet mit Backoff auf den Device-Change → Display anschließen oder Output neu konfigurieren; Details `docs/bridge/features/mode-activation.md`
-- **Native display helper could not start (STATUS_DLL_NOT_FOUND)** / `diagnostics.display.state = missing_runtime` (Windows, Exit-Code 3221225781 = 0xC0000135, auch 0xC0000139 / 0xC0000142): `display-helper.exe` stirbt vor `main()`, weil die Microsoft-Visual-C++-Runtime fehlt → `vc_redist.x64` installieren oder Bridge neu installieren, dann Bridge neu starten; HDMI-Ausgänge fehlen bis dahin in `/outputs`; Log-Event `windows_display_helper_failed`; Details `docs/bridge/analysis/windows-display-helper-loader-diagnostics.md`
+- **Native display helper could not start (STATUS_DLL_NOT_FOUND)** / `diagnostics.display.state = missing_runtime` (Windows, Exit-Code 3221225781 = 0xC0000135, auch 0xC0000139 / 0xC0000142): `display-helper.exe` stirbt vor `main()`, weil die Microsoft-Visual-C++-Runtime fehlt → `vc_redist.x64` installieren oder Bridge neu installieren, dann Bridge neu starten; HDMI-Ausgänge fehlen bis dahin in `/outputs`; Log-Event `windows_display_helper_failed`; Details `docs/bridge/support/windows-display-helper-loader-diagnostics.md`
 - **Native display helper exited with code N** / `diagnostics.display.state = helper_failed`: Display-Helper lief, aber Erkennung schlug fehl (Exit ≠ 0, Timeout 2 s, ungültige Antwort) → `stderr_excerpt` im Log-Event `windows_display_helper_failed` prüfen
 - **Native Windows display helper spawn failed (code=ENOENT)** / `diagnostics.display.state = helper_missing`: `display-helper.exe` fehlt in `resources/native/display-helper` → Installation unvollständig, Bridge neu installieren
 - **Port not available**: Port belegt oder nicht verfügbar
@@ -18,6 +18,7 @@ Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a0
 - **Erstversuch (Freigabe fehlt)**: Haken setzen, App neu starten (Cmd+Q)
 - **RC vs. Release**: `com.broadify.bridge.rc` und `com.broadify.bridge` sind getrennte Apps — jeweils eigene Local-Network-Freigabe nötig
 - **Abgrenzung**: ATEM Software Control am Mac ok, Broadify timeout → Permission für Broadify; beides timeout → Netzwerk (Subnetz, VLAN, VPN, Firewall)
+- **Runbook**: `docs/bridge/support/macos-local-network-runbook.md`
 
 ### ATEM USB
 - **atem_software_not_installed**, **device_busy**: Codes des ATEM-USB-Helpers; beschrieben in `apps/bridge/native/atem-usb-helper/README.md`
@@ -38,6 +39,7 @@ Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a0
 
 ## Relay
 - **command_result success=false**: Fehler im CommandRouter oder Validation; neben `error` trägt die Nachricht optional ein maschinenlesbares `code` (z. B. `request_id_conflict`, `resource_busy`)
+- **`timeoutClass`**: Bei Timeouts antwortet das Relay mit HTTP 200, `success: false`, `code` und der `timeoutClass` des Commands (Relay `src/index.ts`); die Bridge schreibt dieselbe Klasse in ihre `command_sla_exceeded`-Logs
 - **WebSocket error: self signed certificate in certificate chain (code: SELF_SIGNED_CERT_IN_CHAIN)** (auch `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, `DEPTH_ZERO_SELF_SIGNED_CERT`): Firmen-Firewall/Proxy signiert die Relay-Verbindung mit eigener Root-CA (TLS-Inspection) → Root-CA muss im OS-Zertifikatspeicher liegen (Bridge lädt ihn mit `NODE_USE_SYSTEM_CA=1`), alternativ `NODE_EXTRA_CA_CERTS` oder Relay-Host von der Inspection ausnehmen; Runbook `docs/bridge/support/relay-tls-trust-runbook.md`
 - **WebSocket error … (code: CERT_HAS_EXPIRED / CERT_NOT_YET_VALID / ERR_TLS_CERT_ALTNAME_INVALID)**: Zertifikat ungültig → Systemuhr und Proxy-Konfiguration prüfen
 - **Disconnected from relay server (code: 1006)** direkt nach `WebSocket error`: Folge des Handshake-Fehlers, Ursache steht in der Fehlerzeile davor

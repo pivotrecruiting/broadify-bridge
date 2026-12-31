@@ -53,7 +53,7 @@ Danach:
 
 ## x64 Build
 
-Der Release-Workflow liest `DECKLINK_HELPER_URL_X64` ein, und `dist:mac:x64` ruft `download:decklink-helper` und `check:decklink-helper` auf. Build auf einem x86_64 Mac wiederholen:
+Nur fuer lokale Builds mit `dist:mac:x64` (ruft `download:decklink-helper` und `check:decklink-helper` auf). Der Release-Workflow reicht `DECKLINK_HELPER_URL_X64` zwar durch, baut auf macOS aber nur arm64. Build auf einem x86_64 Mac wiederholen:
 
 - Binary Name: `decklink-helper-x64`
 - Secrets:

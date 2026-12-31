@@ -721,7 +721,7 @@ Kamera-Labor `--camera-lab`).
 
 ## Grenzen
 
-- Der warme Wechsel und die parallele Session-Startzeit wurden in diesem Stand nicht am
+- Der warme Wechsel und die parallele Session-Startzeit wurden (Stand 2026-12-09) nicht am
   Geraet gemessen (kein Helper-Start in der Entwicklungsumgebung); Pruefung am MacBook
   mit interner und externer USB-Kamera steht aus.
 - Kameras nach Geraet (Paket 3b) wurden nicht am Geraet gesehen. Offen ist dort vor allem,
@@ -745,8 +745,8 @@ Kamera-Labor `--camera-lab`).
   ab, `camera.start` und `camera.select` nur einen Versuch derselben Kamera. Ein Versuch
   dauert bis zu 20 s (`startRunning`) plus bis zu 15 s auf das erste Bild. So lange steht
   der Steuerkanal (auch `state.get`), wenn der Befehl im Steuer-Thread laeuft: ein Befehl
-  ohne `open_async` (aeltere Bridge), Keying an, eine Drehung. Als Auftrag (Paket 3d, die
-  Bridge dieses Stands) wartet nur der Auftrag; die Zeitlimits unten gelten fuer ihn
+  ohne `open_async` (aeltere Bridge), Keying an, eine Drehung. Als Auftrag (Paket 3d, Bridge
+  seit 2026-12-14) wartet nur der Auftrag; die Zeitlimits unten gelten fuer ihn
   weiter. Mit der laengeren Wartezeit des Reopens (vorher 4 s)
   warten diese Befehle bis zu etwa 11 s laenger als vorher. Ein `camera.start` derselben
   Kamera, das einen Versuch abwartet, der nie ein Bild bekommt, und danach selbst 4 s auf
@@ -757,10 +757,13 @@ Kamera-Labor `--camera-lab`).
   wird, und `keyer.configure` (15 s, schneller Relay-Befehl mit 12 s), wenn es eine
   4K-Kamera fuer das Keying neu planen muss. Der Steuerserver beantwortet einen Befehl nach
   dem anderen; die Status-Abfragen (`state.get`, 5 s) laufen in dieser Zeit ab, und die
-  Bridge zaehlt sie zu den Fehlern, nach denen sie den Helper neu startet (5 in Folge, also
-  erst nach etwa 33 s Stillstand). Abhilfe braeuchte ein Neuplanen, das eine anlaufende
-  Reopen-Session uebernimmt statt auf sie zu warten; nicht Teil dieses Stands. Die Versuche
-  anderer Kameras halten `camera.start` und `camera.select` nicht auf.
+  Bridge zaehlt sie zu den Fehlern, nach denen sie den Helper neu startet (5 in Folge). Je
+  Status-Abfrage zaehlt nur ein Fehler, und ihre Anfragen laufen nacheinander (macOS vier,
+  Windows fuenf, je 5 s Timeout): zwischen zwei gezaehlten Fehlern liegen rund 20 s unter
+  macOS und 25 s unter Windows, der Neustart kommt also erst nach rund 85 s bzw. 105 s
+  Stillstand (aus den Zeitlimits gerechnet, nicht am Geraet gemessen). Abhilfe braeuchte ein
+  Neuplanen, das eine anlaufende Reopen-Session uebernimmt statt auf sie zu warten; das gibt
+  es (Stand 2026-12-11) nicht. Die Versuche anderer Kameras halten `camera.start` und `camera.select` nicht auf.
 - Ein Worker schliesst alle Reopen-Versuche ab. Hat die Session eines Versuchs ihr erstes
   Bild, wird sie erst uebernommen, wenn der Worker wieder frei ist: oeffnet und startet er
   gerade eine andere Kamera (`startRunning`, bis zu 20 s), wartet sie so lange, und solange
@@ -780,17 +783,17 @@ Kamera-Labor `--camera-lab`).
   wird sie nach ihrer Schonfrist mit Backoff neu geoeffnet, ohne Ende, bis ein Kamerasatz
   ohne sie oder `camera.stop` kommt; jeder Versuch belegt das Geraet bis zu 15 s, setzt das
   Format erneut und setzt den bleibenden Kamerafehler, waehrend die Programmkamera laeuft.
-  Vor diesem Stand schloss der Wechsel eine solche Kamera nach 4 s. Sie beim Aufgeben zu
+  Vor dem 2026-12-11 schloss der Wechsel eine solche Kamera nach 4 s. Sie beim Aufgeben zu
   schliessen braeuchte ein `stopRunning` ausserhalb von Programmschleife und Bild-Handler
-  (es blockiert); nicht Teil dieses Stands.
+  (es blockiert); das gibt es (Stand 2026-12-11) nicht.
 - Laesst sich bei `CloseAndOpen` einer Standby-Kamera (andere Groesse, oder sie steht nach
   ihrer Schonfrist) das Geraet nicht wieder oeffnen, fehlt sie danach im Satz, wie vor
-  diesem Stand.
+  dem 2026-12-11.
 - Jedes Oeffnen unter macOS startet den Bildstrom mehr als einmal: `startRunning` setzt das
   Geraet auf seinen Standard, danach setzt `verifyAppliedCaptureFormat` das gewaehlte Format
   erneut (`reapplied: true` in `camera_format_selected`). Bei einer langsam anlaufenden
   Kamera kostet jeder dieser Neustarts Sekunden. Das zu aendern betrifft den Oeffnungspfad
-  und braucht einen Geraetetest; es ist nicht Teil dieses Stands.
+  und braucht einen Geraetetest; es ist (Stand 2026-12-11) nicht umgesetzt.
 - Ein abgezogenes Geraet behaelt seinen Auftrag auch, wenn ein Kamerasatz es nicht mehr
   anfordert: steckt man es wieder ein, kommt es als Standby-Kamera zurueck (wie vor
-  diesem Stand).
+  dem 2026-12-10).

@@ -46,9 +46,10 @@ Voraussetzungen, Installation, `.env` und `npm run dev` stehen im Root-`README.m
 - Virtuelle Kamera (Windows): `docs/bridge/features/virtual-camera-windows.md`
 - Session-Event-Log für die Post-Production (standardmäßig aus): `docs/bridge/features/session-event-log.md`
 - Live-PGM-Vorschau (Studio, Meeting-Programm): `docs/bridge/features/pgm-live-preview.md`
-- Live-PGM-Vorschau unter Windows (Vorbereitung, Runbook für den Gerätetest): `docs/bridge/features/pgm-live-preview-windows.md`
+- Live-PGM-Vorschau unter Windows (in RC-Builds an, in stabilen Builds aus; Runbook für den Gerätetest): `docs/bridge/features/pgm-live-preview-windows.md`
 
 ## Support
+- macOS: Freigabe "Lokales Netzwerk" (ATEM nicht erreichbar): `docs/bridge/support/macos-local-network-runbook.md`
 - Relay hinter TLS-Inspection (Firmennetz): `docs/bridge/support/relay-tls-trust-runbook.md`
 - Bildqualität in Teams und Zoom: `docs/bridge/support/meeting-apps-teams-zoom.md`
 - Virtuelle Kamera: `docs/bridge/support/vcam-runbook.md`

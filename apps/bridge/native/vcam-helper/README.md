@@ -115,7 +115,7 @@ Deaktivieren: App → "Deactivate extension" oder
    Die Bridge oeffnet `BroadifyVCam.app`; die App fordert die Aktivierung beim
    Start automatisch an. Ein FrameBus-Output ist dafür nicht nötig: Die
    virtuelle Kamera liest den Raw-Frame-Stream.
-3. Kamera in einer Meeting-App auswählen — das komponierte Programmbild erscheint.
+3. Kamera in einer Meeting-App auswählen: das komponierte Programmbild erscheint.
    Ohne laufende Engine zeigt die Kamera das "No Signal"-Muster.
 
 Wenn nur das graue "No Signal"-Muster erscheint, zuerst den Raw-Stream und die

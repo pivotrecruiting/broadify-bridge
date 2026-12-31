@@ -90,9 +90,10 @@ Run **Test Release Build** (Windows matrix job) or re-run a failed release build
   matte shoulder MAD +1.6 %), dark objects behind the person keyed 0.86x, framed
   person picture on the wall keyed 0.71x, benchmark 512 clean 5.7 / webcam 8.8
   (ft-v5d CoreML 6.3 / 9.2). Windows: ONNX export matches the checkpoint within float
-  noise (benchmark 5.8 / 8.8); manifest.json sha256 updated here. PENDING before the
-  next RC: attach modnet-ft-v7d.onnx to a broadify-bridge release and repoint
-  MODNET_MODEL_URL, otherwise the Windows release job stops at the sha256 check.
+  noise (benchmark 5.8 / 8.8); manifest.json sha256 updated here. The asset
+  `modnet-ft-v7d.onnx` has been attached to the bridge release `v0.27.3-rc.5`
+  since 2026-10-11 and its SHA-256 matches `manifest.json`. `MODNET_MODEL_URL`
+  must point to it, otherwise the Windows release job stops at the sha256 check.
 - **2026-10-05 — fine-tune ft-v6f** (v0.27.3-rc.5): ft-v5d + own chroma-keyed
   greenscreen labels (25 %), SOC adaptation on own webcam frames, framed picture
   distractors. Superseded by ft-v7d after field feedback (edge flicker, see above).

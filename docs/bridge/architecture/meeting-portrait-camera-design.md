@@ -3,8 +3,8 @@
 Status: Entwurf vom 2026-11-26, Bridge-Seite am selben Tag umgesetzt (Abschnitt 13), nichts am Gerät gemessen. Branch
 `feature/meeting-recording-4k` (baut auf dem 4K-Stand auf: Kameraliste `uhd_fps`, Host-Tor, Vorschau 2:1).
 Entscheidungen: ADR-0010, Nachtrag „Grafik-Formatwächter, Hochformat aus 4K, Kameradrehung" (2026-11-26).
-Gegenstücke in der Web-App: `docs/meeting/graphics-format-sync.md` (Branch `fix-meeting-graphics-format-sync`, eigener
-Web-Deploy) und `docs/meeting/portrait-camera-quality.md` (Branch `feature/meeting-recording-4k`).
+Gegenstücke in der Web-App: `webapp:docs/meeting/graphics-format-sync.md` (Branch `fix-meeting-graphics-format-sync`, eigener
+Web-Deploy) und `webapp:docs/meeting/portrait-camera-quality.md` (Branch `feature/meeting-recording-4k`).
 
 ## 1. Anlass und Vorgaben
 
@@ -42,7 +42,7 @@ dazu ein Status, der sagt, wie stark vergrößert wird und warum (6).
 | c) Formatwächter | Bridge | alles, was a) und b) durchlässt (Wechsel in den letzten Sekunden, Stream-Deck-Ausführung in einem alten Tab) | ja |
 | d) `meeting_graphics_configure_outputs` folgt der laufenden Engine | Bridge | ein veralteter Client stellt die Ebenen auf eine falsche Größe gleicher Ausrichtung (1080p auf einem 4K-Programm) | ja |
 
-a) und b) sind in `docs/meeting/graphics-format-sync.md` beschrieben (Konstanten, Dateien, Tests). Kurz: Die Web-App
+a) und b) sind in `webapp:docs/meeting/graphics-format-sync.md` beschrieben (Konstanten, Dateien, Tests). Kurz: Die Web-App
 baut `manifest.render`, Layout und `canvas` aus dem Format, das der Store **beim Senden** für die laufende Engine hat,
 und liest den Zustand vorher neu (`meeting_get_state`), wenn seit 12 s (2 × `STATUS_METRICS_PUBLISH_INTERVAL_MS`)
 kein `meeting_status` über den Socket kam. Bleibt der Socket 12 s stumm, liest sie neu; nach 24 s baut sie ihn neu

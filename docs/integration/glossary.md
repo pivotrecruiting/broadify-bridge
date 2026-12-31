@@ -15,6 +15,8 @@ Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a0
 - **Engine**: Angebundener Bildmischer (`atem`, `vmix`, `tricaster`, `rodecaster`)
 - **Transport**: Verbindungsweg zur Engine (`network` oder `usb`)
 - **Relay**: Cloud‑Dienst, der signierte Commands der Web‑App an die Bridge zustellt
+- **Pairing**: Kopplung einer Bridge mit einer Organisation der Web‑App über einen kurzlebigen Pairing‑Code; die Bridge prüft ihn im Command `bridge_pair_validate`
+- **Enrollment**: Anmeldung der Bridge am Relay nach dem Pairing; die Enrollment‑Daten kommen mit `bridge_pair_validate` (`docs/bridge/features/relay-protocol.md`)
 - **Lane**: Serielle Warteschlange für Side‑Effect‑Commands; je Lane‑Schlüssel eine Queue, verschiedene Lanes laufen unabhängig
 - **`browser_input`**: Output‑Modus ohne Renderer‑Frames; die Bridge liefert eine Seite für einen vMix Browser Input aus
 - **Meeting‑Ebenen**: Grafik‑Ebenen `meeting-back` und `meeting-front` des Meeting‑Programms

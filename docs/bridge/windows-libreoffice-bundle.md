@@ -1,5 +1,9 @@
 # Bundled LibreOffice on Windows (PPTX -> PDF)
 
+Status: 2026-12-31 (verified against code, Bridge v0.27.3-rc.36). The code is in place, the infra steps below are still
+open: the repository has no `PRESENTATION_RUNTIME_*_WIN` secrets and the Windows job of the rc.36 release ran with both
+empty, so Windows builds ship without the bundle.
+
 Meeting content PPTX is converted to PDF on the bridge via LibreOffice
 (`soffice --headless --convert-to pdf`), then rendered to page images with pdfjs.
 LibreOffice was bundled for macOS only, so on Windows PPTX failed with
