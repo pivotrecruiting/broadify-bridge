@@ -1,10 +1,11 @@
 # GDPR Refactoring Tracker (Bridge + Relay + WebApp)
 
-Stand: 25. Februar 2026
-Status: Arbeitsplan / Fortschrittstracking
-Basis: `docs/security/gdpr-implementation-plan.md`
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+Status: Arbeitsliste der offenen Sicherheits- und DSGVO-Arbeiten
 
-Hinweis: Technischer Refaktorisierungs- und Härtungsplan (keine Rechtsberatung).
+Hinweis: Technischer Refaktorisierungs- und Haertungsplan (keine Rechtsberatung). Diese Datei ist die einzige Arbeitsliste fuer offene Punkte; der fruehere Phasenplan (`gdpr-implementation-plan.md`) und die Annahme-Bewertung (`gdpr-compliance-bewertung-annahme.md`) wurden am 2026-12-31 entfernt. Erledigte Workstreams stehen nur noch als Kurzliste in Abschnitt 3.
+
+Repos: `broadify-bridge` (Desktop + Bridge), `broadify-relay`, `broadify-webapp`.
 
 ## 1. Festgelegte Entscheidungen (verbindlich)
 
@@ -17,29 +18,9 @@ Diese Punkte sind fuer den Refactor gesetzt:
 - Security-Massnahmen duerfen keine wahrnehmbare Latenz im Command-Flow verursachen.
 - Read-only Bridge-Endpoints werden geschuetzt, wenn das ohne Funktionsverlust/Performance-Einbruch moeglich ist (Loopback-Betrieb darf unveraendert bleiben).
 
-## 2. Best-Practice Entscheidungen (Aufwand/Reward, latenzneutral)
+## 2. Best-Practice Entscheidung: Audit-Store (Supabase)
 
-### 2.1 Relay Caller Auth (WebApp -> Relay) ohne zusaetzliche Latenz
-
-Empfehlung (bestes Aufwand/Reward-Verhaeltnis, latenzneutral):
-
-- Kurzlebige signierte Client-Assertion (JWT oder kompaktes Ed25519-signiertes JSON) von der WebApp-Server-Route an den Relay.
-- Relay verifiziert die Signatur lokal (offline, ohne zusaetzlichen Netzwerk-Call).
-- Relay verwendet nur Claims aus der verifizierten Assertion fuer `org_id`, `actor_user_id`, `role`, `bridge_id`, `command`.
-- `payload_hash`, `iat/exp`, `jti` (Replay-Schutz) in der Assertion erzwingen.
-
-Warum:
-
-- Kein zusaetzlicher Roundtrip (nur lokale Signaturpruefung im Relay).
-- Deutlich besser als heute, wo `POST /relay/command` den Caller nicht kryptografisch authentisiert.
-- Einfacher einzufuehren als sofortiges mTLS zwischen WebApp und Relay.
-
-Nicht empfohlen fuer Phase 1:
-
-- Per-Request Token-Introspection gegen Supabase im Relay fuer `/relay/command` (mehr Latenz, mehr Abhaengigkeiten).
-- Sofortiges mTLS WebApp <-> Relay (mehr Aufwand bei geringem kurzfristigem Reward).
-
-### 2.2 Audit-Store Best Practice (Supabase)
+Gilt fuer WS-06 (offen).
 
 Empfehlung:
 
@@ -55,41 +36,47 @@ Warum:
 - Kein Einfluss auf die User-Latenz im Command-Flow.
 - Nachvollziehbare Retention/Purge-Strategie in derselben Plattform moeglich.
 
-## 3. Verifizierter Ist-Stand (relevante Gaps)
+## 3. Verifizierter Ist-Stand
 
-### Kritische Gaps
+### Umgesetzt (im Code belegt)
 
-- Relay `POST /relay/command` braucht produktive Key-Provisionierung/Deployment fuer Caller-Assertion-Keys; Verifikation ist im Codepfad integriert.
-- `bridge_hello` Auth ist implementiert (Bridge Keypair + Challenge-Response), aber globales Hard-Enforcement im Relay-Rollout noch optional per Env-Flag.
+- Relay Caller-Assertion (WebApp-Server -> Relay): Signatur, TTL, Replay (`jti`) und Payload-Hash. In Produktion per Default verlangt (`NODE_ENV=production` und `RELAY_REQUIRE_CALLER_ASSERTION` nicht `false`): `broadify-relay/src/index.ts:94-97`, `broadify-webapp/services/server/relay-caller-assertion.ts:9-12`. Einrichtung: `docs/security/relay-caller-auth-setup.md`.
+- Relay -> Bridge Command-Signatur, Scope, TTL, Replay-Schutz: `apps/bridge/src/services/relay-command-security.ts`.
+- Bridge Command-Allowlist: `apps/bridge/src/services/relay-command-allowlist.ts`.
+- Device Enrollment: Bridge-Keypair (Ed25519), Registrierung des Public Keys beim Pairing (`bridge_enrollment_keys`), `bridge_hello` Challenge-Response fuer enrolled Bridges.
+- Pairing nur manuell (Bridge ID + Pairing Code), kein Pairing-Secret in URLs; Pairing-Secret wird Bridge-seitig per ENV statt argv uebergeben.
+- Bridge-HTTP/WS-Endpoints hinter `enforceLocalOrToken()`. Der Guard prueft zusaetzlich den `Origin`-Header gegen eine Allowlist und bei Loopback den `Host`-Header (DNS-Rebinding-Schutz); der Token-Vergleich ist konstantzeitig: `apps/bridge/src/routes/route-guards.ts:15-19, 45-77`, `apps/bridge/src/routes/origin-allowlist.ts`.
+- Payload-Limits (2 MB) und Timeout-Budgets je Command.
+- Caller-Assertion enthaelt `role` (`broadify-webapp/services/server/relay-caller-assertion.ts`).
+- Loeschpfad fuer Konten mit eigenem Protokoll (`internal.account_deletion_events`, Migration `broadify-webapp/supabase/migrations/20260803120200_add_account_deletion_audit_log.sql`).
+- `relay_pending_commands`: Aufraeum-Job per pg_cron alle 15 Minuten, loescht Zeilen aelter als 1 Stunde (`broadify-webapp/supabase/migrations/20261027090000_relay_pending_commands_table_cleanup.sql`).
 
-### Teilweise umgesetzt / bereits gut
+### Offene Gaps
 
-- Relay -> Bridge Command-Signatur, TTL, Replay-Schutz vorhanden.
-- Bridge Command-Allowlist vorhanden.
-- Zod-Validierung fuer non-graphics Relay Commands vorhanden.
-- Payload-Limits / Timeouts vorhanden.
-- Pairing-Secret wird Bridge-seitig per ENV statt argv uebergeben.
-- WebApp Legacy Pairing-URL-Flow entfernt (manuelles Pairing bleibt).
-- Bridge Read- und Write-Endpoints sind nun breiter `local-or-token` geschuetzt (`/config*`, `/status`, `/devices`, `/outputs`, `/video/status`, `/relay/status`).
-- Relay Caller-Assertion (Signatur + TTL + Replay + Payload-Hash) ist implementiert; Rollout ueber Env-Key-Provisionierung erforderlich.
+- Globales Erzwingen der Bridge-Auth beim `bridge_hello` ist per Default aus (`RELAY_REQUIRE_BRIDGE_HELLO_AUTH`, `broadify-relay/src/index.ts:92-93`); die Auth greift nur fuer enrolled Bridges.
+- `BRIDGE_API_TOKEN` wird nur gelesen, nirgends erzeugt oder provisioniert. Ohne Token ist jeder Nicht-Loopback-Zugriff gesperrt (`route-guards.ts:66-69`).
+- Der Relay prueft `role` nur auf den Typ String (`broadify-relay/src/index.ts:441-457`) und leitet daraus keine Rechte ab. Die Rechtepruefung liegt allein in der Webapp-Route (`broadify-webapp/app/api/bridges/[bridgeId]/command/route.ts`, Rechte `bridges:command` und `bridges:view_program`).
+- Nicht alle Relay-Commands sind per Zod validiert: `streamdeck_set_page`, `streamdeck_press` und `power_socket_*` lesen das Payload per Hand (`apps/bridge/src/services/command-router.ts`).
+- Keine allgemeine Audit-Tabelle (WS-06).
+- Sentry in der Desktop-App: immer aktiv, ohne `beforeSend`/Scrubbing-Konfiguration, ohne Opt-in/Opt-out (`src/electron/main.ts:122-125`, `src/ui/main.tsx:7-9`).
 
 ## 4. Zielbild (dieser Refactor)
 
-1. Kein Pairing-Secret in URLs, Browser-History oder Share-Links.
-2. Relay signiert Commands nur fuer kryptografisch authentisierte WebApp-Server-Caller.
-3. Bridge kann sich am Relay kryptografisch als enrolled Device ausweisen (Keypair).
-4. Bridge-HTTP/WS Endpoints sind standardisiert klassifiziert und geschuetzt (local-or-token).
-5. Audit-Events sind minimal, strukturiert, querybar und retention-faehig (Supabase), ohne Payloads.
+1. Kein Pairing-Secret in URLs, Browser-History oder Share-Links. (erreicht)
+2. Relay signiert Commands nur fuer kryptografisch authentisierte WebApp-Server-Caller. (erreicht, in Produktion per Default)
+3. Bridge kann sich am Relay kryptografisch als enrolled Device ausweisen (Keypair). (erreicht fuer enrolled Bridges; globales Erzwingen offen)
+4. Bridge-HTTP/WS Endpoints sind standardisiert klassifiziert und geschuetzt (local-or-token). (Schutz erreicht, Klassifizierungs-Doku offen)
+5. Audit-Events sind minimal, strukturiert, querybar und retention-faehig (Supabase), ohne Payloads. (offen)
 6. Alle neuen Sicherheitschecks bleiben latenzneutral (lokale Verifikation, asynchrones Audit).
 
-## 5. Latenz- und Performance-Gelander (verbindlich)
+## 5. Latenz- und Performance-Gelaender (verbindlich)
 
 Diese Grenzen gelten fuer alle Umsetzungen:
 
 - Keine zusaetzlichen externen Netzwerk-Calls im hot path pro Relay-Command zur Caller-Authentisierung.
 - Keine synchrone Audit-DB-Schreibpflicht vor Command-Response.
 - Signaturpruefungen nur lokal im Prozess (Relay/Bridge).
-- Bridge Loopback-Requests bleiben ohne Zusatzkosten funktional (lokal immer erlaubt).
+- Bridge Loopback-Requests bleiben ohne Zusatzkosten funktional.
 
 Messbare Guardrails (Zielwerte):
 
@@ -97,7 +84,7 @@ Messbare Guardrails (Zielwerte):
 - Bridge `bridge_hello` Challenge-Verify: nur beim Connect/Reconnect, nicht pro Command.
 - Audit-Insert: asynchron, kein Einfluss auf HTTP-Response-Zeit.
 
-## 6. Workstreams und Tracker
+## 6. Workstreams und Tracker (nur offene Punkte)
 
 Status-Legende:
 
@@ -106,146 +93,46 @@ Status-Legende:
 - `DONE` umgesetzt/verifiziert
 - `BLOCKED` blockiert
 
-### WS-00 Dokumentations-Korrektur (Ist-Stand vs Annahmen)
+Erledigt und hier gestrichen: WS-00 (Doku-Korrektur), der Kern von WS-01 (Pairing ohne URL-Parameter), WS-03 (Relay Caller Authentication) und WS-04 (Device Enrollment + `bridge_hello` Auth). Reste daraus stehen unten.
 
-Ziel: Falsche "umgesetzt"-Claims aus Sicherheits-/DSGVO-Dokus entfernen.
+### WS-01 Pairing UX (Reste)
 
-- [x] `docs/security/formale-risikodokumentation-dpia-retention.md` Statusblock auf echten Ist-Stand korrigieren
-- [x] Widersprueche zwischen `gdpr-implementation-plan.md`, `gdpr-compliance-bewertung-annahme.md`, `customer-security-access-gdpr.md` markieren/auflosen
-- [x] Dokumente mit klarem Label versehen: `Ist-Stand`, `Annahme`, `Zielbild`
+#### WebApp (`broadify-webapp`)
 
-Akzeptanz:
-
-- Keine unzutreffenden Aussagen mehr zu Pairing-URL, Relay Caller-Auth, `bridge_hello`-Auth.
-
-### WS-01 Pairing UX Refactor (manuell, ohne URL-Parameter)
-
-Ziel: Pairing nur ueber manuelle Eingabe von `bridgeId` + `pairingCode`.
-
-#### WebApp (broadify)
-
-- [x] Legacy Pairing-Link Empfangslogik entfernen aus `components/bridge-connection.tsx`
-- [x] Query/Hash Parsing fuer `bridgeId`/`pair` entfernen
-- [x] `history.replaceState` Cleanup fuer Pairing-Link-Fall entfernen (nicht mehr noetig)
-- [x] UI-Text anpassen: manuelles Pairing erklaeren (Bridge ID + Pairing Code manuell einfuegen)
 - [ ] Optional: Paste-UX verbessern (z. B. "Bridge ID" und "Pairing Code" getrennte Inputs bleiben)
 - [ ] Tests fuer Pairing-Dialog / manuelles Pairing (kein Auto-Open via URL)
 
-#### Bridge Desktop (broadify-bridge-v2)
+#### Bridge Desktop (`broadify-bridge`)
 
 - [ ] Pairing-Dialog/Bridge-UI Texte explizit auf "manuell kopieren" anpassen
 - [ ] Sicherstellen, dass keine Share-Link-Generierung mit Parametern existiert (falls vorhanden/alt)
 
-Akzeptanz:
+### WS-02 Bridge Endpoint Hardening (Reste)
 
-- WebApp verarbeitet keinen Pairing-Token aus URL mehr.
-- User kann weiterhin manuell pairen (Bridge ID + Pairing Code).
-- Keine Funktionseinbusse im bestehenden manuellen Pairing-Flow.
-
-### WS-02 Bridge Endpoint Hardening (local-or-token Standardisierung)
-
-Ziel: Alle relevanten Endpoints konsistent schuetzen, ohne lokalen Desktop-Flow zu beeintraechtigen.
-
-#### Sofort (Phase 0 Abschluss)
-
-- [x] `POST /config` mit `enforceLocalOrToken()` schuetzen
-- [x] `POST /config/clear` mit `enforceLocalOrToken()` schuetzen
-
-#### Sinnvoll fuer DSGVO / low risk, low latency
-
-- [x] `GET /status` schuetzen (local-or-token)
-- [x] `GET /devices` schuetzen (local-or-token)
-- [x] `GET /outputs` schuetzen (local-or-token)
-- [x] `GET /video/status` schuetzen (local-or-token)
-- [x] `GET /relay/status` schuetzen (local-or-token)
-
-#### Infrastruktur / Robustheit
+Erledigt: alle Routen hinter `enforceLocalOrToken()`, timing-safe Token-Vergleich, Origin-Allowlist und Host-Pruefung (`apps/bridge/src/routes/route-guards.ts`).
 
 - [ ] Route-Schutz als wiederverwendbares Muster definieren (pro Route-Gruppe statt Copy/Paste)
 - [ ] `BRIDGE_API_TOKEN` Erzeugung/Provisionierung definieren (aktuell nur gelesen, nicht gesetzt)
-- [ ] Token-Vergleich auf timing-safe compare umstellen (Best Practice)
 - [ ] Doku-Tabelle "Endpoint-Klassifizierung" (read/write + Schutzlevel) erstellen
 
 Akzeptanz:
 
 - Lokale Electron-Desktop-Nutzung bleibt unveraendert schnell/funktional.
 - LAN-/Remote-Zugriffe auf geschuetzte Endpoints nur mit Token.
-- Keine offenen mutierenden Endpoints mehr.
 
-### WS-03 Relay Caller Authentication (WebApp Server -> Relay)
+### WS-03 / WS-04 Schluesselverwaltung (Reste)
 
-Ziel: Relay signiert Commands nur fuer kryptografisch authentisierte WebApp-Server-Requests.
-
-#### Design (Phase 1)
-
-- [x] Assertion-Format festlegen (JWT oder signiertes JSON; empfohlen: Ed25519/JWT)
-- [x] Claims definieren:
-  - `actor_user_id`
-  - `org_id`
-  - `role`
-  - `bridge_id`
-  - `command`
-  - `payload_hash`
-  - `iat`, `exp`, `jti`
-  - `iss`, `kid`
 - [ ] Key-Management fuer WebApp-Signing-Key definieren (private key nur serverseitig)
-- [x] Relay-Verifikation (lokale Signaturpruefung + TTL + Replay) implementieren
-- [x] Relay liest `org_id` aus Assertion (Fallback nur wenn Assertion in non-prod deaktiviert ist); `actor` wird aus Assertion geloggt
-- [x] WebApp API Routes (`/api/bridges/pair`, `/api/bridges/[bridgeId]/command`) senden Assertion mit
-
-#### Hardening
-
-- [x] Replay-Store fuer Assertion `jti` im Relay (TTL-basiert)
-- [x] `payload_hash` Uebereinstimmung erzwingen
-- [x] Fehlversuche strukturiert loggen (ohne Payload)
-
-Akzeptanz:
-
-- Ohne gueltige Assertion kein `/relay/command`.
-- Relay kann `org_id`-Spoofing aus Body nicht mehr ausnutzen.
-- Keine merkbare Zusatzlatenz (nur lokale Verify).
-
-### WS-04 Device Enrollment + Bridge Keypair + `bridge_hello` Auth
-
-Ziel: Bridge identifiziert sich gegen Relay als echtes enrolled Device.
-
-#### Enrollment (Pairing nur initial)
-
-- [x] Enrollment-Datenmodell definieren (Supabase):
-  - Bridge Public Key
-  - Key Status (active/revoked/rotating)
-  - `enrolled_at`, `rotated_at`
-  - optional `last_auth_at`
-- [x] Pairing-Erfolg erweitert um initiales Enrollment / Key Registration
-- [x] Pairing-Code bleibt nur Onboarding-Secret, nicht Dauer-Auth
-
-#### Bridge Keypair
-
-- [x] Bridge erzeugt lokales Keypair (Ed25519 empfohlen)
-- [x] Private Key sicher lokal speichern (Bridge userDataDir, file permissions)
-- [x] Public Key bei Enrollment registrieren
-- [ ] Key Rotation Strategie definieren (spater, aber Datenmodell jetzt vorbereiten)
-
-#### `bridge_hello` Auth Flow
-
-- [x] WS Challenge-Response Protokoll definieren (nonce/challenge + signierter Proof)
-- [x] Relay verifiziert Proof gegen gespeicherten Public Key
-- [x] Relay registriert Bridge erst nach erfolgreichem Verify
-- [x] Reconnect/Clock-Skew/Replay Regeln definieren
-
-Akzeptanz:
-
-- Nur Bridge mit gueltigem Key kann `bridgeId` registrieren (fuer enrolled Bridges; globales Hard-Enforcement optional per Relay-Flag).
-- Reine `bridgeId`-Impersonation am Relay ist blockiert.
-- Kein Zusatzaufwand im Command-Hot-Path (nur bei Connect/Reconnect).
+- [ ] Key Rotation Strategie fuer Bridge-Enrollment-Keys definieren
+- [ ] Entscheidung: `RELAY_REQUIRE_BRIDGE_HELLO_AUTH=true` global setzen (ungepairte Bridges nutzen dann den `pairing-only` Bootstrap-Pfad, nur `bridge_pair_validate`)
 
 ### WS-05 Rollenmodell fuer Bridge-Commands (RBAC -> Scopes)
 
 Ziel: Rollen wirken auf Remote-Commands technisch durchgaengig.
 
-- [ ] Command-Matrix definieren (`viewer/member/admin/owner`)
-- [ ] WebApp Server liefert `role` in Caller-Assertion
-- [ ] Relay mappt Rolle auf erlaubte Commands/Scopes
+- [ ] Command-Matrix definieren (`viewer/member/admin/owner`); heute unterscheidet die Webapp-Route nur `bridges:command` und `bridges:view_program`
+- [x] WebApp Server liefert `role` in Caller-Assertion
+- [ ] Relay mappt Rolle auf erlaubte Commands/Scopes (heute nur Typpruefung des Claims)
 - [ ] Bridge Scope-Checks ggf. erweitern (falls feinere Scopes eingefuehrt werden)
 - [ ] Negativtests fuer unerlaubte Rollen pflegen
 
@@ -255,6 +142,8 @@ Empfohlene Start-Matrix:
 - `member`: plus `graphics_send/update/remove`
 - `admin/owner`: plus `engine_connect/disconnect`, `graphics_configure_outputs`, Pairing/Admin-Aktionen
 
+Die Matrix stammt vom Februar und deckt die seither hinzugekommenen Command-Gruppen (`meeting_*`, `pgm_*`, `canon_*`, `streamdeck_*`, `companion_*`, `power_*`) nicht ab.
+
 Akzeptanz:
 
 - Unerlaubte Commands werden vor Signierung (Relay) abgelehnt.
@@ -263,6 +152,8 @@ Akzeptanz:
 ### WS-06 Audit Logging (Supabase, append-only, non-blocking)
 
 Ziel: Auditierbarkeit fuer Remote Access ohne Payload-Leak und ohne Latenzaufschlag.
+
+Ist-Stand: In `broadify-webapp/supabase/migrations` gibt es nur das Protokoll der Kontoloeschung (`20260803120200_add_account_deletion_audit_log.sql`), keine allgemeine Audit-Tabelle.
 
 #### Datenmodell
 
@@ -305,12 +196,15 @@ Akzeptanz:
 
 Ziel: Dokumentierte Regeln in technische und organisatorische Prozesse ueberfuehren.
 
+Vorhanden: Loeschpfad fuer Konten (`internal.account_deletion_events`), Aufraeum-Job fuer `relay_pending_commands` (siehe Abschnitt 3).
+
 - [ ] Retention-Matrix aus `formale-risikodokumentation-dpia-retention.md` in umsetzbare Jobs/Runbooks uebertragen
 - [ ] Purge-Jobs definieren (Audit, Betriebslogs, Security-Logs)
 - [ ] Legal-Hold / Incident-Hold Prozess definieren
 - [ ] DSAR Export-Prozess (Supabase + App-Daten + Audit-Nachweise) spezifizieren
 - [ ] DSAR Loesch-/Anonymisierungsstrategie pro Datenklasse definieren
 - [ ] Backup/Restore Runbook inkl. Re-Deletion nach Restore dokumentieren
+- [ ] Speicherdauer von `relay_pending_commands` (heute 1 Stunde per Cron, Payload inklusive) und der lokalen Logs in die Retention-Regeln und Rechtstexte uebernehmen
 
 Akzeptanz:
 
@@ -319,83 +213,66 @@ Akzeptanz:
 
 ### WS-08 Phase-2 Backlog (spaeter, aber vorbereiten)
 
-Ziel: Enterprise-Hardening ohne aktuelle Phase-1 Umsetzung zu blockieren.
+Ziel: Enterprise-Hardening.
 
 - [ ] mTLS Bridge <-> Relay (mit Rotation) planen
 - [ ] Just-in-Time Remote Access mit lokaler Zustimmung planen
 - [ ] Rate Limits pro Org/Bridge/Command planen
 - [ ] Fine-grained Response Minimization planen
 
-Hinweis:
+### WS-09 Sentry, Datenfluss-Doku, Zustimmung (neu, 2026-12-31)
 
-- WS-03 + WS-04 so designen, dass spaeteres mTLS/JIT ohne Rewrite moeglich ist.
+- [ ] Sentry in der Desktop-App: Scrubbing (`beforeSend`) konfigurieren und Opt-in/Opt-out entscheiden
+- [ ] Datenfluss-Doku fuer Meeting, Kamera, Keying, Aufnahme, Upload und KI-Funktionen schreiben (heute nur Kurzfassung in `customer-security-access-gdpr.md` Abschnitt 5)
+- [ ] Download-Dialog der Webapp: Zustimmungs-Checkbox (heute nur Links, `broadify-webapp/components/get-app-button.tsx`); mit der Rechtspruefung abstimmen
+- [ ] Serverseitiger Zustimmungsnachweis (Zeitstempel, Dokumentversion, Nutzer) und erneute Zustimmung bei wesentlichen Aenderungen; heute speichert nur die Desktop-App `termsAcceptedAt` lokal, ohne Dokumentversion
+- [ ] In-App-Hinweis "Remote-Steuerung aktiv" in der Desktop-App pruefen (Vorschlag aus den entfernten Textbausteinen, nicht umgesetzt)
 
-## 7. Umsetzungspakete (empfohlene Reihenfolge)
+### WS-10 Fehlende Dokumente (uebernommen aus dem entfernten Phasenplan)
 
-### Paket A (kritische Security-Luecken, hoher Reward)
+- [ ] Threat Model (Assets, Entry Points, Trust Boundaries)
+- [ ] Data Retention Policy
+- [ ] Incident Response Plan (inkl. Breach-Meldung nach Art. 33)
+- [ ] AV-Vertrag + Subprozessorenliste (Grundlage: Tabelle in `customer-security-access-gdpr.md` Abschnitt 6)
+- [ ] Verzeichnis der Verarbeitungstaetigkeiten (Art. 30)
+- [ ] Bewertung Drittlandtransfer (Art. 44, SCC/TIA)
+- [ ] Security Test Plan (PenTest, SAST/DAST)
 
-- [x] WS-03 Relay Caller Authentication
-- [x] WS-04 Bridge Keypair + `bridge_hello` Auth
+## 7. Tracking-Tabelle (Kurzstatus)
 
-### Paket B (Phase 0 Abschluss + UX Klarheit)
+| ID    | Thema                                        | Prioritaet | Status | Repo(s)                                          | Abhaengigkeiten    |
+| ----- | -------------------------------------------- | ---------- | ------ | ------------------------------------------------ | ------------------ |
+| WS-03 | Relay Caller Auth                            | P0         | DONE   | `broadify-webapp`, `broadify-relay`              | Rest: Key mgmt     |
+| WS-04 | Bridge Keypair + `bridge_hello` Auth         | P0         | DONE   | `broadify-bridge`, `broadify-relay`, `broadify-webapp` | Rest: Rotation, globales Erzwingen |
+| WS-01 | Pairing URL Removal + manual UX              | P1         | DONE   | `broadify-webapp`, `broadify-bridge`             | Reste siehe oben   |
+| WS-02 | Bridge Endpoint Hardening                    | P1         | DONE   | `broadify-bridge`                                | Rest: Token provisioning, Klassifizierung |
+| WS-06 | Audit Logging in Supabase                    | P1         | TODO   | `broadify-relay`, `broadify-webapp`, Supabase    | Audit schema       |
+| WS-09 | Sentry, Datenfluss-Doku, Zustimmung          | P1         | TODO   | alle                                             | Rechtspruefung     |
+| WS-05 | Rollen -> Scopes                             | P2         | TODO   | `broadify-webapp`, `broadify-relay`, `broadify-bridge` | Command-Matrix |
+| WS-07 | Retention/DSAR Betrieb                       | P2         | TODO   | `broadify-webapp`, ops/docs, Supabase            | Audit + policy     |
+| WS-10 | Fehlende Dokumente                           | P2         | TODO   | docs                                             | Rechtspruefung     |
+| WS-08 | Enterprise Hardening (mTLS/JIT/Rate limits)  | P3         | TODO   | alle                                             | WS-03/WS-04        |
 
-- [x] WS-01 Pairing UX Refactor (manuell, ohne URL-Parameter)
-- [x] WS-02 Endpoint Hardening (`/config*` sofort, read-only Endpoints danach)
+## 8. Test- und Abnahmeplan (kompakt)
 
-### Paket C (Governance + Nachvollziehbarkeit)
-
-- [ ] WS-06 Audit Logging (Supabase)
-- [x] WS-00 Dokumentations-Korrektur
-
-### Paket D (Betrieb / Compliance)
-
-- [ ] WS-07 Retention / DSAR / Backup-Restore Operationalisierung
-
-### Paket E (spaeter)
-
-- [ ] WS-08 Phase-2 Backlog (mTLS/JIT/Rate Limits)
-
-## 8. Tracking-Tabelle (Kurzstatus)
-
-| ID    | Thema                                       | Prioritaet | Status      | Repo(s)                                     | Latenz-Risiko            | Abhaengigkeiten    |
-| ----- | ------------------------------------------- | ---------- | ----------- | ------------------------------------------- | ------------------------ | ------------------ |
-| WS-03 | Relay Caller Auth                           | P0         | IN_PROGRESS | `broadify`, `relay`                         | Niedrig (offline verify) | Key mgmt           |
-| WS-04 | Bridge Keypair + `bridge_hello` Auth        | P0         | DONE        | `bridge`, `relay`, `broadify` (Pairing API) | Niedrig (connect only)   | Enrollment schema  |
-| WS-01 | Pairing URL Removal + manual UX             | P1         | DONE        | `broadify`, `bridge`                        | Keins                    | none               |
-| WS-02 | Bridge Endpoint Hardening                   | P1         | DONE        | `bridge`                                    | Sehr niedrig             | Token provisioning |
-| WS-06 | Audit Logging in Supabase                   | P1         | TODO        | `relay`, `broadify`?, Supabase              | Niedrig (async)          | Audit schema       |
-| WS-00 | Doku-Korrektur                              | P1         | DONE        | `bridge` docs + `broadify` docs + `relay` README | Keins                | Ist-Stand review   |
-| WS-05 | Rollen -> Scopes                            | P2         | TODO        | `broadify`, `relay`, `bridge`               | Niedrig                  | WS-03              |
-| WS-07 | Retention/DSAR Betrieb                      | P2         | TODO        | `broadify`, ops/docs, Supabase              | Keins im hot path        | Audit + policy     |
-| WS-08 | Enterprise Hardening (mTLS/JIT/Rate limits) | P3         | TODO        | alle                                        | variabel                 | WS-03/WS-04        |
-
-## 9. Test- und Abnahmeplan (kompakt)
+Abgleich mit den vorhandenen automatischen Tests am 2026-12-31. Ein Haken heisst: Es gibt einen Test, der genau diesen Fall prueft. Die Tests wurden fuer diesen Abgleich gelesen, nicht ausgefuehrt.
 
 ### Security Tests
 
-- [ ] Relay lehnt `/relay/command` ohne Assertion ab (`401`)
-- [ ] Relay lehnt Replay-Assertion (`jti`) ab
-- [ ] Relay lehnt `payload_hash`-Mismatch ab
-- [ ] Relay lehnt `bridge_hello` ohne gueltigen Signatur-Proof ab (nach Aktivierung globales Hard-Enforcement oder fuer enrolled Bridges)
-- [ ] Bridge lehnt unbekannte Commands weiterhin ab
-- [ ] Bridge lehnt ungueltige Scopes weiterhin ab
-- [ ] `/config*` ohne Token (nicht lokal) wird blockiert
+- [ ] Relay lehnt `/relay/command` ohne Assertion ab (`401`); kein Test in `broadify-relay/src/*.test.ts` gefunden
+- [ ] Relay lehnt Replay-Assertion (`jti`) ab; kein Test gefunden
+- [ ] Relay lehnt `payload_hash`-Mismatch ab; kein Test gefunden
+- [ ] Relay lehnt `bridge_hello` ohne gueltigen Signatur-Proof ab (nach Aktivierung globales Hard-Enforcement oder fuer enrolled Bridges); kein Test gefunden
+- [x] Bridge lehnt unbekannte Commands ab (`apps/bridge/src/services/relay-command-allowlist.test.ts`)
+- [x] Bridge lehnt ungueltige Scopes, abgelaufene und wiederholte Commands ab (`apps/bridge/src/services/relay-command-security.test.ts`)
+- [x] Nicht-lokaler Zugriff ohne bzw. mit falschem Token wird blockiert; fremder `Origin` und fremder `Host` werden abgelehnt (`apps/bridge/src/routes/route-guards.test.ts`)
 
 ### Regression / UX
 
 - [ ] Manuelles Pairing funktioniert weiterhin end-to-end
 - [ ] Keine Pairing-Daten in URL/Hash werden verarbeitet
-- [ ] Lokale Desktop-Nutzung (Loopback) unveraendert
+- [x] Loopback-Zugriff ohne Token bleibt erlaubt (`apps/bridge/src/routes/route-guards.test.ts`)
 - [ ] Keine merkbare Verlangsamung im Remote-Command-Flow
-
-### WS-04 Rollout-Hinweise (Stand 25. Februar 2026)
-
-- Neue Supabase-Migration erforderlich: `broadify/supabase/migrations/20260225120000_add_bridge_enrollment_keys.sql`
-- Pairing speichert aktive Bridge-Enrollment-Keys in `bridge_enrollment_keys`
-- Bridge erzeugt Ed25519-Keypair lokal in `userDataDir/security/relay-bridge-identity.json`
-- Relay fordert bei vorhandenen Enrollment-Keys automatisch `bridge_hello` Challenge-Response an
-- Bei aktiviertem `RELAY_REQUIRE_BRIDGE_HELLO_AUTH=true` duerfen ungepairte Bridges im `pairing-only` Bootstrap-Modus verbinden (nur `bridge_pair_validate`)
-- Nach erfolgreichem Pairing schliesst das Relay die pairing-only WS-Verbindung kurz, damit die Bridge authentifiziert reconnectt
 
 ### Observability / Audit
 
@@ -403,9 +280,9 @@ Hinweis:
 - [ ] Query nach `request_id` korreliert Command-Flow
 - [ ] Audit-Insert-Fehler erzeugen Alert/Metrik, blockieren aber keinen Command
 
-## 10. Offene Architekturentscheidungen (nur wenn waehrend Umsetzung noetig)
+## 9. Offene Architekturentscheidungen (nur wenn waehrend Umsetzung noetig)
 
-Aktuell bereits entschieden:
+Bereits entschieden:
 
 - Bridge Keypair
 - Manuelles Pairing ohne URL-Parameter
@@ -413,6 +290,5 @@ Aktuell bereits entschieden:
 
 Nur noch bei Bedarf klaeren:
 
-- [ ] Assertion-Format final: JWT (JOSE) vs proprietaeres signiertes JSON
 - [ ] Audit-Queue persistieren (optional) oder In-Memory + Telemetrie ausreichend
 - [ ] Key Rotation UX fuer Bridge (transparent vs admin-initiiert)

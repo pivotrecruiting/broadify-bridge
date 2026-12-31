@@ -1,5 +1,7 @@
 # Bridge Feature – Mode-Aktivierung (`mode_activate`)
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Warum
 Die Bridge kennt die Modi der Web-App (Studio, Meeting) nicht; `config.mode` in
 `routes/status.ts` ist die Laufzeitumgebung. Die Modusauswahl ist die
@@ -25,6 +27,10 @@ war:
 
 Entscheidung (27.10.): Die Web-App sagt der Bridge, in welchem Modus sie ist;
 nur dann stellt die Bridge Studio-Verbindungen wieder her.
+
+ADR-0014 hat das abgelöst: Die Bridge stellt Mischer und Ausgang beim eigenen
+Start wieder her (`startServer()` in `apps/bridge/src/server.ts`), still und
+ohne Web-App. `mode_activate` bleibt gültig, ist danach aber ein No-op.
 
 ## Command `mode_activate`
 Allowlist/Policy: `relay-command-allowlist.ts`, `relay-command-policy.ts`
@@ -71,22 +77,28 @@ Damit darf der Command beliebig oft und von mehreren Clients gesendet werden
 (Reload, zweiter Browser, Relay-Replay). Die aktivierten Modi werden als Set
 in `ModeActivationState` geführt (`apps/bridge/src/services/mode/`).
 
-## Kein automatischer Studio-Restore beim Bridge-Start
-- `startServer()` ruft `startPersistedAutoConnect()` nicht mehr auf.
-- `graphicsManager.initialize()` lädt und loggt die persistierte Output-Config
-  (`[Graphics] Loaded persisted runtime state …`), wendet sie aber nicht an.
-  Renderer-Init, Asset-Registry und Usage-Recorder laufen unverändert.
+## Restore beim Bridge-Start
+- `startServer()` ruft nach `listen()` `engineAdapter.startPersistedAutoConnect()`
+  und `graphicsManager.restoreOutputOnStart()` auf (ADR-0014), ohne Web-App und
+  vor dem Relay-Connect.
+- `graphicsManager.initialize()` allein lädt und loggt die persistierte
+  Output-Config (`[Graphics] Loaded persisted runtime state …`), wendet sie aber
+  nicht an. Das Anwenden übernimmt `restoreOutputOnStart()`: Ist das Gerät des
+  gespeicherten Ausgangs angeschlossen, läuft `applyPersistedOutput()`; ist es
+  nicht angeschlossen, wird nichts versucht und nichts veröffentlicht, der
+  Supervisor wartet auf das Gerät (siehe `output-config.md`).
 - Die Reihenfolge „Device-Module vor `graphicsManager.initialize()`" in
-  `server.ts` bleibt relevant: der spätere Apply löst den Ziel-Port über den
+  `server.ts` bleibt relevant: der Apply löst den Ziel-Port über den
   Device-Cache auf.
-- Erst `applyPersistedOutput()` konfiguriert Renderer-Session, FrameBus und
-  Output-Adapter – mit derselben Fehlerbehandlung wie der frühere Startup-Apply:
-  Bei Fehler bleibt die persistierte Config erhalten, Stub-Adapter aktiv,
-  `graphics_error` + `graphics_status(output_error)`, Supervisor startet mit
-  `init_failed` (Backoff 2 s → 60 s, ohne Ende, nur solange das Gerät
-  angeschlossen ist; siehe `output-config.md`). Bei Erfolg wird `graphics_status` mit `reason:
-  outputs_configured` veröffentlicht, weil jetzt – anders als beim Start –
-  Clients verbunden sind.
+- `applyPersistedOutput()` konfiguriert Renderer-Session, FrameBus und
+  Output-Adapter. Bei Fehler bleibt die persistierte Config erhalten,
+  Stub-Adapter aktiv, `graphics_error` + `graphics_status(output_error)`,
+  Supervisor startet mit `init_failed` (Backoff 2 s → 60 s, ohne Ende, nur
+  solange das Gerät angeschlossen ist; siehe `output-config.md`). Bei Erfolg
+  wird `graphics_status` mit `reason: outputs_configured` veröffentlicht.
+- Ebenfalls beim Start wiederhergestellt werden PGM-Quelle, Meeting-Sitzung mit
+  Kamera und virtueller Kamera sowie Companion (`restoreOnBoot()` der jeweiligen
+  Dienste in `startServer()`). `mode_activate` mit `meeting` bleibt `restored: []`.
 
 ## Kein `engine_error` für Hintergrund-Versuche
 Ein fehlgeschlagener Versuch des persistierten Restores ist kein Fehler, auf
@@ -109,25 +121,27 @@ Weiterhin als `engine_error` veröffentlicht werden Fehler manueller Connects
 `selectOutputAdapter()` wirft für `video_hdmi` ohne auffindbaren Port einen
 `GraphicsError` mit Code `output_device_not_found` („Display output `<id>` is
 not connected") statt den DeckLink-Adapter zurückzugeben. Der Apply hält die
-Config, der Supervisor wartet mit begrenztem Backoff auf den Device-Change.
+Config, der Supervisor versucht es mit Backoff 2 s bis 60 s ohne Ende, aber nur
+solange das Gerät angeschlossen ist.
 Ein HDMI-Port, der im Cache zu einem DeckLink-Gerät gehört, bleibt DeckLink.
 Siehe `docs/integration/error-catalog.md`.
 
 ## Capability
 `get_status.data.capabilities.mode_activation: true`. Die Web-App sendet
 `mode_activate` nur, wenn die Capability vorhanden ist; ältere Bridges kennen
-den Command nicht (Allowlist-Fehler) und restaurieren Studio weiterhin selbst
-beim Start.
+den Command nicht (Allowlist-Fehler) und restaurieren Studio selbst beim Start.
+Aktuelle Bridges tun das seit ADR-0014 ebenfalls;
+`capabilities.connections.connects_on_start` nennt die Arten (`engine`,
+`graphics_output`, `program_source`, `meeting_camera`, `virtual_camera`,
+`companion`; siehe `connection-list.md`).
 
 ## Rollout
 1. **Web-App zuerst**: Sie sendet `mode_activate` nach der Modusauswahl (und
    nach jedem Reconnect/Reload, der Command ist idempotent) – gegen alte
    Bridges harmlos, weil die Capability fehlt.
-2. Dann die Bridge. **Alte Web-App + neue Bridge** bedeutet: Nach einem
-   Bridge-Neustart gibt es **keinen automatischen Studio-Restore** mehr – weder
-   ATEM-Auto-Connect noch persistierte Output-Config – bis die Web-App
-   `mode_activate` sendet oder der Anwender manuell verbindet bzw. Outputs
-   konfiguriert.
+2. Dann die Bridge. Seit ADR-0014 stellt sie Studio-Zustand auch ohne
+   `mode_activate` beim eigenen Start wieder her; eine alte Web-App ohne den
+   Command verliert dadurch nichts.
 
 ## Tests
 - `apps/bridge/src/services/mode/mode-activation-service.test.ts`
@@ -138,7 +152,7 @@ beim Start.
 - `apps/bridge/src/services/graphics/graphics-runtime-init-service.test.ts` (Laden vs. Anwenden)
 - `apps/bridge/src/services/graphics/graphics-manager.test.ts` (`applyPersistedOutput`)
 - `apps/bridge/src/services/graphics/graphics-output-adapter-factory.test.ts` (kein DeckLink-Fallback)
-- `apps/bridge/src/server.test.ts` (kein Auto-Connect beim Start)
+- `apps/bridge/src/server.test.ts` (Restore von Engine und Ausgang beim Start, ADR-0014)
 - `apps/bridge/src/services/relay-command-allowlist.test.ts`, `relay-command-policy.test.ts`
 
 ## Relevante Dateien

@@ -1,5 +1,7 @@
 # Bridge Feature – Output‑Konfiguration & Pixel‑Policy
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Diese Doku beschreibt, wie Outputs konfiguriert, validiert und für Hardware‑Ausgabe vorbereitet werden (Ports, Formate, Pixel‑Formate, Range/Colorspace).
 
@@ -98,9 +100,11 @@ sequenceDiagram
 ## Persistierte Output-Config: Laden vs. Anwenden
 - `graphicsManager.initialize()` (Bridge-Start) lädt und loggt die persistierte
   Config (`outputConfigStore`), wendet sie aber **nicht** an; Renderer und
-  Assets werden wie bisher initialisiert.
-- `graphicsManager.applyPersistedOutput()` wendet sie an – ausgelöst durch
-  `mode_activate` mit `studio`/`conference`, nie im Meeting-Modus
+  Assets werden wie bisher initialisiert. Das Anwenden beim Start übernimmt
+  `restoreOutputOnStart()` (vierter Punkt).
+- `graphicsManager.applyPersistedOutput()` wendet sie an – seit ADR-0014
+  zuerst beim Bridge-Start (vierter Punkt); `mode_activate` mit
+  `studio`/`conference` ruft sie ebenfalls und ist dann ein No-op
   (`docs/bridge/features/mode-activation.md`). Idempotent: No-op bei bereits
   konfiguriertem Output, laufender Supervisor-Recovery oder Apply in Flight.
 - Fehlerbehandlung wie der frühere Startup-Apply: Config bleibt gespeichert,
@@ -144,8 +148,21 @@ sequenceDiagram
   wird nicht endlos neu gestartet). Lief der Helper mindestens 60 s, beginnt
   das Budget neu: Abstürze über einen langen Bridge-Lauf summieren sich nicht
   mehr, und das Hot-Plug bleibt erhalten.
-- Alte Web-App ohne `mode_activate`: nach einem Bridge-Neustart bleibt der
-  Studio-Output unkonfiguriert, bis `graphics_configure_outputs` gesendet wird.
+
+## Schema-Felder (Kurzreferenz)
+Übernommen aus `docs/integration/config-schemas.md` (dort entfernt), gegen den Code berichtigt.
+
+Graphics Output Config (Zod), Quelle `apps/bridge/src/services/graphics/schemas/output-schemas.ts` (`graphics-schemas.ts` re-exportiert nur):
+- `version`
+- `outputKey`: `stub`, `framebus`, `browser_input`, `key_fill_sdi`, `key_fill_ndi`, `video_sdi`, `video_hdmi`
+- `targets` (`output1Id`, `output2Id`, `ndiStreamName`)
+- `format` (`width`, `height`, `fps`, optional `displayModeId`)
+- `range` (`legal|full`)
+- `colorspace` (`auto|rec601|rec709|rec2020`)
+
+Runtime Config (Bridge), Quelle `apps/bridge/src/services/runtime-config.ts`:
+- `outputs` (`output1`, `output2`)
+- `engine` (`type`: `atem|tricaster|vmix|rodecaster`, optional `transport`: `network|usb`, `ip`, `port`)
 
 ## Fehlerbilder
 - Ports nicht verfügbar → Validation Error

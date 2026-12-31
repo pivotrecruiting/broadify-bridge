@@ -1,26 +1,50 @@
-# Release Process - Schritt für Schritt Anleitung
+# Release-Prozess
 
-## Übersicht
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
-Diese Anleitung beschreibt den kompletten Prozess für das Erstellen und Veröffentlichen eines Releases der Broadify Bridge Desktop App.
+Diese Datei ist die einzige verbindliche Beschreibung des Release-Ablaufs der Broadify Bridge Desktop App. Maßgeblich ist der Workflow `.github/workflows/release.yml`; weicht diese Datei davon ab, gilt der Workflow. `docs/SHORT_RELEASE_PROCESS.md` ist nur ein Spickzettel der Befehle.
+
+## Überblick
+
+- Auslöser: jeder gepushte Tag `v*` startet den Workflow `Release Build`. Der Workflow kennt keine Branch-Regel: er läuft auf jedem getaggten Commit, der die Workflow-Datei enthält. Er prüft auch nicht, ob der Tag zur Version in `package.json` passt.
+- Gebaut werden genau zwei Plattformen: macOS arm64 (`macos-15`, `dist:mac:arm64`) und Windows x64 (`windows-2022`, `dist:win`), mit Node 22. Es gibt keinen macOS-x64- und keinen Linux-Build im Release-Workflow; die npm-Skripte `dist:mac:x64`, `dist:linux` und `dist:all` ruft kein Workflow auf.
+- Nach den Builds veröffentlicht der Job `release` sofort ein GitHub Release (`draft: false`) mit allen Artefakten. Installierte Apps ziehen ihre Updates aus diesen Releases.
 
 ## Voraussetzungen
 
-- Git Repository mit `main`, `dev` und Feature-Branches
-- GitHub CLI `gh` installiert und mit Schreibzugriff auf das Repository angemeldet
-- GitHub Actions Workflow (`.github/workflows/release.yml`) muss auf `main` vorhanden sein
-- Version in `package.json` sollte aktualisiert sein
-- DeckLink Helper Binary (macOS) ist als Release-Asset verfügbar
-- GitHub Secrets gesetzt:
-  - `DECKLINK_HELPER_URL_ARM64`, `DECKLINK_HELPER_SHA256_ARM64`
-  - `DECKLINK_HELPER_URL_X64`, `DECKLINK_HELPER_SHA256_X64` (falls x64-Builds)
-  - `MODNET_MODEL_URL` (Windows MODNet ONNX, GitHub Release Asset URL)
-  - `MODNET_COREML_MODEL_URL` (macOS MODNet CoreML ZIP)
-  - `PRESENTATION_RUNTIME_URL_ARM64`, `PRESENTATION_RUNTIME_SHA256_ARM64`
-- `APPLE_SIGNING_IDENTITY` (für macOS Code-Signing / Notarization, z.B. `Developer ID Application: Your Team (XXXXX)`)
-- `BRIDGE_RELAY_JWKS_URL` (für Production Relay)
-- `RELAY_URL_RC` (für RC/Test-Relay)
-- `BRIDGE_RELAY_JWKS_URL_RC` (für RC/Test-Relay)
+- GitHub CLI `gh` bzw. Schreibzugriff auf das Repository (Tags pushen, Pull Requests mergen)
+- DeckLink-Helper-Binary (macOS) ist als Release-Asset verfügbar (siehe unten)
+- GitHub Secrets wie folgt. Fehlt ein Pflicht-Secret, bricht der jeweilige Job in den Schritten „Validate macOS release secrets" bzw. „Validate Windows release secrets" ab.
+
+Pflicht für den macOS-Job:
+
+- `APPLE_SIGNING_IDENTITY`, `CSC_LINK`, `CSC_KEY_PASSWORD` (Code-Signing)
+- `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` (Notarisierung)
+- `VCAM_APP_PROVISION_PROFILE` (Provisioning-Profil der virtuellen Kamera)
+- `MODNET_COREML_MODEL_URL` (macOS MODNet CoreML ZIP)
+- `DECKLINK_HELPER_URL_ARM64`, `DECKLINK_HELPER_SHA256_ARM64`
+- `PRESENTATION_RUNTIME_URL_ARM64`, `PRESENTATION_RUNTIME_SHA256_ARM64`
+
+Pflicht für den Windows-Job:
+
+- `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
+- `AZURE_CODE_SIGNING_ENDPOINT`, `AZURE_CODE_SIGNING_ACCOUNT_NAME`, `AZURE_CODE_SIGNING_CERTIFICATE_PROFILE_NAME`, `AZURE_CODE_SIGNING_PUBLISHER_NAME`
+- `MODNET_MODEL_URL` (Windows MODNet ONNX, GitHub Release Asset URL)
+
+Pflicht je Kanal (sonst Abbruch im Schritt „Resolve release channel and relay config"):
+
+- Stable: `RELAY_URL` und `BRIDGE_RELAY_JWKS_URL`
+- RC: `RELAY_URL_RC` und `BRIDGE_RELAY_JWKS_URL_RC`
+
+Optional:
+
+- `SDL2_MACOS_URL_ARM64`, `SDL2_MACOS_SHA256_ARM64`
+- `ATEM_USB_HELPER_URL_ARM64`/`_SHA256_ARM64`, `ATEM_USB_HELPER_URL_WIN`/`_SHA256_WIN`
+- `PRESENTATION_RUNTIME_URL_WIN`, `PRESENTATION_RUNTIME_SHA256_WIN`
+
+Derzeit ungenutzt (der Workflow reicht sie durch, baut aber kein macOS-x64): `DECKLINK_HELPER_URL_X64`/`_SHA256_X64`, `SDL2_MACOS_URL_X64`/`_SHA256_X64`, `ATEM_USB_HELPER_URL_X64`/`_SHA256_X64`.
+
+Signierung im Detail: `docs/signing/apple-signing.md`, `docs/signing/windows-signing.md`.
 
 ## Release-Kanäle
 
@@ -29,91 +53,25 @@ Diese Anleitung beschreibt den kompletten Prozess für das Erstellen und Veröff
 
 Tag-Regel:
 
-- `v0.11.8` => normales Release auf Kanal `latest`
-- `v0.11.8-rc.1` => GitHub Pre-Release auf Kanal `rc`
+- `v0.27.4` => normales Release auf Kanal `latest`
+- `v0.27.4-rc.1` => GitHub Pre-Release auf Kanal `rc`
+
+Der Workflow erkennt den Kanal allein am Teilstring `-rc.` im Tag-Namen. Jedes andere Suffix (z. B. `-beta.1`) würde als Stable gebaut und veröffentlicht.
 
 Wirkung:
 
 - RC-Builds sind installierbar und live testbar
 - aktive Nutzer auf `latest` bekommen dadurch kein Auto-Update
-- erst das spätere finale Tag ohne `-rc` triggert den echten Produktions-Rollout
+- erst ein Tag ohne `-rc.` triggert den echten Produktions-Rollout
 - RC-Builds werden mit dem RC/Test-Relay verpackt, Live-Builds mit dem Production-Relay
 - RC-Builds öffnen nach dem Bridge-Start die Dev-Web-App (`https://studio-control-git-dev-broadify.vercel.app`), Live-Builds die Production-Web-App (`https://app.broadify.de`)
-- RC-Builds verwenden eine eigene App-ID und einen eigenen App-Namen (`Broadify Bridge RC`), damit sie die Live-App bei der Installation nicht ersetzen
-
-## NPM-Release-Skript
-
-Für den Standardfall gibt es jetzt ein automatisches Release-Skript:
-
-```bash
-# RC/Test-Release mit Patch-Bump
-npm run release:test -- --bugfix
-
-# RC/Test-Release mit Minor-Bump
-npm run release:test -- --feature
-
-# Echtes Release mit Patch-Bump
-npm run release:live -- --bugfix
-
-# Echtes Release mit Minor-Bump
-npm run release:live -- --feature
-```
-
-Verhalten:
-
-- `--bugfix` erhöht die Patch-Version
-- `--feature` erhöht die Minor-Version und setzt Patch auf `0`
-- `release:test` erzeugt Tags wie `v0.12.0-rc.1`
-- `release:live` erzeugt Tags wie `v0.12.0`
-- das Skript führt zuerst lokal `npm run build` aus
-- bei einem fehlgeschlagenen Build wird weder die Version geändert noch ein Tag erstellt
-- nach erfolgreichem Build erstellt es den Versions-Commit und den normalen RC- oder Live-Tag
-- anschließend pusht es den Branch und den Tag
-- der Tag startet den regulären GitHub-Workflow `Release Build`
-
-RC-Folgeschritte:
-
-```bash
-# Aus 0.12.0-rc.1 wird 0.12.0-rc.2
-npm run release:test
-
-# Aus 0.12.0-rc.2 wird 0.12.0
-npm run release:live
-```
-
-Sicherheitsnetz:
-
-- nur auf sauberem Working Tree
-- `release:test` auf `main`, `dev` oder Feature-Branches
-- `release:live` nur auf Branch `main`
-- lokaler Jest-, TypeScript- und Anwendungs-Build vor Versionsänderung und Tag
-- vollständige plattformspezifische Installer-, Signing- und Helper-Smoke-Tests im regulären `Release Build`
-- optional prüfbar mit `--dry-run`
-
-Empfohlener RC-Workflow ohne vorzeitigen `main`-Merge:
-
-```bash
-# Option A: direkt vom Feature-Branch
-git checkout bellgardtbugs
-npm run release:test -- --bugfix
-
-# Option B: erst nach dev mergen, dann RC von dev
-git checkout dev
-git merge bellgardtbugs
-git push origin dev
-npm run release:test -- --bugfix
-```
-
-Hinweis:
-
-- der RC-Tag zeigt auf den Commit des aktuellen Branches; GitHub Actions baut genau diesen Stand
-- der Version-Bump-Commit bleibt auf dem RC-Branch und muss später mit nach `dev`/`main` gemerged werden
-- Live-Promotion (`release:live`) bleibt bewusst nur auf `main`
+- RC-Builds verwenden eine eigene App-ID (`com.broadify.bridge.rc`) und einen eigenen App-Namen (`Broadify Bridge RC`), damit sie die Live-App bei der Installation nicht ersetzen
+- Auf dem Windows-Runner setzt der Workflow für RC-Tags `BROADIFY_PGM_WINDOWS=1` (ADR-0015); Stable-Builds setzen den Schalter nie
 
 Relay-Routing:
 
-- `release:test` bzw. `vX.Y.Z-rc.N` nutzt `RELAY_URL_RC` und `BRIDGE_RELAY_JWKS_URL_RC`
-- `release:live` bzw. `vX.Y.Z` nutzt `RELAY_URL` und `BRIDGE_RELAY_JWKS_URL`
+- `vX.Y.Z-rc.N` nutzt `RELAY_URL_RC` und `BRIDGE_RELAY_JWKS_URL_RC`
+- `vX.Y.Z` nutzt `RELAY_URL` und `BRIDGE_RELAY_JWKS_URL`
 - die gepackte App überschreibt diese releaseverwalteten Werte bewusst gegen alte `userData/.env`-Werte, damit ein installierter Live-Build einen RC-Build nicht auf Production zurückzieht
 
 Web-App-Routing:
@@ -122,6 +80,66 @@ Web-App-Routing:
 - der Schritt „Prepare Bridge config for packaging" schreibt den Wert als `PRODUCTION_STUDIO_CONTROL_WEBAPP_URL` in `apps/bridge/dist/.env` (gepackt unter `resources/bridge/dist/.env`); `test-release.yml` schreibt immer die Dev-Web-App
 - `PRODUCTION_STUDIO_CONTROL_WEBAPP_URL` ist wie die Relay-Werte releaseverwaltet (`src/electron/services/env-loader.ts`) und gewinnt über `userData/.env`; Vertrag gepinnt in `scripts/release-webapp-url-contract.test.cjs` (`npm run test:release-contracts`)
 - derselbe Schlüssel ist die Plattform-Adresse des Aufnahme-Uploads der Bridge (ADR-0011, `resolvePlatformApiUrl()` in `apps/bridge/src/config.ts`): ein RC-Build lädt Aufnahmen zur Dev-Web-App, ein Live-Build zu `app.broadify.de`. Der Wert muss eine öffentliche https-URL auf Port 443 sein, sonst ist der Upload auf dieser Bridge nicht verfügbar. Hochgeladen wird erst nach Opt-in des Nutzers; `POSTPRO_API_URL` (Session-Event-Log, ADR-0008) bleibt davon getrennt und wird von keinem Release gesetzt
+
+## Versionierung
+
+- Semantic Versioning: Major (Breaking Changes), Minor (neue Features), Patch (Bugfixes); RC-Stände tragen das Suffix `-rc.N`.
+- Die Version steht in `package.json` und `package-lock.json`. Tags haben das Format `v{VERSION}`, z. B. `v0.27.4` oder `v0.27.4-rc.1`.
+- Stand heute: `package.json` steht auf `0.27.3-rc.36`. `v0.27.3` wurde bereits am 2026-10-17 veröffentlicht; die RC-Reihe `0.27.3-rc.N` läuft seitdem auf `dev` weiter. Vor dem nächsten Stable muss deshalb die Versionsbasis angehoben werden (`--bugfix` oder `--feature`), siehe „Stable-Release".
+
+## RC-Release (Standardweg)
+
+RCs entstehen auf `dev` über einen Release-Branch und einen Pull Request. Der Tag sitzt auf dem Merge-Commit.
+
+1. Release-Branch von `dev` anlegen: `chore/release-v<version>`, z. B. `chore/release-v0.27.3-rc.37`.
+2. Version in `package.json` und `package-lock.json` setzen (z. B. `npm version --no-git-tag-version 0.27.3-rc.37`) und committen: `chore(release): v0.27.3-rc.37`.
+3. Pull Request nach `dev` öffnen und mergen.
+4. Annotierten Tag auf den Merge-Commit setzen und pushen:
+
+```bash
+git checkout dev
+git pull origin dev
+git tag -a v0.27.3-rc.37 -m "v0.27.3-rc.37"
+git push origin v0.27.3-rc.37
+```
+
+5. Workflow `Release Build` und das Pre-Release prüfen (siehe „Release verifizieren").
+
+Ist ein RC-Tag fehlerhaft, wird eine neue RC-Nummer vergeben. Ein veröffentlichter Tag wird nicht überschrieben (siehe „Häufige Probleme").
+
+## Stable-Release
+
+Für Stable-Releases gibt es das Skript `scripts/push-release.mjs`:
+
+```bash
+# Stable mit Patch-Bump (aus 0.27.3-rc.36 wird 0.27.4)
+npm run release:live -- --bugfix
+
+# Stable mit Minor-Bump (aus 0.27.3-rc.36 wird 0.28.0)
+npm run release:live -- --feature
+
+# Ablauf nur anzeigen
+npm run release:live -- --bugfix --dry-run
+```
+
+Verhalten des Skripts:
+
+- läuft nur auf Branch `main` und nur auf sauberem Working Tree
+- führt zuerst lokal `npm run build` aus; schlägt der Build fehl, wird weder die Version geändert noch ein Tag erstellt
+- setzt die Version, erstellt den Commit `chore(release): cut vX.Y.Z` und den annotierten Tag, pusht `main` und den Tag
+- bricht ab, wenn der Ziel-Tag lokal schon existiert
+
+Hinweise zum heutigen Stand:
+
+- `npm run release:live` ohne Bump-Schalter würde aus `0.27.3-rc.36` den Tag `v0.27.3` bilden, der bereits existiert. Der nächste Stable braucht `--bugfix` oder `--feature`.
+- `main` endet am 2026-10-17 (`v0.27.3`) und liegt 619 Commits hinter `dev`. Bevor das Skript auf `main` laufen kann, muss der Stand von `dev` nach `main` gebracht werden. Dieser Schritt ist ein Merge und wird bewusst entschieden; ein fester Ablauf dafür ist nicht festgelegt.
+- Ein Stable-Build spricht das Production-Relay und öffnet `app.broadify.de`. Relay und Web-App müssen in Produktion auf einem dazu passenden Stand sein.
+
+Das Skript kennt auch `npm run release:test` (RC-Tag direkt vom aktuellen Branch, mit direktem Push auf diesen Branch). Für RCs auf `dev` gilt der Weg über den Pull Request oben.
+
+## Manueller Workflow-Lauf: Warnung
+
+`Release Build` lässt sich in GitHub Actions auch über „Run workflow" starten. Die Eingabe `test_mode` steht standardmäßig auf `false`. Dann läuft der Job `release` und veröffentlicht ein Release mit `tag_name` gleich dem Branch-Namen; ohne `-rc.` im Namen wird es als Stable gebaut und nicht als Pre-Release markiert. Für Testbuilds ohne Veröffentlichung den Workflow `Test Release Build` (`.github/workflows/test-release.yml`) nutzen.
 
 ## DeckLink Helper Hosting (ohne SDK) - Einmalig vorbereiten
 
@@ -199,8 +217,8 @@ GitHub-Secrets fuer den Release-Workflow:
 
 - `SDL2_MACOS_URL_ARM64`
 - `SDL2_MACOS_SHA256_ARM64`
-- `SDL2_MACOS_URL_X64`
-- `SDL2_MACOS_SHA256_X64`
+
+`SDL2_MACOS_URL_X64` und `SDL2_MACOS_SHA256_X64` sind derzeit ungenutzt (kein macOS-x64-Build im Release-Workflow).
 
 Hinweis:
 
@@ -235,9 +253,8 @@ GitHub-Secrets fuer den Release-Workflow:
 
 Hinweis:
 
-- Diese Secrets sind fuer produktive Release-Builds **dringend empfohlen**.
-- Ohne Secrets faellt CI auf den langsamen DMG-Fallback zurueck (LibreOffice wird bei jedem Build neu extrahiert und von electron-builder neu signiert).
-- Mit Secrets laedt CI nur das pre-signed Tarball; `electron-builder` signiert `LibreOffice.app` nicht erneut.
+- Diese Secrets sind in `release.yml` und `test-release.yml` Pflicht: ohne sie bricht der macOS-Job im Schritt „Validate macOS release secrets" ab.
+- CI laedt nur das pre-signed Tarball; `electron-builder` signiert `LibreOffice.app` nicht erneut (`signIgnore` in `electron-builder.json`).
 
 ### Schritt C: SHA256 berechnen (lokal)
 
@@ -256,11 +273,6 @@ shasum -a 256 apps/bridge/native/decklink-helper/decklink-helper-arm64
    - `SDL2_MACOS_SHA256_ARM64` = SHA256 aus der Workflow-Zusammenfassung
    - `PRESENTATION_RUNTIME_URL_ARM64` = URL aus dem Workflow **Build Presentation Runtime macOS Asset**
    - `PRESENTATION_RUNTIME_SHA256_ARM64` = SHA256 aus der Workflow-Zusammenfassung
-
-Falls spaeter ein Intel-macOS-Build dazukommt:
-
-- `SDL2_MACOS_URL_X64`
-- `SDL2_MACOS_SHA256_X64`
 
 ### Schritt E: Test-Run (optional, manuell)
 
@@ -345,119 +357,29 @@ Der Display Helper wird **nicht** separat gehostet wie der DeckLink Helper. Er w
 - **Fail-Fast Check:** `scripts/verify-release-artifacts.sh --arch x64` verlangt die gestagten DLLs vor `electron-builder`.
 - **Packaging:** `electron-builder.config.cjs` kopiert den Satz nach `resources/native/display-helper/` und `resources/native/meeting-helper/` (Dopplung gewollt: Windows sucht zuerst im Exe-Ordner).
 - **Dependency-Gate:** Workflow-Step „Verify Windows native helper dependencies (dumpbin)" nach „Build Electron App" ruft `scripts/verify-windows-native-dependencies.cjs` auf: `dumpbin /DEPENDENTS` auf jede gepackte Helfer-Exe/-DLL; jeder Import muss eine Windows-System-DLL (Allowlist in `scripts/lib/windows-native-dependency-policy.cjs`) oder eine Datei im selben Ordner sein. So fällt eine fehlende CRT-DLL auch auf einem Runner **mit** Redistributable auf.
-- **Signaturen:** Die CRT-DLLs tragen Microsofts Authenticode-Signatur und werden **nicht** mit dem Broadify-Zertifikat nachsigniert (nicht in `scripts/sign-windows-native-resources.cjs`). `scripts/verify-windows-release-signatures.ps1` prüft Existenz, gültige Signatur und Signer `CN=Microsoft Corporation`; beide Smoke-Tests (MSI, NSIS) verlangen die installierten Dateien.
+- **Signaturen:** Die CRT-DLLs tragen Microsofts Authenticode-Signatur und werden **nicht** mit dem Broadify-Zertifikat nachsigniert (nicht in `scripts/sign-windows-native-resources.cjs`). `scripts/verify-windows-release-signatures.ps1` prüft Existenz, gültige Signatur und Signer mit `O=Microsoft Corporation` im Subject (der CN der VC-Runtime kann `Microsoft Windows` lauten); beide Smoke-Tests (MSI, NSIS) verlangen die installierten Dateien.
 - **Contract-Tests:** `npm run test:release-contracts` (`scripts/windows-vc-runtime.test.cjs`, `scripts/windows-native-dependencies.test.cjs`).
-- **Opt-in `pgm-helper.exe`:** Nur mit dem Build-Schalter `BROADIFY_PGM_WINDOWS=1` kommt ein dritter Helfer-Ordner `native/pgm-helper` dazu, zusammen mit der Exe im Paket, in der Signierliste und in `scripts/verify-release-artifacts.sh`. Der Schalter ist standardmäßig aus, und kein Release-Workflow setzt ihn: Ohne ihn gilt alles oben unverändert. Einzelheiten, Opt-in-Build und Vertragstest (`scripts/pgm-helper-windows-release-contract.test.cjs`): `docs/bridge/features/pgm-live-preview-windows.md`, Abschnitt „Paketierung (D10)".
+- **Opt-in `pgm-helper.exe`:** Nur mit dem Build-Schalter `BROADIFY_PGM_WINDOWS=1` kommt ein dritter Helfer-Ordner `native/pgm-helper` dazu, zusammen mit der Exe im Paket, in der Signierliste und in `scripts/verify-release-artifacts.sh`. Der Schalter ist standardmäßig aus. Stable-Builds setzen ihn nie; RC-Builds auf Windows setzen ihn im Workflow (`release.yml`, Schritt „Resolve release channel and relay config", ADR-0015). Ohne ihn gilt alles oben unverändert. Einzelheiten, Opt-in-Build und Vertragstest (`scripts/pgm-helper-windows-release-contract.test.cjs`): `docs/bridge/features/pgm-live-preview-windows.md`, Abschnitt „Paketierung (D10)".
 
-## Release-Prozess
+## Release verifizieren
 
-### Schritt 1: Feature-Branch zu dev mergen
+1. GitHub → **Actions**: Workflow **Release Build** läuft mit zwei parallelen Builds (macOS ARM64, Windows x64).
+2. GitHub → **Releases**: Es gibt ein Release `Release v<version>` mit diesen Artefakten:
+   - `Broadify-Bridge-<version>-arm64.dmg` (macOS Apple Silicon)
+   - `Broadify-Bridge-<version>-arm64.zip` (macOS Updater-Paket)
+   - `Broadify-Bridge-<version>-x64.exe` (Windows NSIS Installer, primär für Auto-Update)
+   - `Broadify-Bridge-<version>-x64.msi` (Windows MSI, für manuelle Kundeninstallation)
+   - dazu Update-Metadaten (`*.yml`) und `*.blockmap`
 
-```bash
-# Auf Feature-Branch arbeiten und committen
-git checkout feature-branch-name
-git add .
-git commit -m "feat: your feature description"
-
-# Zu dev wechseln und mergen
-git checkout dev
-git pull origin dev
-git merge feature-branch-name
-git push origin dev
-```
-
-### Schritt 2: dev zu main mergen
-
-```bash
-# Zu main wechseln
-git checkout main
-
-# Aktuellen Stand von GitHub holen
-git pull origin main
-
-# dev Branch mergen
-git merge dev
-
-# Änderungen pushen
-git push origin main
-```
-
-**Alternative:** Pull Request auf GitHub erstellen und über die Web-UI mergen.
-
-### Schritt 3: Version in package.json aktualisieren
-
-```bash
-# package.json öffnen und Version aktualisieren
-# z.B. von "0.0.0" zu "0.1.0"
-
-# Änderung committen (falls noch nicht geschehen)
-git add package.json
-git commit -m "chore: bump version to 0.1.0"
-git push origin main
-```
-
-### Schritt 4: Tag erstellen und pushen
-
-**WICHTIG:** Der Tag muss auf dem aktuellen `main` Branch erstellt werden, damit der GitHub Actions Workflow ausgeführt wird.
-
-```bash
-# Sicherstellen, dass du auf main bist
-git checkout main
-
-# Aktuellen Stand holen
-git pull origin main
-
-# Tag erstellen
-git tag -a v0.7.0 -m "Release version 0.7.0"
-
-# Tag zu GitHub pushen
-git push origin v0.7.0
-```
-
-### Schritt 4a: Optionaler Produktions-Test per RC-Tag
-
-Wenn du einen echten, signierten und downloadbaren Testbuild brauchst, aber noch kein Update für aktive Nutzer auslösen willst:
-
-```bash
-git checkout main
-git pull origin main
-git tag -a v0.7.0-rc.1 -m "RC version 0.7.0-rc.1"
-git push origin v0.7.0-rc.1
-```
-
-Ergebnis:
-
-- GitHub erstellt ein `prerelease`
-- die App läuft auf dem Updater-Kanal `rc`
-- produktive Installationen auf `latest` bleiben unberührt
-- nach erfolgreichem Live-Test veröffentlichst du separat `v0.7.0`
-
-### Schritt 5: GitHub Actions Workflow prüfen
-
-1. Gehe zu deinem GitHub Repository
-2. Klicke auf den Tab **"Actions"**
-3. Du solltest einen laufenden Workflow **"Release Build"** sehen
-4. Die unterstützten Release-Builds laufen parallel:
-   - macOS ARM64 (Apple Silicon)
-   - Windows x64
-
-### Schritt 6: Release verifizieren
-
-Nach Abschluss der Builds (ca. 10-20 Minuten):
-
-1. Gehe zu **"Releases"** im Repository
-2. Es sollte ein Release **"v0.1.0"** mit allen Download-Links geben
-3. Prüfe, ob beide unterstützten Plattformen erfolgreich gebaut wurden:
-   - `broadify-bridge-0.1.0-arm64.dmg` (macOS Apple Silicon)
-   - `Broadify-Bridge-0.1.0-arm64.zip` (macOS Updater-Paket)
-   - `Broadify-Bridge-0.1.0-x64.exe` (Windows NSIS Installer, primär für Auto-Update)
-   - `Broadify-Bridge-0.1.0-x64.msi` (Windows MSI, bevorzugt für manuelle Kundeninstallation)
+Im RC-Kanal heißen die Artefakte `Broadify-Bridge-RC-<version>-<arch>.<ext>` (`electron-builder.config.cjs`).
 
 Für Windows zusätzlich prüfen:
 
+- Der Workflow-Schritt `Verify Windows native helper dependencies (dumpbin)` ist erfolgreich.
 - Der Workflow-Schritt `Assert Windows installer artifacts` ist erfolgreich.
+- Der Workflow-Schritt `Smoke test Windows unpacked display helper` ist erfolgreich.
 - Der Workflow-Schritt `Verify Windows signatures` ist erfolgreich für `.exe` und `.msi`.
-- Der Workflow-Schritt `Smoke test Windows MSI install` ist erfolgreich.
+- Die Workflow-Schritte `Smoke test Windows MSI install` und `Smoke test Windows NSIS install` sind erfolgreich.
 - `latest.yml` verweist auf die NSIS-`.exe`; die `.msi` ist nur manueller Download.
 
 Für macOS zusätzlich prüfen:
@@ -470,138 +392,40 @@ Für RC-Releases zusätzlich prüfen:
 - die installierte App zeigt im Updater-Dialog den Kanal `rc`
 - produktive Geräte auf `latest` sehen kein neues Update
 
+## Auto-Update und Download-Assets
+
+- **Kein Auto-Update aus MSI-Installationen**: Die MSI enthält den NSIS-Elevate-Helper (`resources\elevate.exe`) nicht; die App erkennt daran eine MSI-/Portable-Installation, deaktiviert den Updater (Status `disabled`, `errorCode: "msi_install"`) und zeigt im Update-Dialog den Hinweis, die aktuelle `.exe` zu installieren. Ein NSIS-Update über eine MSI-Installation würde sonst die App ohne Installation beenden bzw. ein zweites Produkt registrieren.
+- **Download-Links der Web-App**: Die Web-App liest die Releases über die GitHub Releases API (`broadify-webapp`: `app/api/github/release/route.ts`, Env `GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`). Stable kommt aus `releases/latest` (liefert keine Pre-Releases), RC aus der Release-Liste (erstes Pre-Release mit Tag-Endung `-rc.N`).
+- **Filter-Regeln für Download-Assets**: Die API liefert alle Assets. Verwendet werden `.dmg`, `.exe` und `.msi`; `.blockmap` (Delta-Updates) und `.yml`/`.yaml` (Update-Metadaten) werden ignoriert. Für Windows ist die `.exe` (NSIS-Installer mit Auto-Update) der Standard-Download; die `.msi` ist das Paket für IT-Verteilung ohne Auto-Update. MSI-Installationen aktualisieren sich nicht selbst: neue Versionen werden dort manuell über die `.msi` eingespielt oder einmalig auf die `.exe` gewechselt (MSI deinstallieren, `.exe` installieren).
+- **Offene Frage (privates Repo)**: Der Updater sendet nur dann einen GitHub-Token mit, wenn `BROADIFY_UPDATER_GITHUB_TOKEN` gesetzt ist (`src/electron/services/app-updater.ts`). Der Release-Workflow schreibt keinen Token in die gepackte `.env`. Ob das Release-Repo öffentlich bleibt oder ein Token verteilt werden muss, ist nicht dokumentiert entschieden.
+
 ## Häufige Probleme und Lösungen
 
-### Problem: Tag wurde auf falschem Commit erstellt
+### Problem: Nach dem Tag-Push startet kein Workflow-Run
 
-**Symptom:** GitHub Actions zeigt keine Workflow-Runs.
+Der Workflow startet bei jedem Tag `v*`. Startet kein Run, beginnt der Tag nicht mit `v` oder der getaggte Commit enthält `.github/workflows/release.yml` nicht.
 
-**Lösung:** Tag löschen und neu erstellen:
+### Problem: Tag sitzt auf dem falschen Commit oder das Release ist fehlerhaft
 
-```bash
-# Tag lokal löschen
-git tag -d v0.1.0
-
-# Tag auf GitHub löschen (falls vorhanden)
-git push origin :refs/tags/v0.1.0
-
-# Zu main wechseln und aktuell sein
-git checkout main
-git pull origin main
-
-# Tag neu erstellen
-git tag -a v0.10.0 -m "Version update 0.10.0"
-
-# Tag pushen
-git push origin v0.10.0
-```
-
-### Problem: Workflow-File fehlt auf main
-
-**Symptom:** Workflow wird nicht ausgeführt.
-
-**Lösung:** Workflow-File zu main bringen:
-
-```bash
-# Workflow-File von dev/feature-branch holen
-git checkout dev
-git checkout dev -- .github/workflows/release.yml
-
-# Zu main wechseln
-git checkout main
-git add .github/workflows/release.yml
-git commit -m "chore: add release workflow"
-git push origin main
-```
-
-### Problem: Tag existiert bereits auf GitHub
-
-**Lösung:** Tag mit Force-Push überschreiben:
-
-```bash
-# Tag lokal löschen
-git tag -d v0.1.0
-
-# Tag auf aktuellen Commit neu erstellen
-git checkout main
-git tag -a v0.1.0 -m "Release version 0.1.0"
-
-# Force-push des Tags
-git push origin v0.1.0 --force
-```
-
-## Schnellreferenz - Kompletter Release-Prozess
-
-```bash
-# 1. Feature-Branch zu dev mergen
-git checkout dev
-git pull origin dev
-git merge feature-branch-name
-git push origin dev
-
-# 2. dev zu main mergen
-git checkout main
-git pull origin main
-git merge dev
-git push origin main
-
-# 3. Version in package.json aktualisieren (manuell)
-# package.json: "version": "0.1.0"
-
-# 4. Version-Update committen (falls nötig)
-git add package.json
-git commit -m "chore: bump version to 0.1.0"
-git push origin main
-
-# 5. Tag erstellen und pushen
-git checkout main
-git pull origin main
-git tag -a v0.1.0 -m "Release version 0.1.0"
-git push origin v0.1.0
-
-# 6. GitHub Actions prüfen
-# → Repository → Actions → "Release Build" sollte laufen
-
-# 7. Release verifizieren (nach 10-20 Minuten)
-# → Repository → Releases → v0.1.0 sollte mit allen Downloads vorhanden sein
-```
-
-## Versionierung
-
-### Semantic Versioning
-
-- **Major** (z.B. `1.0.0`): Breaking Changes
-- **Minor** (z.B. `0.1.0`): Neue Features, rückwärtskompatibel
-- **Patch** (z.B. `0.0.1`): Bugfixes, rückwärtskompatibel
-
-### Git Tags Format
-
-Tags müssen dem Format `v{VERSION}` entsprechen:
-
-- `v1.0.0` für Major Release
-- `v0.1.0` für Minor Release
-- `v0.0.1` für Patch Release
+Neue Versionsnummer vergeben (bei RCs die nächste RC-Nummer) und neu taggen. Einen bereits gepushten Tag nicht per Force-Push überschreiben: der Workflow liefe erneut und würde ein veröffentlichtes Release überschreiben, aus dem Installationen ihre Updates ziehen.
 
 ## Checkliste vor Release
 
 - [ ] Alle Features sind auf `dev` gemerged
-- [ ] Tests laufen erfolgreich
-- [ ] Version in `package.json` ist aktualisiert
-- [ ] CHANGELOG.md ist aktualisiert (optional)
-- [ ] Workflow-File (`.github/workflows/release.yml`) ist auf `main`
-- [ ] `main` Branch ist aktuell (`git pull origin main`)
-- [ ] RC-Tags können von `dev` oder Feature-Branches erstellt werden
-- [ ] Live-Tags werden nur auf `main` erstellt
-- [ ] GitHub Secrets gesetzt: DeckLink URLs/Hashes, ggf. `APPLE_SIGNING_IDENTITY`, `BRIDGE_RELAY_JWKS_URL`
+- [ ] Tests laufen erfolgreich (`npm run test`)
+- [ ] Version in `package.json` und `package-lock.json` ist gesetzt und passt zum Tag
+- [ ] Tag beginnt mit `v`; RC-Tags enthalten `-rc.N`, Stable-Tags tragen kein Suffix
+- [ ] RC: Tag sitzt auf dem Merge-Commit des Release-PRs auf `dev`
+- [ ] Stable: Versionsbasis angehoben, Skript läuft auf `main`
+- [ ] GitHub Secrets für beide Jobs und den Kanal sind gesetzt (siehe „Voraussetzungen")
 
 ## Nach dem Release
 
 1. **Web-App Integration:** Download-Links sind über GitHub Releases API verfügbar
 2. **Monitoring:** Prüfe GitHub Actions Logs auf Fehler
 3. **Testing:** Teste Downloads für alle Plattformen
-4. **Dokumentation:** Aktualisiere Release Notes falls nötig
 
 ## Weitere Informationen
 
-- [RELEASES.md](./RELEASES.md) - Detaillierte Release-Dokumentation
-- [WEB_APP_INTEGRATION.md](./WEB_APP_INTEGRATION.md) - Integration in Web-App
+- [SHORT_RELEASE_PROCESS.md](./SHORT_RELEASE_PROCESS.md) - Spickzettel der Befehle
+- [signing/apple-signing.md](./signing/apple-signing.md), [signing/windows-signing.md](./signing/windows-signing.md) - Signierung

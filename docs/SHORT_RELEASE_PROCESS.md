@@ -1,5 +1,9 @@
 # Short Release Process
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
+Spickzettel der Befehle. Verbindlich ist [RELEASE_PROCESS.md](./RELEASE_PROCESS.md) (Ablauf, alle Pflicht-Secrets, Warnungen).
+
 ## DeckLink Helper
 
 ```bash
@@ -60,12 +64,10 @@ npm run prepare:presentation-runtime-macos-release
 
 Details: `apps/bridge/vendor/presentation-runtime/DEPLOY.md`
 
-Benötigte GitHub-Secrets (für schnelle Release-Builds):
+Benötigte GitHub-Secrets (Pflicht im Release-Workflow):
 
 - `PRESENTATION_RUNTIME_URL_ARM64`
 - `PRESENTATION_RUNTIME_SHA256_ARM64`
-
-Ohne diese Secrets baut CI weiterhin über den langsamen DMG-Fallback.
 
 ## RC / Test Release
 
@@ -74,21 +76,18 @@ Benötigte GitHub-Secrets:
 - `RELAY_URL_RC`
 - `BRIDGE_RELAY_JWKS_URL_RC`
 
-Branch-Regel:
-
-- `release:test` auf `main`, `dev` oder Feature-Branches
-- `release:live` nur auf `main`
-
-### Bugfix
+Standardweg (Release-Branch, Pull Request nach `dev`, Tag auf dem Merge-Commit):
 
 ```bash
-npm run release:test -- --bugfix
-```
-
-### Feature
-
-```bash
-npm run release:test -- --feature
+git checkout dev && git pull origin dev
+git checkout -b chore/release-v0.27.3-rc.37
+npm version --no-git-tag-version 0.27.3-rc.37
+git commit -am "chore(release): v0.27.3-rc.37"
+git push origin chore/release-v0.27.3-rc.37
+# Pull Request nach dev öffnen und mergen, danach:
+git checkout dev && git pull origin dev
+git tag -a v0.27.3-rc.37 -m "v0.27.3-rc.37"
+git push origin v0.27.3-rc.37
 ```
 
 ## Live Release
@@ -97,6 +96,8 @@ Benötigte GitHub-Secrets:
 
 - `RELAY_URL`
 - `BRIDGE_RELAY_JWKS_URL`
+
+Nur auf `main`. Die Versionsbasis `0.27.3` ist bereits veröffentlicht, der nächste Stable braucht einen Bump-Schalter.
 
 ### Bugfix
 
@@ -110,16 +111,8 @@ npm run release:live -- --bugfix
 npm run release:live -- --feature
 ```
 
-## RC Continuation / Promotion
-
-### Next RC Tag
+### Nur anzeigen
 
 ```bash
-npm run release:test
-```
-
-### Promote Current RC to Live Tag
-
-```bash
-npm run release:live
+npm run release:live -- --bugfix --dry-run
 ```

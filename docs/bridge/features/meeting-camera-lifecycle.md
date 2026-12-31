@@ -1,6 +1,7 @@
 # Meeting-Kamera: Lebenszyklus, warmer Wechsel und Wiederherstellung
 
-Stand 2026-12-11 (Branch `fix/camera-stall-slow-start`, ADR-0012). Beschreibt, wie der
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586); Inhalt
+bis 2026-12-14 (ADR-0012). Beschreibt, wie der
 Meeting-Helper Kameras oeffnet, zwischen ihnen wechselt und sie nach einem Ausfall
 zurueckholt. Die Windows-Aufnahme (MediaFoundation) ist in
 `docs/bridge/subsystems/output-helper.md` beschrieben und hier unveraendert.

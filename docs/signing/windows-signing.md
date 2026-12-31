@@ -1,4 +1,4 @@
-Stand: 19. Juni 2026.
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## 1. Außerhalb vom Code: Azure Artifact Signing einrichten
 
@@ -27,6 +27,14 @@ In `electron-builder.json` unter `win` muss NSIS plus MSI aktiv sein. NSIS bleib
       "TimestampRfc3161": "http://timestamp.acs.microsoft.com",
       "TimestampDigest": "SHA256"
     }
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": true,
+    "packElevateHelper": true,
+    "allowToChangeInstallationDirectory": true,
+    "runAfterFinish": false,
+    "include": "build/windows-installer.nsh"
   },
   "msi": {
     "oneClick": false,
@@ -61,7 +69,8 @@ Als GitHub-Secrets setzen und im Windows-Build-Job (`.github/workflows/release.y
      `AZURE_CODE_SIGNING_*`-Variablen fehlt oder leer ist
      (`scripts/lib/resolve-windows-signing-policy.cjs`). Es entsteht kein stiller,
      unsignierter Installer mehr, und `app-update.yml` kann nicht ohne `publisherName`
-     ausgeliefert werden.
+     ausgeliefert werden. Der Release-Workflow verlangt zusätzlich `AZURE_TENANT_ID`,
+     `AZURE_CLIENT_ID` und `AZURE_CLIENT_SECRET` (Schritt „Validate Windows release secrets").
    - **Lokaler unsignierter Build (nur Entwicklung):** explizit per
      `BROADIFY_ALLOW_UNSIGNED_WINDOWS_BUILD=1 npm run dist:win` freischalten. Der Build
      meldet dann `[Signing] Windows signing policy: unsigned_opt_out (missing: …)` auf
@@ -71,11 +80,10 @@ Als GitHub-Secrets setzen und im Windows-Build-Job (`.github/workflows/release.y
      `not_applicable` protokolliert, der Build läuft normal weiter. Im CI greift zusätzlich
      der Secret-Guard in `.github/workflows/release.yml`; die Opt-out-Variable wird dort
      nicht gesetzt.
-4. Der Build muss vor `electron-builder` alle Windows-Runtime-Artefakte prüfen (`display-helper.exe`, `meeting-helper.exe`, `onnxruntime.dll`, MODNet-Modell, FrameBus-Addon).
-5. `scripts/sign-windows-native-resources.cjs` signiert nach dem Packen gezielt
-   `display-helper.exe`, `SDL2.dll`, `atem-usb-helper.exe`, `meeting-helper.exe`,
-   `onnxruntime.dll` und das FrameBus-Addon `framebus.node`
-   (vollständige Liste: `WINDOWS_NATIVE_RESOURCES` im Skript).
+4. Der Build prüft vor `electron-builder` die Windows-Runtime-Artefakte (`scripts/verify-release-artifacts.sh --arch x64` in `dist:win`).
+5. `scripts/sign-windows-native-resources.cjs` signiert nach dem Packen gezielt die
+   nativen Helfer, DLLs und das FrameBus-Addon. Maßgeblich ist die Liste
+   `WINDOWS_NATIVE_RESOURCES` im Skript; in RC-Builds kommt `pgm-helper.exe` dazu.
    `verify-windows-release-signatures.ps1` prüft danach **jede** gepackte `.exe` —
    ein neuer Helper muss also immer in diese Liste aufgenommen werden.
    Auch Node-Addons (`.node`) sind PE-DLLs: Windows Smart App Control und WDAC
@@ -105,10 +113,12 @@ Zusätzlich prüft der Windows-Workflow:
 - MSI lässt sich silent in ein temporäres Verzeichnis installieren und enthält die nativen Runtime-Dateien
 - die nativen Runtime-DLLs `SDL2.dll`, `onnxruntime.dll` (plus
   `onnxruntime_providers_shared.dll`, `DirectML.dll`) und das FrameBus-Addon
-  `framebus.node` besitzen eine gültige Authenticode-Signatur
+  `framebus.node` besitzen eine gültige Authenticode-Signatur. Die Pflichtliste des
+  Prüfskripts umfasst nur diese fünf Dateien; die OpenVINO-/TBB-DLLs und
+  `broadify-vcam.dll` stehen dort nicht (sie werden signiert, aber nicht einzeln geprüft)
 - die MSVC-Runtime-DLLs neben beiden Helfern (`Microsoft.VC143.CRT`-Satz, Liste in
   `scripts/lib/windows-vc-runtime.cjs`) existieren, tragen eine gültige Authenticode-Signatur
-  und der Signer ist `CN=Microsoft Corporation`. Diese DLLs werden **nicht** mit dem
+  und der Signer trägt `O=Microsoft Corporation` im Subject (der CN kann `Microsoft Windows` lauten). Diese DLLs werden **nicht** mit dem
   Broadify-Zertifikat nachsigniert (sie stehen bewusst nicht in
   `scripts/sign-windows-native-resources.cjs`); `Get-AuthenticodeSignature` in
   `scripts/verify-windows-release-signatures.ps1` schlägt fehl, falls doch jemand sie

@@ -1,14 +1,35 @@
 # VCam Local Commands
 
-Diese Commands immer zeilenweise kopieren. Lange Pfade nicht manuell umbrechen.
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
-## 1. In den VCam-Ordner wechseln
+Diese Commands immer zeilenweise kopieren. Lange Pfade nicht manuell umbrechen.
+`<repo>` steht fuer den lokalen Checkout von `broadify-bridge`.
+
+## 1. Standardweg: Skripte
 
 ```bash
-cd /Users/dennisschaible/Desktop/Coding/broadify-bridge/apps/bridge/native/vcam-helper
+cd <repo>
 ```
 
-## 2. Xcode-Projekt generieren und oeffnen
+```bash
+npm run build:vcam-helper
+```
+
+```bash
+npm run setup:vcam-helper
+```
+
+`setup:vcam-helper` installiert die App nach `/Applications/BroadifyVCam.app`
+(`install:vcam-helper`) und prueft sie danach (`verify:vcam-helper`). Die
+Extension muss einmal in der App aktiviert werden (Schritt 5 und 6).
+
+Die Schritte 2 bis 4 und 8 beschreiben die Alternative ueber Xcode fuer Debug-Builds.
+
+## 2. Alternative (Debug-Build): Xcode-Projekt generieren und oeffnen
+
+```bash
+cd <repo>/apps/bridge/native/vcam-helper
+```
 
 ```bash
 xcodegen generate
@@ -43,7 +64,7 @@ cp -R "$VCAM_APP" "/Applications/BroadifyVCam.app"
 ## 5. VCam-App oeffnen
 
 Wichtig: Immer nur die installierte Kopie unter `/Applications` starten.
-Nicht aus Xcode DerivedData oder dem Repo-Build-Ordner oeffnen — macOS aktiviert
+Nicht aus Xcode DerivedData oder dem Repo-Build-Ordner oeffnen: macOS aktiviert
 System Extensions aus dem Bundle der **laufenden** Parent-App.
 
 ```bash
@@ -67,15 +88,17 @@ Systemdialog automatisch (Button: Open System Settings).
 systemextensionsctl list | grep broadify
 ```
 
-## 7. Bridge mit VCam-Pfad starten
+## 7. Bridge starten
 
 ```bash
-cd /Users/dennisschaible/Desktop/Coding/broadify-bridge
+cd <repo>
 ```
 
 ```bash
-BRIDGE_VCAM_HELPER_PATH="/Applications/BroadifyVCam.app" npm run dev
+npm run dev
 ```
+
+`dev:electron` setzt `BRIDGE_VCAM_HELPER_PATH=/Applications/BroadifyVCam.app` selbst.
 
 ## 8. Falls der Debug-Build nicht gefunden wird
 

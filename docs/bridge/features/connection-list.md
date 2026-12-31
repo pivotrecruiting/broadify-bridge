@@ -1,5 +1,7 @@
 # Connection list
 
+As of 2026-12-31 (checked against code, bridge v0.27.3-rc.36 / relay main ed40a09 / web app dev 40fbb586)
+
 The bridge owns its connections (ADR-0014). The connection list is where that
 shows: one entry per connection, with what it should be and what it is.
 
@@ -29,8 +31,8 @@ are `off`. Its entry is read-only: `connection_set_desired` answers
 
 The program source (live program preview) is desired from the moment the
 operator selects it until they clear it. Its entry is read-only too
-(`connection_not_switchable`): it is selected with `pgm_select_source` and
-cleared with `pgm_clear_source`, and clearing forgets it. `connected` means
+(`connection_not_switchable`): it is selected with `pgm_source_select` and
+cleared with `pgm_source_clear`, and clearing forgets it. `connected` means
 the helper runs with this source selected; whether the source delivers a
 picture is in the PGM status (`signal`), not in the phase. `waiting` means the
 helper is being started again or the source's device is not listed.

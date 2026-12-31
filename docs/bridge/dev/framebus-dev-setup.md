@@ -1,5 +1,9 @@
 # FrameBus Dev Setup (macOS)
 
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
+Diese Anleitung beschreibt macOS. Das Addon wird auch unter Windows gebaut (`dist:win` ruft `npm run build:framebus`); Windows-Setup siehe `docs/windows-build-guide.md`.
+
 **Ziel**
 FrameBus im Development zuverlässig starten, ohne Production-Builds.
 
@@ -30,18 +34,17 @@ npx node-gyp rebuild
 ```bash
 npm --prefix apps/bridge run build:graphics-renderer
 ```
-- Output-Helper neu bauen:
+- Ausgabe-Helper (nativ) neu bauen:
 ```bash
-npm --prefix apps/bridge run build
+npm run build:display-helper
 ```
+`npm --prefix apps/bridge run build` baut dagegen nur den TypeScript-Teil der Bridge.
 
 **Umgebungsvariablen (Beispiel)**
 ```bash
-BRIDGE_GRAPHICS_RENDERER_SINGLE=1
 BRIDGE_FRAMEBUS_NAME=broadify-framebus-dev
-BRIDGE_FRAMEBUS_FORCE_RECREATE=1
 ```
-FrameBus wird immer genutzt (keine Flags).
+FrameBus wird immer genutzt (keine Flags). `BRIDGE_GRAPHICS_RENDERER=stub` schaltet den Renderer und damit die Frames ab.
 Ohne Override nutzt der Studio-FrameBus 3 Slots; bei Bedarf kann
 `BRIDGE_FRAMEBUS_SLOT_COUNT` explizit gesetzt werden.
 
@@ -50,20 +53,23 @@ Ohne Override nutzt der Studio-FrameBus 3 Slots; bei Bedarf kann
 cd apps/bridge/native/display-helper
 ./build.sh
 ```
-Voraussetzung: `brew install sdl2`
+Voraussetzung: SDL2, entweder per `brew install sdl2` oder per `npm run ensure:sdl2-macos` (gepinntes Bundle bzw. Build aus Source, wie in der Release-Kette).
 
 **Optional**
 - Falls das Addon an einem anderen Ort liegt:
 ```bash
-BRIDGE_FRAMEBUS_NATIVE_PATH=/Users/dennisschaible/Desktop/Coding/broadify-bridge-v2/apps/bridge/native/framebus/build/Release/framebus.node
+BRIDGE_FRAMEBUS_NATIVE_PATH=<repo>/apps/bridge/native/framebus/build/Release/framebus.node
 ```
 
 **Start**
-- Tray/Frontend starten:
+
+Es gibt zwei voneinander unabhaengige Wege. Nicht beide zugleich starten, sonst laufen zwei Bridges.
+
+- Normalweg, Desktop-App mit Bridge: baut Helper, FrameBus und Renderer selbst und startet Electron, das die Bridge als Kindprozess startet.
 ```bash
 npm run dev
 ```
-- Bridge starten:
+- Alternative, Bridge ohne Desktop-App:
 ```bash
 npm --prefix apps/bridge run dev
 ```

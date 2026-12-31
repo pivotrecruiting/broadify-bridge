@@ -1,5 +1,7 @@
 # Production Timeout Dataflows
 
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 
 Diese Datei beschreibt die aktuelle Timeout-Kette zwischen Browser, WebApp API,
@@ -27,21 +29,36 @@ Transport-Liveness und Command-SLAs sind getrennt:
 
 | Command / Klasse | Bridge lokale SLA | Relay ACK | Relay Queue | Relay Execution | Relay gesamt | WebApp API | Browser |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast commands | 8s | 2s | 5s | 12s | 19s | 24s | 28s |
-| `engine_connect` | 11s | 2s | 20s | 18s | 40s | 45s | 49s |
-| `list_outputs` | 11s | 2s | 5s | 15s | 22s | 27s | 31s |
-| Graphics configure/send/update/remove | 16s | 2s | 10s | 20s | 32s | 37s | 41s |
-| Helper-start commands | 30s | 2s | 20s | 35s | 57s | 62s | 66s |
+| Fast commands | 8s | 5s | 5s | 12s | 22s | 27s | 31s |
+| `engine_connect` | 17s | 5s | 20s | 18s | 43s | 48s | 52s |
+| `list_outputs` | 11s | 5s | 5s | 15s | 25s | 30s | 34s |
+| Graphics configure/send/update/remove | 16s | 5s | 10s | 20s | 35s | 40s | 44s |
+| Helper-start commands | 30s | 5s | 20s | 35s | 60s | 65s | 69s |
+
+Der ACK-Timeout ist `ACK_TIMEOUT_MS = 5_000` in `broadify-relay/src/command-timeouts.ts`
+(2s fuehrten zu falschen Delivery-Timeouts). WebApp API = Relay gesamt + 5s
+(mindestens 20s), Browser = API + 4s (`lib/bridge-command-timeouts.ts` im
+WebApp-Repo). Die Zeile gibt die Klasse wieder; einzelne Commands haben in Relay
+und WebApp eigene Queue-Werte.
+
+Sonderbudgets der Bridge-Policy (`relay-command-policy.ts`, Relay-Execution /
+Bridge lokale SLA) und das Relay-Budget, mit dem die WebApp rechnet:
+
+| Command | Relay Execution | Bridge lokale SLA | Relay gesamt (WebApp) |
+| --- | ---: | ---: | ---: |
+| `meeting_recording_pick_path` | 130s | 125s | 138s |
+| `meeting_media_fetch` | 120s | 115s | 128s |
 
 Fast commands umfassen u. a. `get_status`, `engine_get_status`,
 `engine_get_macros`, `graphics_list` und einfache Engine-Aktionen. Helper-start
 umfasst z. B. `engine_vmix_ensure_browser_input`, `meeting_engine_start` und
 `meeting_camera_start`.
 
-Aktiv async umgesetzt ist in diesem Bridge-Repo aktuell
-`engine_vmix_ensure_browser_input`. `meeting_engine_start` und
-`meeting_camera_start` sind in Relay/WebApp als Async-Kandidaten vorbereitet,
-aber in der Bridge noch keine akzeptierten Relay-Commands.
+Als Async-Operation mit `join_existing` laufen in der Bridge
+`engine_vmix_ensure_browser_input`, `meeting_engine_start`,
+`meeting_camera_start` und `meeting_camera_open_set`
+(`relay-command-policy.ts`); alle stehen in der Allowlist
+(`relay-command-allowlist.ts`).
 
 ## Budget: serielle Output-Transition (Bridge lokal)
 
@@ -154,7 +171,7 @@ sequenceDiagram
   Browser->>WebApp: command
   WebApp->>Relay: command
   Relay->>Bridge: command(requestId)
-  Note over Relay: wartet 2s auf command_received
+  Note over Relay: wartet 5s auf command_received
   Relay-->>WebApp: {success:false,code:"delivery_timeout"}
   WebApp-->>Browser: {success:false,code:"delivery_timeout"}
 ```
@@ -366,10 +383,32 @@ Timeout zu bereinigen:
 - `bridge_resync_required`: WebApp-Hooks laden die betroffenen Scopes neu.
   Das Event kann `invalidates` enthalten, z. B. `["engine.status"]`,
   `["graphics"]` oder `["outputs"]`.
+- `bridge_status_snapshot`: Bridge-Status.
 - `engine_status_snapshot`: Engine-State Refresh.
-- `graphics_snapshot`: Graphics-State Refresh.
+- `connections_status_snapshot`: Verbindungsliste (ADR-0014).
 - `outputs_snapshot`: Output-Status; Bridge nutzt Cache und erzwingt keinen
   teuren Device-Refresh.
+- `graphics_snapshot`: Graphics-State Refresh (Studio).
+- `graphics_meeting_snapshot`: Graphics-State der Meeting-Ebenen.
+- `meeting_status_snapshot`: Meeting-State.
+- `streamdeck_status_snapshot`: Stream-Deck-Status.
+
+Die Bridge publiziert diese acht Snapshots nach `bridge_resync_required` in
+`publishResyncSnapshots` (`apps/bridge/src/services/relay-client.ts`).
+
+## Metriken
+
+Im Relay vorhanden (`broadify-relay/src/reliability-metrics.ts`):
+
+- `relay_command_phase_duration_ms_*{phase="ack"}`
+- `relay_command_phase_duration_ms_*{phase="queue"}`
+- `relay_command_phase_duration_ms_*{phase="execution"}`
+- `relay_command_phase_duration_ms_*{phase="total"}`
+- `relay_command_phase_duration_ms_*{phase="operation"}`
+- `relay_command_phase_duration_ms_*{phase="late_result"}`
+- Timeout-Counter: `command_timeout_delivery_total`,
+  `command_timeout_queue_total`, `command_timeout_execution_total`,
+  `command_timeout_late_result_total`
 
 ## Aktuelle Implementierungsorte
 
@@ -386,16 +425,16 @@ Relay:
 
 WebApp:
 
-- `broadify/lib/bridge-command-timeouts.ts`
-- `broadify/app/api/bridges/[bridgeId]/command/route.ts`
-- `broadify/lib/bridge-commands.ts`
-- `broadify/hooks/use-relay-engine-updates.ts`
-- `broadify/hooks/use-relay-graphics-updates.ts`
-- `broadify/hooks/use-relay-meeting-updates.ts`
+- `broadify-webapp/lib/bridge-command-timeouts.ts`
+- `broadify-webapp/app/api/bridges/[bridgeId]/command/route.ts`
+- `broadify-webapp/lib/bridge-commands.ts`
+- `broadify-webapp/hooks/use-relay-engine-updates.ts`
+- `broadify-webapp/hooks/use-relay-graphics-updates.ts`
+- `broadify-webapp/hooks/use-relay-meeting-updates.ts`
 
 ## Kritische Review-Fragen
 
-- Sind `engine_connect` mit 20s Queue-, 18s Execution-SLA und 45s API-SLA ausreichend fuer
+- Sind `engine_connect` mit 20s Queue-, 18s Execution-SLA und 48s API-SLA ausreichend fuer
   reale ATEM/vMix/TriCaster-Netzwerke?
 - Soll `list_outputs` bei kaltem Cache weiterhin eine Bridge-SLA von 11s haben,
   oder braucht Device-Discovery eine eigene laengere Klasse?

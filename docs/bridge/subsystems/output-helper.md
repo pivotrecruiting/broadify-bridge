@@ -1,5 +1,7 @@
 # Bridge Subsystem – Output Adapter & Helper
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Dieses Subsystem liefert gerenderte Frames an die jeweilige Ausgabe. Die Data-Plane ist FrameBus (Shared Memory). Je nach Output-Modus werden passende native Helper genutzt.
 
@@ -31,8 +33,8 @@ sequenceDiagram
 
   GM->>OA: configure/start
   alt DeckLink Output
-    OA->>FB: read RGBA frames
-    OA->>DH: configure/start output session
+    OA->>DH: spawn + args/env (FrameBus params)
+    DH->>FB: read RGBA frames
     DH-->>OA: ready/logs
   else Display Output
     OA->>EH: spawn + args/env (FrameBus params)
@@ -100,7 +102,13 @@ nutzt die bestehende Breite/Hoehe/FPS-Auswahl. Der FrameBus-Reader oeffnet eine
 stale Shared-Memory-Region nach 2s ohne `seq`-Fortschritt erneut und zaehlt
 verworfene potentielle Torn Reads in `metrics.tornFrames`.
 
-## Meeting-Helper Kamera- und VCam-Lifecycle
+Stop: Die Bridge schreibt beim Stop einen Shutdown-Header an stdin der
+DeckLink-Helper und schliesst stdin; ist stdin nicht mehr beschreibbar, folgt
+`SIGTERM` (`helper-process-session.ts`). Beide DeckLink-Adapter starten den
+Helper dafuer mit stdin `"pipe"`, der Display-Adapter mit `"ignore"`. Frames
+laufen nie ueber stdin.
+
+## Meeting-Helper: Kameraaufnahme unter Windows
 
 Der Meeting-Helper fuehrt Kameraaufnahme, Program-Compositing und den
 Raw-Frame-Stream fuer die virtuelle Kamera getrennt von der Bridge UI aus.
@@ -130,26 +138,8 @@ Stillstand nur, wie bisher. Unter Windows sieht sie nur die Programmkamera.
 Das Event `camera_stalled` traegt `recovery: true|false`; die Bridge verspricht
 im Fehlertext nur mit `recovery: true` eine Wiederherstellung.
 
-Unter macOS (ADR-0012) ist die Wiederherstellung an: nach zwei Fenstern ohne
-Bild (3 s) ruft die Schleife `recoverCamera`, danach mit Backoff 5/10/20/30 s.
-Eine frisch geoeffnete Session (Steuerbefehl oder Reopen) zaehlt die ersten 15 s
-nach ihrem Start und bis 8 s nach ihrem ersten Bild nicht (Anlauf-Schonfrist):
-eine Kamera darf so lange fuer ihr erstes Bild brauchen und in den ersten
-Sekunden Pausen machen. Ein Start, der nicht zurueckkehrt, haelt die Frist
-hoechstens 20 s nach dem Oeffnen auf. Ein Reopen-Versuch wartet bis zu 15 s auf das erste
-Bild und setzt dabei das geplante Format erneut; die Versuche anderer Kameras
-laufen derweil weiter.
-Die AVFoundation-Aufnahme oeffnet die betroffene Kamera ueber ihre `uniqueID`
-mit denselben Backoff-Stufen wie unter Windows neu, ebenso nach
-`AVCaptureSessionRuntimeErrorNotification` (`camera_runtime_error`) und nach
-dem Abziehen des Geraets (`camera_disconnected`; `camera_connected` weckt den
-wartenden Reopen). PiP- und Standby-Kameras melden sich mit `role:"pip"` bzw.
-`role:"standby"` (`pip_camera_stalled`). `camera.open_set` ist additiv, `camera.start`/`camera.select` wechseln warm (die laufende
-Programmkamera bleibt bis zum ersten Bild der neuen auf Sendung; jede andere
-Programmwahl beendet einen ausstehenden Wechsel, `camera_program_switch_cancelled`, auch
-ein `camera.start` der Kamera auf Sendung; der Auto-Director hoert nur Kameras mit
-Bild); Details in
-`docs/bridge/features/meeting-camera-lifecycle.md`.
+Wiederherstellung unter macOS (ADR-0012), warmer Wechsel und
+`camera.open_set` stehen in `docs/bridge/features/meeting-camera-lifecycle.md`.
 
 ## Security‑Hinweise
 - Helper‑Binary wird per Pfad‑Check validiert (`X_OK` auf POSIX, `F_OK` auf Windows).

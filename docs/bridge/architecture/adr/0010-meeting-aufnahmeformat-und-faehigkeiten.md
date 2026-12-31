@@ -6,7 +6,8 @@
   Keying unter macOS ist umgesetzt und seit 2026-12-09 ohne Schalter freigegeben, am Gerät nicht gemessen, siehe
   Nachtrag vom 2026-11-24 und Nachtrag „Freigabe des 4K-Programms" vom 2026-12-09; Grafik-Formatwächter umgesetzt,
   siehe Nachtrag „Grafik-Formatwächter" vom 2026-11-26;
-  4K-Kamerabild im Hochformat und Kameradrehung sind Entwurf, siehe Nachtrag vom 2026-11-26)
+  4K-Kamerabild im Hochformat und Kameradrehung sind unter macOS umgesetzt, am Gerät nicht gemessen, siehe Nachtrag
+  vom 2026-11-26 und `docs/bridge/architecture/meeting-portrait-camera-design.md`, Abschnitt 13)
 - Datum: 2026-11-22
 - Nachtrag: Conference removed 2026-12 – den unten erwähnten Conference-Modus gibt es nicht mehr.
 
@@ -320,7 +321,8 @@ Aufnahme in 4K mit bewegtem Bild, Schärfe der Grafiken, virtuelle Kamera in Tea
 der Probe mit 4K-Prüfung.
 
 ## Nachtrag: Grafik-Formatwächter, Hochformat aus 4K, Kameradrehung (Entwurf, 2026-11-26)
-Status: **Entwurf, nicht umgesetzt.** Vertrag, Pipeline, Kosten, Dateiliste, Tests, Gerätetest und Gerätefakten stehen
+Status: **umgesetzt (Bridge, 2026-11-26), am Gerät nicht gemessen** (Statuszeile nachgezogen am 2026-12-31; Umsetzung
+und Abweichungen: Abschnitt 13 des Entwurfs). Vertrag, Pipeline, Kosten, Dateiliste, Tests, Gerätetest und Gerätefakten stehen
 in `docs/bridge/architecture/meeting-portrait-camera-design.md`.
 
 Anlass: Dev-Test vom 2026-11-25. Ein zweites Gerät (Tablet als Fernbedienung) sendete nach dem Wechsel 9:16 → 16:9

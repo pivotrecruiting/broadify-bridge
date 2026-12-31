@@ -2,6 +2,9 @@
 
 CoreMediaIO Camera Extension, die den MeetingHelper-Program-Output als
 virtuelle Kamera ("broadify Camera") in Teams, Zoom, Google Meet und Browsern bereitstellt.
+Das Windows-Gegenstueck steht in `windows/README.md`.
+
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Architektur
 
@@ -45,6 +48,8 @@ Voraussetzungen: Xcode 15+, XcodeGen (`brew install xcodegen`), Apple Developer 
 # Team ID in project.yml pruefen/anpassen (DEVELOPMENT_TEAM)
 npm run build:vcam-helper
 ```
+
+`npm run verify:vcam-helper` prueft die installierte App und Extension. `build:vcam-helper` ist Teil der `dist:mac:*`-Ketten, `verify:vcam-helper` Teil von `dev:electron`.
 
 Das Script erzeugt `apps/bridge/native/vcam-helper/build/Release/BroadifyVCam.app`.
 Alternativ kann das Projekt mit `xcodegen generate` erzeugt und in Xcode gebaut werden.
@@ -94,7 +99,8 @@ systemextensionsctl developer on   # erfordert Neustart von SIP-Einstellungen gg
    Eine reine In-App-Freigabe ist von Apple für System Extensions nicht erlaubt.
 4. Falls kein Dialog erscheint, auf "Activate extension" klicken.
 5. Prüfen: `systemextensionsctl list` zeigt `com.broadify.vcam.extension`
-   als `(1.0/20)` und `[activated enabled]`.
+   als `(1.0/20)` und `[activated enabled]`. Die Build-Nummer stammt aus
+   `project.yml` (`CFBundleVersion`) und ist hier bei jeder Erhöhung mitzupflegen.
 6. In Teams/Zoom/Meet als Kamera "broadify Camera" auswählen.
 
 Deaktivieren: App → "Deactivate extension" oder
@@ -102,15 +108,14 @@ Deaktivieren: App → "Deactivate extension" oder
 
 ## End-to-End-Test mit der Meeting-Engine
 
-1. Bridge starten; über die WebApp `meeting_engine_start` auslösen
-   (Connections-Page → "Engine starten").
-2. FrameBus-Output aktivieren: Relay-Command
-   `meeting_output_configure` mit `target: "framebus"` und `action: "start"`.
-3. Virtuelle Kamera starten: Relay-Command
+1. Bridge starten; die Meeting-Engine über die WebApp starten
+   (`meeting_engine_start`).
+2. Virtuelle Kamera starten: Relay-Command
    `meeting_output_configure` mit `target: "virtual_camera"` und `action: "start"`.
    Die Bridge oeffnet `BroadifyVCam.app`; die App fordert die Aktivierung beim
-   Start automatisch an.
-4. Kamera in einer Meeting-App auswählen — das komponierte Programmbild erscheint.
+   Start automatisch an. Ein FrameBus-Output ist dafür nicht nötig: Die
+   virtuelle Kamera liest den Raw-Frame-Stream.
+3. Kamera in einer Meeting-App auswählen — das komponierte Programmbild erscheint.
    Ohne laufende Engine zeigt die Kamera das "No Signal"-Muster.
 
 Wenn nur das graue "No Signal"-Muster erscheint, zuerst den Raw-Stream und die
@@ -129,8 +134,6 @@ läuft noch eine alte SystemExtension; beim nächsten Engine-Start fordert die
 Bridge die Ersetzung automatisch an, sofern `BRIDGE_VCAM_AUTO_UPGRADE_ON_START`
 nicht auf `0` gesetzt ist.
 
-## Offene Punkte (bewusst nicht Teil des Scaffolds)
+## Offene Punkte
 
 - Dynamische FPS/Format-Verhandlung (aktuell fix `1920x1080` BGRA bei 30 fps).
-- Windows-Pendant (Media Foundation Virtual Camera, `MFCreateVirtualCamera`).
-- Automatisierter Build/Release im electron-builder-Packaging der Bridge.

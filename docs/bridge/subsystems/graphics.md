@@ -1,5 +1,7 @@
 # Bridge Subsystem – Graphics Pipeline
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Dieses Subsystem rendert Graphics‑Layer (HTML/CSS) zu RGBA‑Frames und liefert sie an Hardware‑Outputs (z. B. DeckLink SDI/HDMI oder Display-Output). Es orchestriert Assets, Layouts, Presets und Output‑Konfiguration.
 
@@ -25,6 +27,7 @@ Relevante Commands:
 - `graphics_remove_preset`
 - `graphics_test_pattern`
 - `graphics_list`
+- `graphics_list_meeting`
 
 ## Datenfluss (Mermaid)
 ```mermaid
@@ -46,8 +49,8 @@ sequenceDiagram
   GM->>R: configure/render/update/remove
   R->>ER: IPC renderer_configure/create/update/remove
   ER->>FB: write RGBA frames
-  OA->>FB: read frames
-  OA->>H: output via helper
+  OA->>H: spawn + FrameBus-Parameter
+  H->>FB: read frames
 ```
 
 ## Drei Manager, kein gemeinsamer Prozesszustand
@@ -250,8 +253,33 @@ der Status ebenfalls auf `error` statt auf `unconfigured` zurueckzufallen.
 Snapshots tragen dann zusaetzlich `pendingOutputConfig` und `outputRecovery`
 (`active`, `reason`, `attempt`, `nextRetryAt`). Kommt der konfigurierte Zielport
 ueber die Device-Watcher wieder zurueck, versucht der Supervisor sofort ein
-Re-Apply und wartet nach ausgeschoepften Backoff-Versuchen auf weitere
-Device-Change-Events.
+Re-Apply. Der Backoff laeuft von 2 s bis 60 s ohne Ende; Versuche gibt es nur,
+solange das Zielgeraet angeschlossen ist (siehe
+`docs/bridge/features/output-config.md`).
+
+## `browser_input` (vMix Browser Input): Betriebs- und Sicherheitsmodell
+Übernommen aus dem umgesetzten Plan `docs/integration/vmix-html5-browser-input-umsetzungsplan.md` (dort entfernt), gegen den Code geprüft.
+
+Architekturentscheidungen:
+- Die Browser-Input-Seite wird von der Bridge ausgeliefert (`GET /graphics/browser-input`, dazu `/state` und `/ws`, `apps/bridge/src/routes/graphics-browser-input.ts`), nicht von der WebApp.
+- Der bestehende Commandpfad bleibt (`graphics_send`, `graphics_update_values`, `graphics_update_layout`, `graphics_remove`, `graphics_remove_preset`). Für `browser_input` rendert die Bridge keine Video-Frames, sondern schreibt den Grafikzustand in einen Laufzeit-Store (`browser-input-runtime.ts`).
+- `browser_input` ist ein eigener Output-Key, damit `graphics_configure_outputs` und `graphics_status` wiederverwendbar bleiben.
+- Genau ein Browser Input pro Bridge: eine feste URL, ein zusammengesetzter Scene-State.
+- Der Zustand kommt aus der Bridge: Initialzustand und Diagnose über den HTTP-Snapshot, laufende Updates über den lokalen WebSocket.
+- Die Bridge liefert einen Metadatenblock mit `browserInputUrl`, `recommendedInputName`, `transport: "websocket"`, `lastBrowserClientSeenAt` und `stateVersion`. Eine Aussage, ob der Input in vMix on air ist, gibt es nicht.
+- Remote-vMix im LAN ist nicht Teil des Modells.
+
+Betrieb und Sicherheit:
+- Same-machine: Die Bridge gibt in den Metadaten Loopback-URLs (`127.0.0.1`) aus, auch wenn ihr HTTP-Server breiter gebunden ist. Ein LAN-Bind exponiert den Browser-Input-Pfad damit nicht stillschweigend.
+- Die Routen sind lokal oder per Token erreichbar (`enforceLocalOrToken`).
+- Logging: keine Layer-Payloads, kein HTML/CSS und keine Secrets in Betriebslogs; der Browser-Input-Handshake nur als Meta-Information.
+
+`engine_vmix_ensure_browser_input` (optionaler Relay-Command):
+- Nutzt keine vom Client gesendete URL, sondern `browserInputUrl` und `recommendedInputName` der Bridge.
+- Sucht einen vorhandenen Browser Input mit dem konfigurierten Namen und setzt die URL per `BrowserNavigate`. Passt keiner, legt er den Input per `AddInput` an und benennt ihn per `SetInputName` (`apps/bridge/src/services/engine/adapters/vmix-http-client.ts`).
+- Die URL wird nicht aus vMix zurückgelesen. Das manuelle Setup bleibt als Rückfall.
+
+Offen: Abnahme auf einer echten Maschine mit laufendem vMix (Ablauf in `docs/integration/vmix-browser-input-qa-runbook.md`).
 
 ## Fehlerbilder (typisch)
 - Output nicht konfiguriert → `Outputs not configured`

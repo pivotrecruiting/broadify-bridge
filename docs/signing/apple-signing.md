@@ -1,8 +1,8 @@
-Stand: 19. Februar 2026.
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Ziel
 
-macOS-App (`.app` im `.dmg`) korrekt für Direct Distribution bereitstellen:
+macOS-App (`.app` im `.dmg`, dazu ein `.zip` als Updater-Paket) korrekt für Direct Distribution bereitstellen:
 
 1. Code Signing
 2. Notarization
@@ -33,53 +33,35 @@ In `Settings -> Secrets and variables -> Actions` anlegen:
 - `APPLE_API_KEY` (Secret-Inhalt der `.p8`, z. B. Base64 oder raw PEM; im CI in Datei schreiben)
 - `APPLE_API_KEY_ID`
 - `APPLE_API_ISSUER`
+- `VCAM_APP_PROVISION_PROFILE` (Base64 des Developer-ID-Provisioning-Profils der virtuellen Kamera; ohne es bricht der macOS-Job ab)
 
-## Schritt 3: `electron-builder.json` ergänzen
+## Schritt 3: `electron-builder.json` prüfen
 
-Ergänze (bzw. prüfe) für Signing/Notarization mindestens:
+Maßgeblich ist der Block `mac` in `electron-builder.json` (kein Beispiel hier, damit nichts veraltet). Für Signing/Notarization relevant:
 
-```json
-{
-  "appId": "com.broadify.bridge",
-  "mac": {
-    "target": "dmg",
-    "icon": "./icon.png",
-    "category": "public.app-category.utilities",
-    "hardenedRuntime": true,
-    "gatekeeperAssess": false,
-    "entitlements": "build/entitlements.mac.plist",
-    "entitlementsInherit": "build/entitlements.mac.plist",
-    "notarize": true
-  }
-}
-```
+- `target`: `dmg` und `zip` (das `zip` ist das Updater-Paket)
+- `hardenedRuntime: true`, `gatekeeperAssess: false`, `notarize: true`
+- `entitlements`: `build/entitlements.mac.plist`
+- `entitlementsInherit`: `build/entitlements.mac.inherit.plist` (eigene Datei)
+- `signIgnore`: `BroadifyVCam.app` und `presentation-runtime/macos-arm64/LibreOffice.app` (beide kommen bereits signiert ins Paket)
+- `extendInfo.NSLocalNetworkUsageDescription` (Text des Local-Network-Dialogs)
 
 Wichtig:
 
-1. `appId` auf finalen Broadify-Wert setzen (kein Template-Wert).
-2. Entitlements minimal halten.
-3. `notarize: true` ist optional, macht die Intention aber explizit. Die Notarization startet nur mit gesetzten Apple-Notary-Env-Variablen.
+1. `appId` ist `com.broadify.bridge`; RC-Builds setzen in `electron-builder.config.cjs` `com.broadify.bridge.rc`.
+2. `notarize: true` macht die Intention explizit. Die Notarization startet nur mit gesetzten Apple-Notary-Env-Variablen.
 
-## Schritt 4: Entitlements-Datei anlegen
+## Schritt 4: Entitlements
 
-Datei: `build/entitlements.mac.plist`
+Dateien: `build/entitlements.mac.plist` und `build/entitlements.mac.inherit.plist`. Beide enthalten dieselben sieben Entitlements:
 
-Start minimal und erweitere nur bei Bedarf (z. B. wenn Electron-Features sonst blockieren):
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-  <dict>
-    <key>com.apple.security.cs.allow-jit</key>
-    <true/>
-    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-    <true/>
-    <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
-  </dict>
-</plist>
-```
+- `com.apple.security.cs.allow-jit`
+- `com.apple.security.cs.allow-unsigned-executable-memory`
+- `com.apple.security.cs.disable-library-validation`
+- `com.apple.security.network.client`
+- `com.apple.security.network.server`
+- `com.apple.security.device.camera`
+- `com.apple.security.device.audio-input`
 
 ## Schritt 5: Release-Workflow um Notarization-Env erweitern
 
@@ -102,8 +84,8 @@ Hinweis:
 
 ## Schritt 6: Build ausführen
 
-1. Tag auf `main` pushen (euer `release.yml` triggert auf `v*`).
-2. macOS-Job läuft und baut `dist/*.dmg`.
+1. Tag `v*` pushen (`release.yml` startet bei jedem `v*`-Tag, unabhängig vom Branch; Ablauf siehe `docs/RELEASE_PROCESS.md`).
+2. macOS-Job läuft und baut `dist/*.dmg` und `dist/*.zip`.
 3. electron-builder signiert und notarisiert im Build-Prozess.
 
 Lokaler Test:
@@ -119,7 +101,7 @@ Nach Build auf macOS prüfen:
 ```bash
 codesign --verify --deep --strict --verbose=2 "dist/mac-arm64/Broadify Bridge.app"
 spctl -a -t exec -vv "dist/mac-arm64/Broadify Bridge.app"
-xcrun stapler validate "dist/Broadify Bridge-<version>-arm64.dmg"
+xcrun stapler validate "dist/Broadify-Bridge-<version>-arm64.dmg"
 ```
 
 Erwartung:
@@ -168,7 +150,7 @@ Wenn Notarization in CI fehlschlägt:
 1. Apple Team + `Developer ID Application` vorhanden.
 2. API Key (`.p8`) für Notarization vorhanden.
 3. Secrets für Zertifikat + Notary gesetzt.
-4. `electron-builder.json` hat `hardenedRuntime` + Entitlements.
+4. `electron-builder.json` hat `hardenedRuntime` + Entitlements mit eigener Inherit-Datei; das VCam-Provisioning-Profil (`VCAM_APP_PROVISION_PROFILE`) ist gesetzt.
 5. `appId` ist final.
 6. Build erzeugt notarisiertes, gestapeltes DMG.
 7. `codesign`, `spctl`, `stapler validate` sind grün.

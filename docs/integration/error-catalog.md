@@ -1,5 +1,7 @@
 # Integration – Fehlerkatalog (Auszug)
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Bridge
 - **Outputs not configured**: Output‑Config fehlt → erst `graphics_configure_outputs` senden
 - **Output format not supported**: Format passt nicht zu Display‑Modes
@@ -17,6 +19,9 @@
 - **RC vs. Release**: `com.broadify.bridge.rc` und `com.broadify.bridge` sind getrennte Apps — jeweils eigene Local-Network-Freigabe nötig
 - **Abgrenzung**: ATEM Software Control am Mac ok, Broadify timeout → Permission für Broadify; beides timeout → Netzwerk (Subnetz, VLAN, VPN, Firewall)
 
+### ATEM USB
+- **atem_software_not_installed**, **device_busy**: Codes des ATEM-USB-Helpers; beschrieben in `apps/bridge/native/atem-usb-helper/README.md`
+
 ## Canon XC
 - **permission_denied / EPERM / EACCES**: macOS blockiert die lokale Netzwerkverbindung → Local Network für „Broadify Bridge“ erlauben und App neu starten
 - **network_unreachable / ENETUNREACH / EHOSTUNREACH**: Kamera-Netz ist vom Mac nicht erreichbar → aktives Interface, VLAN/Subnetz und Routing prüfen
@@ -29,11 +34,20 @@
 - **Port already in use**: Bridge kann Port nicht binden (Health‑Check Fehler)
 - **Bridge not reachable**: Bridge läuft nicht oder falscher Host
 - **Engine not connected**: Engine‑Aktionen vor Connect
-- **Kein ATEM-Auto-Connect / kein Studio-Output nach Bridge-Neustart**: Seit `mode_activate` stellt die Bridge Studio-Zustand nur her, wenn die Web-App `studio`/`conference` meldet; alte Web-App ohne den Command → manuell verbinden bzw. Outputs konfigurieren (`docs/bridge/features/mode-activation.md`)
+- **Engine wird nach Bridge-Neustart nicht verbunden**: Die Bridge stellt Engine und Grafik-Output beim Start selbst wieder her (ADR-0014). Sie bleibt nur getrennt, wenn der Operator sie zuvor getrennt hatte oder das Gerät nicht erreichbar ist; die Wiederherstellung läuft still, der Stand steht in `engine_status.reconnect`
 
 ## Relay
-- **command_result success=false**: Fehler im CommandRouter oder Validation
+- **command_result success=false**: Fehler im CommandRouter oder Validation; neben `error` trägt die Nachricht optional ein maschinenlesbares `code` (z. B. `request_id_conflict`, `resource_busy`)
 - **WebSocket error: self signed certificate in certificate chain (code: SELF_SIGNED_CERT_IN_CHAIN)** (auch `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, `DEPTH_ZERO_SELF_SIGNED_CERT`): Firmen-Firewall/Proxy signiert die Relay-Verbindung mit eigener Root-CA (TLS-Inspection) → Root-CA muss im OS-Zertifikatspeicher liegen (Bridge lädt ihn mit `NODE_USE_SYSTEM_CA=1`), alternativ `NODE_EXTRA_CA_CERTS` oder Relay-Host von der Inspection ausnehmen; Runbook `docs/bridge/support/relay-tls-trust-runbook.md`
 - **WebSocket error … (code: CERT_HAS_EXPIRED / CERT_NOT_YET_VALID / ERR_TLS_CERT_ALTNAME_INVALID)**: Zertifikat ungültig → Systemuhr und Proxy-Konfiguration prüfen
 - **Disconnected from relay server (code: 1006)** direkt nach `WebSocket error`: Folge des Handshake-Fehlers, Ursache steht in der Fehlerzeile davor
 - **[RuntimeDiagnostics] TLS trust store {…"systemCaEnabled":false…}**: OS-Zertifikatspeicher nicht aktiv (alte Version oder `NODE_USE_SYSTEM_CA` extern auf anderen Wert gesetzt)
+
+## Weitere Bereiche (Verweise)
+Diese Bereiche haben hier keine eigenen Einträge; die Codes sind an folgenden Stellen dokumentiert:
+- Companion (`companion_invalid_payload`, `companion_unreachable`, ...): `docs/bridge/features/companion.md`
+- Meeting und Aufnahme: `docs/bridge/features/meeting-status-contract.md`, `docs/bridge/features/meeting-recording.md`
+- Virtuelle Kamera: `docs/bridge/features/virtual-camera-macos.md`, `docs/bridge/features/virtual-camera-windows.md`
+- PGM: `docs/bridge/features/pgm-live-preview.md`
+- DeckLink-Helper (Fatal-Codes): `apps/bridge/native/decklink-helper/README.md`
+- Relay-Protokoll: `docs/bridge/features/relay-protocol.md`

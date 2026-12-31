@@ -1,5 +1,7 @@
 # Integration Flow – Relay (Cloud ↔ Bridge)
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Ziel
 Beschreibt den Datenfluss zwischen Cloud‑Relay und Bridge (Commands + Results).
 
@@ -22,6 +24,8 @@ sequenceDiagram
   Bridge-->>Relay: command_result
 ```
 
+Im Diagramm nicht gezeigt: `command_queued` und `command_started` (Fortschritt eines angenommenen Commands) sowie `operation_accepted` und `operation_result`.
+
 ## Komponenten
 - Bridge: `apps/bridge/src/services/relay-client.ts`
 - Router: `apps/bridge/src/services/command-router.ts`
@@ -39,7 +43,10 @@ sequenceDiagram
 - WebSocket Heartbeats pruefen nur Transport-Liveness.
 - Fachliche Command-SLAs werden ueber die Timeout-Policy bestimmt
   (`apps/bridge/src/services/relay-command-policy.ts`).
-- Side-effecting Commands laufen pro Bridge seriell.
+- Side-effecting Commands laufen seriell je Lane, nicht pro Bridge: eine Queue pro
+  Lane-Schluessel (`resolveRelayCommandLane`), verschiedene Lanes laufen
+  unabhaengig. Lanes sind u. a. `engine`, `graphics`, `meeting.graphics`,
+  `meeting.camera`, `meeting.keyer`, `pgm`, `streamdeck`, `companion`.
 - Read-only Commands laufen parallel, aber begrenzt
   (`BRIDGE_RELAY_READ_ONLY_COMMAND_CONCURRENCY`, Default `4`).
 - Lokale Bridge-SLA-Ueberschreitungen werden geloggt, nicht pauschal per
@@ -58,10 +65,21 @@ Relevante Engine-/Macro-Events:
 
 Die Webapp konsumiert `engine_status` und `engine_macro_execution` als Live-Pfad. Polling bleibt nur Resync-/Fallback-Pfad.
 
+Weitere Events:
+
+- Grafik: `graphics_status`, `graphics_error`, `graphics_snapshot`, `graphics_meeting_snapshot`
+- Meeting: `meeting_status`, `meeting_status_snapshot`, `meeting_error`
+- Geraete und Verbindungen: `outputs_snapshot`, `bridge_status_snapshot`, `connections_status_snapshot`
+- PGM: `pgm_status`, `pgm_inputs_changed`, `pgm_error`
+- Stream Deck: `streamdeck_*`
+
+Bridge → Relay sendet ausserdem die `ci_*`-Nachrichten (`docs/integration/conversation-intelligence-contract.md`). Der Relay `main` (ed40a09) verarbeitet sie nicht.
+
 ## Sicherheit
 - Payloads sind untrusted → Validierung downstream (Zod)
 - Commands sind signiert (Ed25519) und enthalten `meta` + `signature`
 - Bridge prueft Signatur, TTL und Replay‑Schutz (jti)
+- Ausgefuehrt werden nur Commands der Allowlist (`apps/bridge/src/services/relay-command-allowlist.ts`)
 - Relay authentisiert enrolled Bridges beim `bridge_hello` per Challenge‑Response (Ed25519)
 - Ungepairte Bridges koennen im `pairing-only` Modus verbinden, um `bridge_pair_validate` auszufuehren
 - Pairing‑Command validiert Code + Ablaufzeit im Bridge‑Context
@@ -69,4 +87,7 @@ Die Webapp konsumiert `engine_status` und `engine_macro_execution` als Live-Pfad
 ## Relevante Dateien
 - `apps/bridge/src/services/relay-client.ts`
 - `apps/bridge/src/services/command-router.ts`
+- `apps/bridge/src/services/relay-command-policy.ts`
+- `apps/bridge/src/services/relay-command-allowlist.ts`
+- `docs/bridge/features/relay-protocol.md`
 - `docs/bridge/architecture/relay-enterprise-architecture.md`

@@ -1,4 +1,6 @@
-# Graphics Realtime Refactor – Output Helper Contract
+# Graphics Realtime – Output Helper Contract
+
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Zweck
 Beschreibt, wie Output-Helper (DeckLink/Display) mit dem FrameBus arbeiten und wie Start/Stop gesteuert wird.
@@ -9,8 +11,8 @@ Beschreibt, wie Output-Helper (DeckLink/Display) mit dem FrameBus arbeiten und w
 - Display Adapter: `apps/bridge/src/services/graphics/output-adapters/display-output-adapter.ts`
 - Output Config Schema: `apps/bridge/src/services/graphics/graphics-schemas.ts`
 
-## Prozess-Start (Vorschlag)
-Output-Helper werden wie bisher als Child-Process gestartet, erhalten aber zusätzliche Env-Parameter:
+## Prozess-Start
+Output-Helper werden als Child-Process gestartet und erhalten diese Env-Parameter:
 - `BRIDGE_FRAMEBUS_NAME`
 - `BRIDGE_FRAMEBUS_SIZE`
 - `BRIDGE_FRAME_WIDTH`
@@ -22,9 +24,11 @@ Output-Helper werden wie bisher als Child-Process gestartet, erhalten aber zusä
 - Helper liest `readLatest()` pro Tick.
 - Tick-Frequenz = `fps` aus Output-Config.
 - Wenn kein neues Frame: letztes Frame wiederholen.
-- Playback ist Single-Path ueber FrameBus. stdin wird nur noch fuer den
-  DeckLink-Shutdown-Header genutzt; es gibt keinen RGBA-Frame-Fallback ueber
-  stdin.
+- Playback ist Single-Path ueber FrameBus; die Bridge sendet keine RGBA-Frames
+  ueber stdin. Die Bridge schreibt beim Stop des DeckLink-Helpers einen
+  Shutdown-Header auf stdin; der Helper wertet ihn im FrameBus-Modus nicht aus,
+  der Stop laeuft ueber Signal. Der Display-Helper startet mit
+  `stdin: "ignore"`.
 
 ## Handshake
 - Helper sendet `{"type":"ready"}` erst nach erfolgreicher FrameBus-Validierung.
@@ -42,9 +46,12 @@ Output-Helper werden wie bisher als Child-Process gestartet, erhalten aber zusä
   toleriert.
 
 ## Stop
-- Bridge sendet Shutdown-Signal.
+- Display: Bridge sendet `SIGTERM`, nach 2s ohne Exit erneut `SIGTERM`, nach
+  weiteren 2s `SIGKILL` (`stopStrategy` in `display-output-adapter.ts`).
+- DeckLink: Bridge schreibt den Shutdown-Header und schliesst stdin, nach 4s
+  ohne Exit `SIGTERM`, nach weiteren 2s `SIGKILL` (`stopStrategy` in
+  `decklink-video-output-adapter.ts`).
 - Helper schließt FrameBus und beendet Prozess.
-- Bridge wartet kurz auf Exit und sendet bei Bedarf `SIGTERM`/`SIGKILL`.
 - Ein Exit nach `ready`, der nicht durch `stop()` angefordert wurde, wird als
   Lifecycle-Event an den GraphicsManager gemeldet und triggert
   Output-Supervisor-Recovery.
@@ -71,10 +78,14 @@ Output-Helper werden wie bisher als Child-Process gestartet, erhalten aber zusä
 
 ### Display
 - GPU Rendering, optional Skalierung auf Monitor-Größe.
-- Debug-Overlay optional.
-- **Native Display Helper** (optional): Bei `BRIDGE_DISPLAY_NATIVE_HELPER=1` wird ein C++/SDL2-Prozess statt des Electron-Helpers gestartet. Liest FrameBus direkt, rendert per SDL/OpenGL fullscreen. Kein IPC für Frames. Pfad-Auflösung: `resolveDisplayHelperPath()` in `apps/bridge/src/modules/display/display-helper.ts`.
+- Display-Helper: C++/SDL2-Prozess unter `apps/bridge/native/display-helper/`, liest den FrameBus direkt. Es gibt keinen Electron-Display-Helper mehr. Pfad-Auflösung: `resolveDisplayHelperPath()` in `apps/bridge/src/modules/display/display-helper.ts`.
 
-## Status (Stand heute)
+## Helper-Lifecycle: stdin-Fehler werden toleriert
+- Die Bridge schreibt Shutdown-Header bzw. Kommandos über die stdin-Pipe des Helpers (`HelperProcessSession`, ATEM-USB-Adapter).
+- Ein Helper, der seine Pipe bereits geschlossen hat, erzeugt auf dem stdin-Stream ein asynchrones `error`-Event (`EPIPE`, `ERR_STREAM_DESTROYED`, `ERR_STREAM_WRITE_AFTER_END`). Ohne Listener wäre das eine `uncaughtException` und damit ein Bridge-Neustart.
+- Deshalb hängt `apps/bridge/src/services/shared/child-process-stdin.ts` direkt nach `spawn` einen idempotenten `error`-Handler an (`attachChildStdinErrorHandler`): die genannten Codes werden auf `debug` geloggt (Helper ist schon weg), alles andere auf `warn`. Schreibzugriffe laufen über `writeChildStdin`, das bei nicht beschreibbarem stdin `false` liefert statt zu werfen; der Stop-Pfad eskaliert dann wie gewohnt über SIGTERM/SIGKILL.
+
+## Status
 - DeckLink Helper kann FrameBus lesen.
-- Display Helper kann FrameBus lesen (Electron oder Native).
+- Display Helper kann FrameBus lesen.
 - Env-Parameter sind auf Bridge-Seite gesetzt (Name/Size/Format/FPS).

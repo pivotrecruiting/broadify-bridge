@@ -1,5 +1,7 @@
 # Meeting Keyer And Rendering Dataflow
 
+Status: 2026-12-31 (verified against code, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586). The macOS statements were checked; the Windows sections were not re-verified. Where this file and `meeting-keyer-auto-degradation.md` differ, the latter is authoritative.
+
 ## Summary
 
 The Meeting Helper uses one program compositor with two keyer execution modes.
@@ -31,18 +33,20 @@ The existing public Meeting commands remain unchanged:
 - `meeting_output_configure` controls FrameBus output.
 - `meeting_graphics_configure_outputs` controls the graphics FrameBus inputs.
 
-`keyer.configure` validates the model allowlist. Supported values are
-`modnet` and `vision_person_segmentation`. Existing quality, performance,
+`keyer.configure` stores the requested `model` as given; the helper does not
+check it against an allowlist. Supported values are `modnet` and
+`vision_person_segmentation`. Existing quality, performance,
 mask, temporal, edge stabilization, and mask-age settings stay compatible.
 
 Status responses add these fields without changing existing fields:
 
 - `status.provider`: `coreml`, `vision_sequence`, `directml`, or `cpu`.
 - `status.compositor`: `metal`, `d3d11`, or `cpu`.
-- `status.keyer_pipeline_mode`: `fused_coreml`, `async_fallback`,
-  `async_live_snap`, or `passthrough`; the Windows fused path additionally
-  reports `fused`, `fused_cadence`, `async_lite`, or `off` (see
-  `meeting-keyer-auto-degradation.md`).
+- `status.keyer_pipeline_mode`: set only by the Windows fused path (`fused`,
+  `fused_cadence`, `async_lite`, or `off`, see
+  `meeting-keyer-auto-degradation.md`). On macOS the field is `null`; the
+  macOS path is visible in `degradation_stage` (`fused`, `fused_reused`, ...)
+  and in `fallback_active` / `fallback_reason`.
 - `status.pipeline_mode`: retains the existing helper lifecycle meaning.
 - Detailed mask stage metrics expose remap, stabilization, close/dilate,
   feather, temporal, and total postprocess time.
@@ -51,32 +55,38 @@ Status responses add these fields without changing existing fields:
 
 ### macOS
 
-When `modnet` is requested:
+The fused CoreML path runs whenever the keyer is enabled, the GPU pipeline
+switch is on, and a new camera frame is available. The requested `model` does
+not select it:
 
-1. `CoreMLKeyer` verifies all files in `MODNet.mlpackage` by SHA-256.
+1. `CoreMLKeyer` checks that `MODNet.mlpackage` exists. There is no hash check
+   at runtime; the package hashes are compared with
+   `models/coreml-manifest.json` only during preparation and release
+   verification.
 2. CoreML compiles and loads the model with all compute units enabled by
    default.
 3. The primary program path synchronously evaluates the current camera frame
-   and publishes the mask as `fused_coreml` with mask age zero.
+   and publishes the mask with `degradation_stage: "fused"` and mask age zero.
 4. MPS guided filtering refines the mask against the current camera frame.
-5. If fused inference fails, the helper disables the fused path for the current
-   keyer revision and resumes the asynchronous fallback worker.
-6. After a successful model preflight, compile, initialization, or inference
-   failures resume the asynchronous worker.
-7. Because macOS ONNX is disabled in release builds, Apple Vision person
-   segmentation produces the fallback mask.
-8. If no keyer produces a valid mask, the program frame uses passthrough.
+5. If the fused keyer fails (model missing, compile, load or inference failure,
+   empty mask), the loop marks the fused path as degraded, stores the reason,
+   and feeds the asynchronous worker again. The fused keyer is retried on
+   every new camera frame; when it succeeds, the fallback ends.
+6. Because macOS ONNX is disabled in release builds, Apple Vision person
+   segmentation produces the fallback mask in the worker.
+7. If no keyer produces a valid mask, the program frame uses passthrough.
 
-A missing or hash-invalid CoreML package fails the Bridge startup preflight.
-Vision fallback is available only after the required release artifact has
-passed that preflight and the helper has started.
+The Bridge startup preflight checks only that the CoreML package exists. A
+missing package fails the helper start with `keyer_model_missing`.
 
 The release build disables macOS ONNX Runtime because the vendored runtime does
 not meet the macOS 13 deployment floor. CoreML is the primary production path,
 with Apple Vision as the safe runtime fallback.
 
-When `vision_person_segmentation` is explicitly requested, the helper uses the
-asynchronous Vision path directly. Vision reuses a CoreVideo pixel buffer and
+Requesting `vision_person_segmentation` does not bypass the fused CoreML
+branch (see `meeting-keyer-auto-degradation.md`, B-11). The asynchronous Vision
+path is used when the fused path is degraded or switched off with
+`BROADIFY_MEETING_GPU_PIPELINE=0`. Vision reuses a CoreVideo pixel buffer and
 sequence request handler. A near-full-frame collapse resets the sequence
 handler.
 
@@ -84,7 +94,8 @@ handler.
 
 When `modnet` is requested:
 
-1. ONNX Runtime loads the hash-verified `modnet.onnx`.
+1. ONNX Runtime loads `modnet.onnx` after comparing its SHA-256 with the
+   manifest (`src/keyer/modnet_keyer.cpp`).
 2. The DirectML execution provider requests a high-performance GPU.
 3. The session disables memory patterns and uses sequential execution as
    required by DirectML.
@@ -124,21 +135,22 @@ program iteration:
 2. `CoreMLKeyer` evaluates that frame with all CoreML compute units enabled.
 3. `GpuMaskRefiner` scales the model mask, runs an MPS guided filter against
    the camera frame, and applies optional coefficient EMA stabilization.
-4. The postprocessor applies close, remap, temporal, edge stabilization, and
-   feather stages.
+4. On macOS only the dropout guard `stabilizeFusedMask` (without EMA) runs on
+   the fused mask; the close, remap, temporal and feather stages of the
+   asynchronous worker are not applied here.
 5. The compositor receives the current camera RGB and current refined alpha
    mask separately.
 6. Metal renders the background, back FrameBus layer, keyed presenter, front
    FrameBus layer, generated graphics, and cornerbug.
 
-The helper reports `keyer_pipeline_mode: "fused_coreml"`,
-`degradation: "fused"`, and mask age zero. This mode intentionally couples
+The helper reports `degradation_stage: "fused"` and mask age zero
+(`keyer_pipeline_mode` stays `null` on macOS). This mode intentionally couples
 program FPS to CoreML inference throughput so the visible silhouette does not
 trail the presenter.
 
-Changing the camera, requested model, keyer settings, or enabled state bumps a
-keyer revision. This recreates the fused keyer state and allows a previously
-failed fused path to be retried safely.
+There is no keyer revision counter. A camera change or a changed source size
+clears the retained fused mask, and a failed fused path is retried on every new
+camera frame.
 
 ## Asynchronous Fallback Pipeline
 
@@ -149,11 +161,11 @@ The fallback program loop never waits for inference.
    frame and records dropped or throttled submissions.
 3. The worker runs the requested keyer, temporal blending, remap,
    stabilization, close/dilate, and feather stages.
-4. A near-full-frame collapse is rejected and reports
-   `mask_collapse_rejected`. The previous mask keeps its original source
+4. A near-full-frame collapse is rejected (there is no dedicated
+   `mask_collapse_rejected` event). The previous mask keeps its original source
    timestamp, so it ages into passthrough instead of sticking indefinitely.
-5. The worker publishes an immutable shared mask result with its source-frame
-   timestamp. The full source RGBA frame is not retained or copied.
+5. The worker publishes the mask together with its source frame
+   (`PairedKeyerFrame` in `src/pipeline/frame_pipeline.cpp` holds both).
 6. The program loop checks mask age against `max_mask_age_ms`.
 7. A usable mask is edge-refined against the current camera frame. D3D11 is
    used on Windows when available, otherwise the portable guided filter runs.
@@ -162,14 +174,17 @@ The fallback program loop never waits for inference.
 9. If the mask is too old or absent, the current camera frame is rendered
    without keying.
 
-Changing the camera, requested model, keyer settings, or enabled state bumps a
-keyer revision. Pending work and the previous published mask are cleared before
-the next submission, preventing temporal state from leaking across identities.
+A changed keyer configuration (`keyerConfigSignature` in
+`src/control/control_server.cpp`) resets the published keyer status to a
+pending passthrough state (`<model>_pending`) until the next result arrives. On
+Windows a change of the active keyer path also resets the path state (pending
+worker result, retained masks, stabilizer state) through
+`resetKeyerPathState`.
 
-Normal asynchronous operation is reported as `async_live_snap`. A failed fused
-CoreML attempt first reports `async_fallback`, then the worker publishes its
-normal asynchronous status. This preserves a complete fallback path if the
-model or GPU stage fails at runtime.
+On macOS a failed fused CoreML attempt is reported through
+`fallback_active: true` and `fallback_reason` while Vision keys the frames (see
+`meeting-keyer-auto-degradation.md`, B-11). This preserves a complete fallback
+path if the model or GPU stage fails at runtime.
 
 ## Compositor
 
@@ -282,12 +297,8 @@ npm run test:meeting-helper-keyer-hardware
 
 These strict hardware commands can be run manually on a Windows machine with a
 real GPU. GitHub-hosted release jobs use the portable WARP and CPU paths instead.
-macOS release verification additionally hashes the packaged CoreML model and
-executes both self-tests from the final app bundle.
-
-## Explicitly Deferred Gabriel Scope
-
-This integration does not include recording, multi-camera, conference control,
-Stream Deck, power control, call control, background uploads, free file paths,
-or remote URLs. Those features require separate reviewed contracts and
-security boundaries.
+macOS release verification hashes the packaged CoreML model
+(`scripts/verify-macos-release-signing.sh`); it does not run a helper
+self-test. The helper's option parser knows `--keyer-self-test` but no
+`--self-test` (`src/common/options.cpp`), while
+`scripts/test-meeting-helper.cjs` passes `--self-test` for the `gpu` variants.

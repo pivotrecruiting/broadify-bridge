@@ -1,5 +1,7 @@
 # Bridge Subsystem – Device Discovery
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Dieses Subsystem erkennt verfügbare Geräte (DeckLink, Display, USB Capture), cached Ergebnisse und stellt sie der UI als Output‑Liste zur Verfügung.
 
@@ -45,6 +47,33 @@ sequenceDiagram
   Cache-->>Outputs: devices
   Outputs-->>UI: outputs {output1, output2, diagnostics}
 ```
+
+## Datenmodell
+### DeviceDescriptorT
+- `id`, `displayName`, `type`, `vendor`, `model`
+- `ports`: Liste von `PortDescriptorT`
+- `status`: `present`, `ready`, `inUse`, `signal`, `lastSeen`
+
+### PortDescriptorT
+- `id`, `displayName`
+- `type`: `sdi | hdmi | usb | displayport | thunderbolt`
+- `direction`: `input | output | bidirectional`
+- `role`: `fill | key | video`
+- `capabilities`: `formats`, `modes`
+- `status`: `available`, `signal`, `format`
+
+Quelle: `packages/protocol/src/index.ts`
+
+## Ableitung der UI‑Outputs
+Die Route `/outputs` und der Command `list_outputs` mappen Devices/Ports auf UI‑Outputs
+(`apps/bridge/src/services/device-to-output-transform.ts`):
+- `output1`: alle non‑key Output‑Ports
+- `output2`: nur `role === key`
+- `available`: `(device.present && device.ready && !device.inUse && port.available) || ownedByBridge`
+- `ownedByBridge`: `true`, wenn der Port zur aktuell aktiven Graphics-Konfiguration
+  gehört. Dadurch bleiben die eigenen laufenden DeckLink-Ports für Reconfigure-
+  Workflows auswählbar, obwohl der Helper sie exklusiv geöffnet hat.
+- `diagnostics`: siehe "Detection-Budget & Diagnostics".
 
 ## Cache & Refresh
 - Cache TTL: 1s
@@ -151,6 +180,8 @@ Exit-Code-Klassifikation (`classifyWindowsHelperExitCode`) in
 - **Untrusted Data:** Helper‑Output wird per Zod geparst und validiert.
 
 ## Relevante Dateien
+- `packages/protocol/src/index.ts`
+- `apps/bridge/src/services/device-to-output-transform.ts`
 - `apps/bridge/src/services/device-cache.ts`
 - `apps/bridge/src/modules/module-registry.ts`
 - `apps/bridge/src/modules/polling-device-watch.ts`

@@ -1,5 +1,7 @@
 # Display Helper Deploy
 
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Ziel
 
 Build und Deployment des Display Helper Binaries für macOS und Windows. Der Helper wird vom Display Video Output Adapter gestartet (immer, kein Electron-Fallback mehr).
@@ -71,7 +73,7 @@ Die Pfad-Auflösung in `display-helper.ts` nutzt:
 
 ## x64 Build
 
-Auf einem x86_64 Mac denselben Ablauf ausführen:
+Auf einem x86_64 Mac denselben Ablauf ausführen. Offene Frage: Der Release-Workflow baut beide Architekturen auf `macos-15`; ob dieser Abschnitt für Releases noch gebraucht wird, ist aus dem Code nicht abschließend entscheidbar.
 
 ```bash
 ./build.sh
@@ -106,16 +108,13 @@ Artefakte:
   nach der MSI-Installation und nach der NSIS-Installation unter
   `%LOCALAPPDATA%\Programs`.
 
-## Optional: GitHub Release + Download
+## Release-Weg
 
-Analog zum DeckLink Helper können Display Helper Binaries als Release Assets bereitgestellt werden. Dafür wären erforderlich:
+Der Helper selbst wird nicht als Release-Asset bereitgestellt, sondern im Release-Build gebaut (`build:display-helper` bzw. `build:display-helper:windows` in den `dist:*`-Skripten). Vorab gebaut und gepinnt ist nur die SDL2-Laufzeit für macOS:
 
-- Scripts: `scripts/build-display-helper.sh`, `scripts/download-display-helper.sh`, `scripts/check-display-helper.sh`
-- Secrets: `DISPLAY_HELPER_URL_ARM64`, `DISPLAY_HELPER_SHA256_ARM64`, analog für x64
-- `package.json` dist-Scripts: `build:display-helper` vor `electron-builder` ausführen
-
-Die Windows-Release-Pipeline baut den Helper direkt auf dem Windows-Runner; ein
-separates vorgebautes Release-Asset ist derzeit nicht erforderlich.
+- Secrets im Release-Workflow: `SDL2_MACOS_URL_ARM64`, `SDL2_MACOS_SHA256_ARM64`, `SDL2_MACOS_URL_X64`, `SDL2_MACOS_SHA256_X64`
+- Workflow zum Bauen des Assets: `.github/workflows/build-sdl2-macos-asset.yml`
+- Skripte: `npm run prepare:sdl2-macos-release`, `npm run download:sdl2-macos`, `npm run ensure:sdl2-macos`
 
 ## Hinweise
 

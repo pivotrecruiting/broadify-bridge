@@ -1,8 +1,12 @@
 # Live-PGM-Vorschau (Studio)
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 Status: Phase 1 (macOS) umgesetzt und standardmäßig an; `BRIDGE_PGM_PREVIEW=0` ist der Notaus je Rechner (siehe
-„Betrieb“), die Web-App schaltet zusätzlich über das Entitlement `feature_live_program` frei. Windows ist in
-Vorbereitung: `docs/bridge/features/pgm-live-preview-windows.md` (ADR-0009).
+„Betrieb“), die Web-App schaltet zusätzlich über das Entitlement `feature_live_program` frei. Windows: in RC-Builds an
+(ADR-0015, ab v0.27.3-rc.34), in stabilen Builds aus. Die Bridge entscheidet zur Laufzeit über `BRIDGE_PGM_WINDOWS`,
+ohne Wert über den Kanal `BROADIFY_UPDATER_CHANNEL=rc` (`apps/bridge/src/services/pgm/pgm-env.ts`). Einzelheiten:
+`docs/bridge/features/pgm-live-preview-windows.md` (ADR-0009).
 
 ## Ziel
 Programmbild des Mischers (UVC: ATEM Mini, RØDECaster Video, Elgato; DeckLink-Eingänge) live in broadifyStudio,
@@ -14,7 +18,8 @@ für Windows ADR-0009.
   `LiveProgramCapabilitiesT`), snake_case.
 - Befehle (`apps/bridge/src/services/pgm/pgm-command-schemas.ts`): `pgm_get_status`, `pgm_inputs_list`,
   `pgm_source_select {input_id, profile?}`, `pgm_source_clear`, `pgm_session_list`,
-  `pgm_webrtc_offer {session_id, sdp, viewer_user_id, ice_servers, label?}`, `pgm_webrtc_close {session_id, viewer_user_id}`.
+  `pgm_webrtc_offer {session_id, sdp, viewer_user_id, ice_servers, label?}`, `pgm_webrtc_close {session_id, viewer_user_id}`,
+  `pgm_snapshot {quality?}`, `pgm_recording_pick_path`, `pgm_recording_start {file_path?}`, `pgm_recording_stop`.
 - Fehlercodes: `apps/bridge/src/services/pgm/pgm-errors.ts`.
 - Capability: `get_status.capabilities.live_program`.
 
@@ -81,8 +86,9 @@ für Windows ADR-0009.
   `services/meeting/meeting-program-stream.ts` mit Grenze, Nutzerbindung und Abgleich). Fähigkeit
   `get_status.capabilities.live_program.meeting_preview`. Web: das schwebende Fenster wählt die Quelle je Modus
   (Studio/Postproduction → Mischer-PGM, Meeting → Meeting-Programm) und startet die Session beim
-  Moduswechsel einmal neu. Windows: ohne den Build-Schalter `BROADIFY_PGM_WINDOWS=1` `program_stream_unavailable`;
-  mit ihm derselbe Worker mit NV12-Konverter (`pgm-live-preview-windows.md`, „Meeting-Programm (D8)“).
+  Moduswechsel einmal neu. Windows: ohne den Build-Schalter `BROADIFY_PGM_WINDOWS=1` (die Release-Pipeline setzt ihn für RC-Tags) oder
+  ohne den Laufzeit-Schalter `BRIDGE_PGM_WINDOWS` bzw. den RC-Kanal `program_stream_unavailable`;
+  mit beiden derselbe Worker mit NV12-Konverter (`pgm-live-preview-windows.md`, „Meeting-Programm (D8)“).
 - Quelle: `<userData>/pgm/pgm-source.json` wird beim Wählen/Entfernen geschrieben. Der Store entsteht erst beim
   ersten Zugriff, weil der Manager-Singleton vor dem Bridge-Kontext (userDataDir) importiert wird.
 - Die gewählte Quelle ist eine Verbindung, die die Bridge hält (ADR-0014, `ConnectionSupervisor`; Eintrag
@@ -136,7 +142,7 @@ für Windows ADR-0009.
   Schreiben in geschützte Zielordner einen Freigabedialog zeigt statt still mit einem Berechtigungsfehler abzubrechen.
 - Standbild: `pgm_snapshot {quality?}` liefert JPEG als Base64 (Relay-Grenze 2 MB beachtet), Download im Browser.
 - Noch offen in Phase 1: Browser-Test mit echtem ATEM/RØDECaster (Ton, TURN von außerhalb), Latenzmessung.
-- Phase 2: Windows UVC (Vorbereitung hinter Schaltern, Runbook: `pgm-live-preview-windows.md`). Phase 3/4: DeckLink macOS/Windows. Phase 5: Ausbau. Phase 6: PGM-Aufzeichnung.
+- Phase 2: Windows UVC (in RC-Builds an, in stabilen Builds hinter Schaltern; Runbook: `pgm-live-preview-windows.md`). Phase 3/4: DeckLink macOS/Windows. Phase 5: Ausbau. Phase 6: PGM-Aufzeichnung (unter macOS umgesetzt, siehe „Aufnahme“; unter Windows antwortet der Helper `recording_unsupported`).
 
 ## Betrieb
 - Standardmäßig an (der Helper startet erst bei Quelle oder Zuschauer); `BRIDGE_PGM_PREVIEW=0` ist der Notaus je Rechner, `BRIDGE_PGM_MAX_VIEWERS` (Standard 4, höchstens 16) begrenzt Zuschauer. Wer das Programm sehen darf, entscheidet die Web-App über `feature_live_program`; `capabilities.live_program.enabled` spiegelt den Notaus, `supported` die Bridge-Version.

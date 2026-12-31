@@ -1,12 +1,14 @@
 # Relay Caller Auth Setup (WebApp → Relay)
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 Dieses Runbook beschreibt die Einrichtung der **Caller-Assertion-Authentifizierung** für WebApp → Relay: Die WebApp signiert Requests mit einem Ed25519-Privatkey, das Relay verifiziert mit dem zugehörigen Public Key. Die Keys sind **getrennt** von den Relay→Bridge Signing Keys (`RELAY_SIGNING_*`).
 
 ## Übersicht
 
 | Komponente   | Repo / Deployment | Env mit Key        |
 |-------------|-------------------|--------------------|
-| WebApp      | broadify (Vercel) | Private Key        |
+| WebApp      | broadify-webapp (Vercel) | Private Key        |
 | Relay       | broadify-relay (Fly) | Public Key     |
 
 ## 1. Ed25519-Keypair erzeugen
@@ -31,26 +33,27 @@ awk 'NF {sub(/\r/, ""); printf "%s\\n",$0;}' relay-caller-webapp-private.pem
 awk 'NF {sub(/\r/, ""); printf "%s\\n",$0;}' relay-caller-webapp-public.pem
 ```
 
-### Option B: Skript im Repo
+### Option B: Skript im Bridge-Repo
 
 ```bash
+# im Repo broadify-bridge ausführen
 ./scripts/gen-relay-caller-keys.sh
 ```
 
-Das Skript erzeugt die PEM-Dateien und gibt die einzeiligen Werte für die Env-Variablen aus.
+Das Skript erzeugt die PEM-Dateien und gibt die einzeiligen Werte für die Env-Variablen aus. Es liegt nur in `broadify-bridge` (`scripts/gen-relay-caller-keys.sh`), nicht in `broadify-webapp` oder `broadify-relay`, obwohl die Schlüssel dort gesetzt werden.
 
 ---
 
 ## 2. Umgebungsvariablen
 
-### WebApp (broadify, Vercel)
+### WebApp (broadify-webapp, Vercel)
 
 | Variable | Pflicht (Prod) | Beschreibung |
 |----------|----------------|--------------|
 | `RELAY_CALLER_SIGNING_PRIVATE_KEY` | Ja | PEM des Ed25519-Privatkeys (einzeilig mit `\n` ok) |
 | `RELAY_CALLER_SIGNING_KID` | Nein | Key-ID, Standard: `webapp-1` |
 | `RELAY_CALLER_ASSERTION_TTL_SECONDS` | Nein | TTL der Assertion in Sekunden, Standard: `30` |
-| `RELAY_REQUIRE_CALLER_ASSERTION` | Nein | In Prod effektiv default true |
+| `RELAY_REQUIRE_CALLER_ASSERTION` | Nein | Erzwungen bei `true`, oder wenn `NODE_ENV=production` und die Variable nicht `false` ist |
 
 ### Relay (broadify-relay, Fly)
 
@@ -59,7 +62,7 @@ Das Skript erzeugt die PEM-Dateien und gibt die einzeiligen Werte für die Env-V
 | `RELAY_CALLER_ASSERTION_PUBLIC_KEY` | Ja | PEM des Ed25519-Public Keys (einzeilig mit `\n` ok) |
 | `RELAY_CALLER_ASSERTION_KID` | Nein | Key-ID, muss zu WebApp `RELAY_CALLER_SIGNING_KID` passen, Standard: `webapp-1` |
 | `RELAY_CALLER_ASSERTION_TTL_SECONDS` | Nein | TTL in Sekunden, Standard: `30` |
-| `RELAY_REQUIRE_CALLER_ASSERTION` | Nein | In Prod effektiv default true |
+| `RELAY_REQUIRE_CALLER_ASSERTION` | Nein | Erzwungen bei `true`, oder wenn `NODE_ENV=production` und die Variable nicht `false` ist |
 
 **Wichtig:** `RELAY_CALLER_SIGNING_KID` (WebApp) und `RELAY_CALLER_ASSERTION_KID` (Relay) müssen übereinstimmen (z.B. beide `webapp-1`). Diese Keys sind **nicht** `RELAY_SIGNING_PRIVATE_KEY` (Relay→Bridge).
 
@@ -67,7 +70,7 @@ Das Skript erzeugt die PEM-Dateien und gibt die einzeiligen Werte für die Env-V
 
 ## 3. Deployment
 
-### Vercel (broadify – WebApp)
+### Vercel (broadify-webapp – WebApp)
 
 Private Key nur in Production/Preview als Secret setzen, nicht in Logs oder UI exponieren.
 
@@ -117,6 +120,8 @@ Nach `fly secrets set` startet Fly die App neu.
 
 - WebApp: Beim Senden von `POST /relay/command` wird die Caller-Assertion mit dem Private Key signiert.
 - Relay: Verifiziert Signatur, TTL und Replay (jti) mit dem Public Key; nur bei Erfolg wird der Command an die Bridge weitergeleitet.
+- Relay lehnt eine Assertion ab, deren `kid` nicht `RELAY_CALLER_ASSERTION_KID` entspricht (`broadify-relay/src/index.ts`, Fehler "Unknown caller assertion key id").
+- Der Replay-Schutz ist ein Speicher-Cache je Relay-Maschine (bis 5000 Einträge), kein gemeinsamer Speicher über Maschinen hinweg.
 - Ohne gesetzte Keys bzw. mit `RELAY_REQUIRE_CALLER_ASSERTION=false` kann der Codepfad je nach Konfiguration Requests ohne Assertion annehmen (nur für Dev/Local empfohlen).
 
 ---
@@ -124,4 +129,5 @@ Nach `fly secrets set` startet Fly die App neu.
 ## 6. Referenzen
 
 - `docs/security/relay-data-traffic.md` – Datenfluss WebApp → Relay → Bridge
-- `docs/security/gdpr-implementation-plan.md` – Phase 1 Caller-Auth Rollout
+- `docs/security/gdpr-refactoring-tracker.md` – offene Punkte (Key-Management, Rotation)
+- Code: `broadify-webapp/services/server/relay-caller-assertion.ts`, `broadify-relay/src/index.ts`

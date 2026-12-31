@@ -1,6 +1,8 @@
 # Broadify Bridge Agent Rules
 
-Diese Regeln gelten fuer `broadify-bridge`. Globale persoenliche Regeln liegen in `~/.codex/AGENTS.md`; wiederverwendbare Spezialfaehigkeiten liegen in `~/.codex/skills`.
+Diese Regeln gelten fuer `broadify-bridge`, unabhaengig vom verwendeten Agent-Werkzeug. Globale persoenliche Regeln und Skills liegen ausserhalb des Repos in der Konfiguration des jeweiligen Werkzeugs (fuer Claude Code siehe `CLAUDE.md`).
+
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Projektrolle
 
@@ -17,18 +19,18 @@ Diese Regeln gelten fuer `broadify-bridge`. Globale persoenliche Regeln liegen i
 - Zod fuer Input-/Command-Validation.
 - pino/strukturierte Logs.
 - Jest fuer Tests.
-- Native Helper/Addons fuer FrameBus, Display, DeckLink, Meeting/Graphics Rendering und VCam.
+- Native Helper/Addons unter `apps/bridge/native/*`: FrameBus (Addon), DeckLink, Display, Display-Info, Meeting, PGM, ATEM-USB und VCam, dazu die gemeinsamen Bibliotheken `live-stream` und `helper-common`.
 - Packaging ueber electron-builder.
 
 ## Architekturgrenzen
 
 - Desktop Main: `src/electron/*`, OS Zugriff, Fenster, IPC, Bridge/Helper Lifecycle.
 - Preload: einzige whitelisted Bruecke zwischen Renderer und Main.
-- Renderer UI: `src/*` und UI-Komponenten, keine direkten Node APIs.
+- Renderer UI: `src/ui/*` (plus `src/components`, `src/lib`), keine direkten Node APIs.
 - Bridge Server: `apps/bridge/src/*`, keine Electron-UI-Abhaengigkeiten.
 - Shared Protocol: `packages/protocol/*`, Single Source of Truth fuer gemeinsame Contracts.
 - Native/Helper: `apps/bridge/native/*` und Build-Skripte.
-- Doku: `docs/bridge/*`, `docs/desktop/*`, `docs/integration/*`, `docs/legal/*`.
+- Doku: `docs/bridge/*`, `docs/desktop/*`, `docs/integration/*`, `docs/legal/*`, `docs/security/*`, `docs/signing/*` sowie die Release-Dokumente direkt in `docs/` (`RELEASE_PROCESS.md`, `SHORT_RELEASE_PROCESS.md`, `RELEASES.md`).
 
 ## Verbindliche Graphics-Regeln
 
@@ -39,7 +41,8 @@ Diese Regeln gelten fuer `broadify-bridge`. Globale persoenliche Regeln liegen i
 - Keine Runtime-Umschaltung ueber `BRIDGE_GRAPHICS_RENDERER_SINGLE`.
 - Bei Graphics-/Helper-Aenderungen die passende Doku unter `docs/bridge/*` aktualisieren.
 - Entscheidungen mit Doktrin-Wirkung als ADR unter `docs/bridge/architecture/adr/` festhalten (ADR-0001).
-- PGM-Medien (Live-Vorschau) laufen nie ueber den Relay; nur Signalisierung ueber den signierten Befehlsweg (ADR-0004).
+- PGM-Medien (Live-Vorschau) laufen nie ueber den Relay; nur Signalisierung ueber den signierten Befehlsweg (ADR-0004, Abschnitt Alternativen).
+- Die Bridge besitzt die Verbindungen zu Engine und Grafik-Output und stellt sie beim Start selbst wieder her (ADR-0014).
 
 ## Security
 
@@ -69,13 +72,24 @@ Relevante Kommandos:
 ```bash
 npm run lint
 npm run test:jest
+npm test
 npm run build:protocol
 npm run build:bridge
 npm run build:graphics-renderer
+npm run build:framebus
+npm run build:display-helper
 npm run build:meeting-helper
+npm run build:pgm-helper
+npm run build:atem-usb-helper
 npm run build:vcam-helper
+npm run test:meeting-helper-native
+npm run test:pgm-helper-native
 npm run build
 ```
+
+- `npm test` fuehrt Jest und die Release-Contract-Tests (`test:release-contracts`) aus.
+- `npm run build` fuehrt zuerst `npm test` aus, also die komplette Testsuite.
+- Es gibt kein Typecheck-Skript. Bekannter Zustand: `tsc -p apps/bridge/tsconfig.json --noEmit` meldete zuletzt 175 Altfehler in aelteren Testdateien (Stand 2026-12-31, nicht erneut ausgefuehrt).
 
 Fuer gezielte Jest-Tests:
 
@@ -87,7 +101,9 @@ Waehle die engste sinnvolle Verifikation. Native Helper Builds koennen plattform
 
 ## Passende globale Skills
 
-- `$code-quality-refactor` fuer risikoarme Refactors.
-- `$testing-and-verification` fuer Test- und Build-Auswahl.
-- `$supabase-schema-migrations` und `$supabase-rls-and-security` nur fuer `supabase/*` oder Web/Relay-gekoppelte DB-Aenderungen.
-- `$nextjs-feature-implementation` ist fuer dieses Repo normalerweise nicht passend, ausser es geht um projektuebergreifende WebApp-Kontrakte.
+Die Namen beziehen sich auf global installierte Skills des jeweiligen Werkzeugs.
+
+- `code-quality-refactor` fuer risikoarme Refactors.
+- `testing-and-verification` fuer Test- und Build-Auswahl.
+- `supabase-schema-migrations` und `supabase-rls-and-security` nur fuer Web/Relay-gekoppelte DB-Aenderungen. `supabase/` in diesem Repo enthaelt nur `migrations`; die massgeblichen Migrationen liegen in der Webapp.
+- `nextjs-feature-implementation` ist fuer dieses Repo normalerweise nicht passend, ausser es geht um projektuebergreifende WebApp-Kontrakte.

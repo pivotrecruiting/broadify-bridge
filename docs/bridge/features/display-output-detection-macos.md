@@ -1,11 +1,13 @@
 # Bridge Feature – macOS Display Output Detection
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Diese Doku beschreibt, wie der Bridge auf macOS externe Displays erkennt und als Output-Ports bereitstellt.
 Fokus: Erkennung (Detection), Normalisierung und Mapping in das Device/Port‑Modell.
 
 ## Geltungsbereich
-- Nur macOS (`darwin`)
+- Nur macOS (`darwin`). Windows erkennt Displays über `display-helper.exe --list-displays` (`apps/bridge/src/modules/display/windows-display-helper.ts`), beschrieben in `docs/bridge/subsystems/device-discovery.md` und `docs/bridge/subsystems/graphics.md`.
 - Externe Displays (Built‑in Displays werden herausgefiltert)
 - Reine Erkennung: keine Garantie über verfügbare Modes außerhalb des aktuell aktiven Modus
 
@@ -79,9 +81,14 @@ UI‑Logik kann damit externe Displays getrennt von DeckLink und Capture anzeige
   bleibt ein erfolgreicher Leerfund und entfernt ein tatsächlich getrenntes Display
   aus dem Cache.
 - `/outputs?refresh=1` und `list_outputs` mit `refresh: true` starten jeweils eine neue
-  Discovery; automatisches macOS-Hotplug ist davon unabhängig und nicht garantiert.
+  Discovery. Unabhängig davon pollt das Display-Modul `system_profiler` alle 15 s
+  (`DEFAULT_DISPLAY_WATCH_INTERVAL_MS`, Override `BRIDGE_DISPLAY_WATCH_INTERVAL_MS` ab 2000 ms)
+  und meldet Änderungen an den Cache; ein eingestecktes Display erscheint im Normalfall nach
+  höchstens einem Intervall (siehe `docs/bridge/subsystems/device-discovery.md`, Abschnitt
+  "Display-Hotplug per Polling").
 - `list_outputs` ohne `refresh: true` liest ausschließlich den vorhandenen Bridge-Cache.
-  Ein WebApp-Reload startet deshalb keine neue Display-Discovery.
+  Ein WebApp-Reload startet deshalb keine neue Display-Discovery; das Polling läuft davon
+  unabhängig weiter.
 
 ## Security Notes
 - Der Prozess nutzt einen fest verdrahteten lokalen Befehl ohne User‑Input.

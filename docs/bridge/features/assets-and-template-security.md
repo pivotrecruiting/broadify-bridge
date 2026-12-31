@@ -1,5 +1,7 @@
 # Bridge Feature – Asset‑Management & Template‑Security
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Diese Doku beschreibt, wie Assets gespeichert und geladen werden, sowie die Sicherheits‑Regeln für HTML/CSS‑Templates.
 
@@ -55,22 +57,9 @@ Bewusste Ausnahmen vom URL‑Scan (nur diese Formen):
 Der Renderer lädt Templates als `data:text/html` (`electron-renderer-entry.ts`), wodurch protokoll‑relative URLs dort voraussichtlich nicht auflösen. Das ist eine Mitigation, keine Garantie: Der Sanitizer ist das einzige Gate und blockiert diese Vektoren unabhängig davon (Defense in Depth).
 
 ### Parität Bridge ↔ Webapp
-Die Webapp hat einen eigenen Template‑Validator (`lib/graphics-template-security.ts` im `broadify`‑Repo). Stand dieser Änderung sind die Regelwerke nicht deckungsgleich; die Angleichung ist ein Webapp‑Follow‑up.
+Die Webapp prüft Templates beim Speichern mit einem eigenen Validator (`lib/graphics-template-security.ts` im Repo `broadify-webapp`). Er spiegelt den Bridge‑Sanitizer: Die URL‑Muster (`ws://`, `wss://`, `blob:`, protokoll‑relative URLs), `<base>`, Meta‑Refresh, die Ausnahmen für w3.org‑`xmlns` und `data:image/*;base64` sowie die Prüfreihenfolge sind von dort kopiert. Beide Regelwerke müssen gemeinsam geändert werden; maßgeblich zur Laufzeit ist die Bridge.
 
-| Regel | Bridge | Webapp |
-| --- | --- | --- |
-| `<script>`, `on*=`, `<iframe>`, `<object>`, `<embed>`, `<link>` | blockiert | blockiert |
-| `javascript:` URLs | blockiert | blockiert |
-| Externe URLs `http(s):`, `data:`, `file:`, `ftp:` | blockiert | blockiert |
-| `ws://` / `wss://` / `blob:` | blockiert | nicht blockiert |
-| Protokoll‑relative URLs (`//host`) in Attributen / CSS `url()` | blockiert | nicht blockiert |
-| `<base>` | blockiert | nicht blockiert |
-| `<meta http-equiv="refresh">` | blockiert | nicht blockiert |
-| `@import`, `</style>` | blockiert | blockiert |
-| Ausnahme w3.org `xmlns` (Inline‑SVG) | erlaubt | nicht erlaubt (wird als externe URL abgelehnt) |
-| Ausnahme `data:image/*;base64` Raster | erlaubt | nicht erlaubt (wird als externe URL abgelehnt) |
-
-Folge: Ein Template kann in der Webapp durchgehen und an der Bridge scheitern (neue Blockregeln) oder umgekehrt (SVG/Raster‑Ausnahmen). Die Bridge‑Fehlermeldungen (`Template HTML contains <base> tags`, `Template HTML contains meta refresh`, `Template contains protocol-relative URLs`, `Template contains external URLs`) werden über den Prepare‑Pfad (`graphics-layer-prepare-service.ts`) als Validation Error zurückgegeben.
+Die Bridge‑Fehlermeldungen (`Template HTML contains <base> tags`, `Template HTML contains meta refresh`, `Template contains protocol-relative URLs`, `Template contains external URLs`) werden über den Prepare‑Pfad (`graphics-layer-prepare-service.ts`) als Validation Error zurückgegeben.
 
 ### Sanitizing
 - CSS‑Block‑Kommentare werden vor Validierung entfernt.

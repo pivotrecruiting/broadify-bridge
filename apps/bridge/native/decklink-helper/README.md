@@ -1,6 +1,8 @@
 # DeckLink Helper (macOS)
 
-This directory is reserved for the native DeckLink helper binary.
+This directory contains the source (`src/decklink-helper.cpp`), build script and tests of the native DeckLink helper. The helper is built for macOS only.
+
+Status: 2026-12-31 (checked against code, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 Current behavior:
 - `decklink-helper --list` prints a JSON array of devices.
@@ -8,8 +10,10 @@ Current behavior:
   `{"devices":[...],"diagnostics":{...}}` with DeckLink API availability,
   API version when available, helper version and an optional error string.
 - `decklink-helper --watch` prints JSON events (one per line) for hotplug.
-- `decklink-helper --playback` reads RGBA 8-bit frames from stdin (RGBA order, 4 Bpp),
-  then outputs SDI key/fill or single video using the selected pixel format.
+- `decklink-helper --playback` reads frames from the FrameBus (`--framebus-name`) and
+  outputs SDI key/fill or single video using the selected pixel format. The bridge
+  always passes `--framebus-name` and sends no frames over stdin; the stdin frame
+  path (RGBA 8-bit, 4 Bpp) still exists in the helper as a legacy source.
 - `decklink-helper --list-modes` prints JSON display modes for a device/connection.
 - `decklink-helper --version` prints
   `{"type":"version","helperVersion":"...","builtAt":"..."}`.
@@ -30,10 +34,7 @@ The Bridge expects the helper at:
 - Dev: `apps/bridge/native/decklink-helper/decklink-helper`
 - Prod: `${process.resourcesPath}/native/decklink-helper/decklink-helper`
 
-Release workflow (best practice):
-- Build helper binaries locally (macOS arm64 + x64) using the SDK.
-- Publish the binaries as artifacts (no SDK shipped).
-- CI downloads artifacts via `DECKLINK_HELPER_URL_*` and verifies SHA256.
+Release workflow: see `DEPLOY.md` in this directory.
 
 Security note: Keep SDK calls in the helper to isolate crashes and blocking calls.
 
@@ -44,7 +45,7 @@ Security note: Keep SDK calls in the helper to isolate crashes and blocking call
 ```
 
 Environment overrides:
-- `DECKLINK_SDK_ROOT` (default: `/Users/dennisschaible/SDKs/Blackmagic`)
+- `DECKLINK_SDK_ROOT`: path to the DeckLink SDK. Set it explicitly; the default in `build.sh` is a personal path.
 - `DECKLINK_FRAMEWORK_PATH` (default: `/Library/Frameworks`)
 
 Requires:
@@ -61,6 +62,8 @@ Playback args (bridge-managed):
 - `--pixel-format <label>` (single choice)
 - `--pixel-format-priority <label,label,...>` (priority list)
 - `--range <legal|full>` (RGB range mapping)
+- `--colorspace <...>`
+- `--framebus-name <name>` (FrameBus segment to read from)
 
 Mode listing (diagnostics):
 - `decklink-helper --list-modes --device <decklink-id> --output-port <device-id>-sdi`

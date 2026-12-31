@@ -1,6 +1,6 @@
 # ADR-0003: FrameBus v2 als YUV-Capture-Ring für DeckLink-Eingänge
 
-- Status: akzeptiert
+- Status: akzeptiert; nicht umgesetzt (Stand 2026-12-31: `FRAMEBUS_VERSION` ist 1, der Bus ist RGBA-only, `decklink_input` ist `false`)
 - Datum: 2026-10-24
 
 ## Kontext

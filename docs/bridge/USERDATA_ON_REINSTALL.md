@@ -1,11 +1,13 @@
 # Bridge-Daten bei Update / Neuinstallation
 
-Wo liegt alles? In Electrons `userData`-Verzeichnis — getrennt nach Kanal:
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
-- **Produktion:** `~/Library/Application Support/Broadify Bridge/`
-- **RC:** `~/Library/Application Support/Broadify Bridge RC/`
+Wo liegt alles? In Electrons `userData`-Verzeichnis (`appData` plus Produktname), getrennt nach Kanal:
 
-Die App (`.app`-Bundle in `/Applications`) und dieser Datenordner sind **voneinander unabhängig**.
+- **Produktion:** macOS `~/Library/Application Support/Broadify Bridge/`, Windows `%APPDATA%\Broadify Bridge\`
+- **RC:** macOS `~/Library/Application Support/Broadify Bridge RC/`, Windows `%APPDATA%\Broadify Bridge RC\`
+
+Die App (macOS: `.app`-Bundle in `/Applications`; Windows: per NSIS/MSI installiert) und dieser Datenordner sind **voneinander unabhängig**.
 
 ---
 
@@ -13,9 +15,9 @@ Die App (`.app`-Bundle in `/Applications`) und dieser Datenordner sind **voneina
 
 | Vorgang | Was passiert mit den Daten |
 |---|---|
-| **Auto-Update** (electron-updater / „Quit & Install") | **Nichts gelöscht.** Nur das `.app`-Bundle wird ersetzt. |
-| **Manuelle Neuinstallation** (DMG/ZIP, App nach `/Applications` ziehen & ersetzen) | **Nichts gelöscht.** macOS fasst `Application Support` beim App-Austausch nicht an. |
-| **„Cleane" Neuinstallation** (App löschen **und** den `Application Support`-Ordner manuell entfernen) | **Alles** unten Gelistete weg. |
+| **Auto-Update** (electron-updater / „Quit & Install") | **Nichts gelöscht.** Nur die App wird ersetzt (macOS: das `.app`-Bundle). |
+| **Manuelle Neuinstallation** (macOS: DMG/ZIP, App nach `/Applications` ziehen & ersetzen) | **Nichts gelöscht.** macOS fasst `Application Support` beim App-Austausch nicht an. |
+| **„Cleane" Neuinstallation** (App löschen **und** den Datenordner manuell entfernen) | **Alles** unten Gelistete weg. |
 | **Kanalwechsel** RC ↔ Produktion | Nichts gelöscht, aber die App liest einen **anderen** Ordner → Daten wirken „verloren" (liegen aber noch im jeweils anderen Ordner). |
 
 > Es gibt **kein** Skript und keinen Uninstaller in diesem Projekt, das/der `userData` automatisch löscht. Datenverlust passiert nur durch **manuelles** Entfernen des Ordners oder durch einen Kanalwechsel.
@@ -39,6 +41,17 @@ Die App (`.app`-Bundle in `/Applications`) und dieser Datenordner sind **voneina
 | `graphics/` | Arbeits-/Ablageverzeichnis der Grafik-Engine. |
 | `studio-adapters/canon-xc-devices.json` | Gespeicherte Canon-XC-Kameras (Host, Port, Zugangsdaten). Ist die Datei defekt (kein JSON / Schema verletzt), zeigt die Bridge keine Kameras an, loggt `[CanonXC] Device store invalid` und lässt die Datei unangetastet; beim nächsten Speichern wird sie als `canon-xc-devices.json.corrupt-<timestamp>` daneben gesichert und neu geschrieben. Die `.corrupt-*`-Sicherung kann manuell zurückbenannt werden. |
 | `recording-upload/settings.json` + `queue.json` | Aufnahme-Upload zur Plattform (ADR-0011): der von der Web-App gesetzte Opt-in-Hinweis (`enabled`, Standard `false`) und die Warteschlange der Uploads (lokaler Pfad der Aufnahme, Größe, Format, Fortschritt, Upload-URL; nie das Upload-Token). Verlust → laufende Uploads werden nicht fortgesetzt; die Aufnahmen selbst liegen woanders und bleiben unberührt, der Hinweis kommt beim nächsten Verbinden der Web-App wieder. |
+| `meeting/meeting-session.json` | Meeting-Sitzung, die die Bridge beim Start wiederherstellt. |
+| `meeting/camera-rotations.json` | Drehung je Kamera. |
+| `pgm/pgm-source.json` | Gewählte Live-PGM-Quelle. |
+| `streamdeck/mapping.json` | Stream-Deck-Belegung. |
+| `power/sockets.json` | Schaltbare Steckdosen. |
+| `meeting-media/<asset_id>/` | Präsentationen und Videos der Meeting-Medienbibliothek. |
+| `meeting-backgrounds/` + `index.json` | Keyer-Hintergrundbilder. |
+| `session-log/` | Session-Event-Log, nur bei gesetzter `POSTPRO_API_URL`. |
+| `intelligence/usage/usage-current.jsonl`, `intelligence/upload-queue.json` | Conversation Intelligence: Usage-Events und Upload-Warteschlange. |
+| `vcam-self-heal.json` (Windows) | Einmal-Sperre der VCam-Registrierung. |
+| `bridge-start-config.json` | Startkonfiguration der Desktop-App (wie der Bediener die Bridge zuletzt gestartet hat). |
 | `graphics-renderer-profile/` | Isoliertes Electron-Profil des Offscreen-Graphics-Renderers. Enthält nur Renderer-Runtime-/Chromium-State. |
 | `.env` | Lokale Env-Overrides für Support/Betrieb. Honorierte Schlüsselfamilien: Updater (`BROADIFY_DISABLE_AUTO_UPDATE`, `BROADIFY_UPDATER_CHECK_INTERVAL_MS`, `BROADIFY_UPDATER_GITHUB_TOKEN`), Logging (`BRIDGE_LOG_*`), Graphics (`BRIDGE_GRAPHICS_*`), Aufnahme-Upload (`BRIDGE_RECORDING_UPLOAD_MAX_KBPS`), TLS (`NODE_USE_SYSTEM_CA`), VCam (`BRIDGE_VCAM_AUTO_UPGRADE_ON_START`). Fehlt die Datei, wird sie beim ersten Start aus dem Paket geseedet; fehlende Schlüssel werden aus dem Paket nachgefüllt. Release-gemanagte Schlüssel (`BROADIFY_UPDATER_CHANNEL`, `RELAY_URL`, `BRIDGE_RELAY_JWKS_URL`, `PRODUCTION_STUDIO_CONTROL_WEBAPP_URL`) werden **immer** vom Paket überschrieben – die WebApp-URL ist seit der kanalabhängigen Paketierung (RC → Dev-Web-App, Live → `app.broadify.de`) kein Support-Override in `userData/.env` mehr, solange das Paket den Schlüssel setzt. Gepackte Builds lesen **keine** `.env` aus dem Arbeitsverzeichnis (nur Dev). Beim Start werden die **Namen** der gesetzten Schlüssel (nie Werte) in `app.log` protokolliert: `[Env] userData/.env keys: …`. |
 | `.updaterId` | Installations-ID des Updaters. |
@@ -71,7 +84,9 @@ löschen, nachdem der Renderer-Prozess vollständig beendet wurde.
 - **Normales Update/Reinstall:** Daten bleiben erhalten — nichts zu tun.
 - **Vor einer cleanen Neuinstallation sichern:** `network-config.json`, `bridge-id.json`,
   `bridge-profile.json`, `security/relay-bridge-identity.json`, `graphics-output.json`,
-  `studio-adapters/canon-xc-devices.json` und `graphics-assets/`.
+  `engine/engine-connection.json`, `companion/companion-connection.json`,
+  `streamdeck/mapping.json`, `studio-adapters/canon-xc-devices.json`, `graphics-assets/`,
+  `meeting-media/` und `meeting-backgrounds/`.
 - **RC zum Testen:** RC und Produktion teilen sich **keine** Daten (eigener Ordner) —
   ideal, um produktive Konfiguration nicht zu beeinflussen.
 
@@ -99,7 +114,8 @@ kopiert (genau dieser Bug wurde in `app-bootstrap.ts` behoben — ID + Key migri
 noch atomar).
 
 **Fix A — Auth ohne Re-Pairing wiederherstellen (wenn das alte Keypair noch existiert):**
-Das alte Keypair zurück ins aktive Profil kopieren, App neu starten:
+Das alte Keypair zurück ins aktive Profil kopieren, App neu starten (Befehl für macOS; unter
+Windows dieselbe Datei unter `%APPDATA%\<profil>\security\` kopieren):
 
 ```bash
 AS="$HOME/Library/Application Support"

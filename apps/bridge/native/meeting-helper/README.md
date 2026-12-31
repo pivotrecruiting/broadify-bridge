@@ -1,7 +1,11 @@
 # broadify Meeting Helper
 
 Native C++ helper for the Meeting feature. The helper replaces the former
-Python/FastAPI sidecar and keeps frame transport on FrameBus shared memory.
+Python/FastAPI sidecar. Program frames leave the process through several
+sinks: FrameBus shared memory, the raw-frame stream for the virtual camera
+(TCP; shared memory on Windows), the WebRTC program stream and the recorder.
+
+Status: 2026-12-31 (checked against code, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Responsibilities
 
@@ -21,12 +25,16 @@ The current implementation is native-only:
 - captures Windows screen/window sources through Windows.Graphics.Capture,
 - stores and renders `speaker_layout`, `cornerbug`, `media_layer` and
   `graphics` program sections,
-- exposes the screen-capture abstraction and current stub,
-- runs MODNet through ONNX Runtime as the primary keyer,
+- captures Windows cameras through Media Foundation
+  (`capture/camera_mediafoundation.cpp`),
+- keeps the screen-capture stub only as a fallback,
+- keys on macOS with CoreML MODNet and Apple Vision as fallback
+  (`keyer/coreml_keyer.mm`, `keyer/vision_keyer.mm`); ONNX Runtime is switched
+  off in the standard macOS build,
+- keys on Windows with MODNet through ONNX Runtime (DirectML)
+  (`keyer/modnet_keyer.cpp`, `keyer/dml_device_input.cpp`); an OpenVINO keyer
+  (`keyer/openvino_keyer.cpp`) is built when `MEETING_HELPER_ENABLE_OPENVINO=1`,
 - keeps call-control and legacy prototype features disabled.
-
-MediaPipe and Windows Media Foundation are added later without reintroducing
-Python.
 
 ## Portrait Program (9:16)
 
@@ -85,7 +93,16 @@ A landscape canvas takes the same code paths as before (pinned by
 
 ## MODNet Dependencies
 
-The macOS build expects vendored ONNX Runtime here:
+### macOS (CoreML, standard)
+
+`npm run build:meeting-helper` sets `MEETING_HELPER_ENABLE_MODNET=0` on macOS
+(`scripts/build-meeting-helper.sh`). The helper then keys with the CoreML
+package `models/MODNet.mlpackage` (hashes in `models/coreml-manifest.json`,
+checked by `npm run prepare:modnet-coreml-model`) and falls back to Apple
+Vision. No ONNX Runtime is needed.
+
+Only a build with `MEETING_HELPER_ENABLE_MODNET=1` expects vendored ONNX Runtime
+here:
 
 ```text
 apps/bridge/native/meeting-helper/deps/onnxruntime/macos-arm64/
@@ -136,13 +153,27 @@ Update `models/manifest.json` with the concrete SHA-256:
 bash scripts/hash-meeting-model.sh modnet.onnx
 ```
 
-Builds fail when MODNet artifacts are missing. For a local non-keying build:
+Builds with `MEETING_HELPER_ENABLE_MODNET=1` fail when the ONNX artifacts are
+missing. `MEETING_HELPER_ENABLE_MODNET=0` builds without ONNX Runtime; on macOS
+that build still keys through CoreML and Vision:
 
 ```bash
 MEETING_HELPER_ENABLE_MODNET=0 bash apps/bridge/native/meeting-helper/build.sh
 ```
 
 ## Build
+
+Standard, from the repository root (picks the platform script and the defaults
+described above):
+
+```bash
+npm run build:meeting-helper
+```
+
+Tests: `npm run test:meeting-helper-native`, `npm run test:meeting-helper-gpu`,
+`npm run test:meeting-helper-keyer`.
+
+Direct calls of the platform scripts:
 
 macOS:
 

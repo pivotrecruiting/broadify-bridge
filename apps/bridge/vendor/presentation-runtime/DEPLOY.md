@@ -1,4 +1,6 @@
-# Presentation Runtime Deploy (GitHub Release + Secrets)
+# Presentation Runtime Deploy, macOS (GitHub Release + Secrets)
+
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Ziel
 
@@ -50,6 +52,6 @@ Asset manuell als GitHub Release hochladen (Tag wie oben), danach Secrets setzen
 
 ## Hinweise
 
-- Nur macOS Apple Silicon (`arm64`) ist derzeit gebündelt.
+- Dieses Dokument beschreibt nur den macOS-Weg (Apple Silicon, `arm64`). Windows-Builds bündeln LibreOffice über `PRESENTATION_RUNTIME_URL_WIN` / `PRESENTATION_RUNTIME_SHA256_WIN` (`npm run ensure:presentation-runtime:windows`); siehe `docs/bridge/windows-libreoffice-bundle.md`.
 - Release-Builds erwarten das pre-signed Asset; ohne Secrets fällt CI auf den langsamen DMG-Fallback zurück.
 - `electron-builder` signiert `LibreOffice.app` nicht erneut (`signIgnore`); das Asset muss daher korrekt mit Developer ID signiert sein.

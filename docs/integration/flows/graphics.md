@@ -1,14 +1,18 @@
 # Integration Flow – Graphics (End‑to‑End)
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Ziel
-Beschreibt den vollständigen Graphics‑Datenfluss vom Command‑Ingress bis zur Hardware‑Ausgabe über DeckLink.
+Kurzer End‑to‑End‑Überblick über den Graphics‑Datenfluss vom Command‑Ingress bis zur Ausgabe: SDI über den DeckLink‑Helper, HDMI über den Display‑Helper. Details stehen in `docs/bridge/subsystems/graphics.md`.
+
+Sonderfälle: `browser_input` erzeugt keine Renderer‑Frames (die Bridge liefert eine Seite für einen vMix Browser Input aus), und die Meeting‑Ebenen (`meeting-back`, `meeting-front`) haben eigene Renderer. Beides ist in `docs/bridge/subsystems/graphics.md` beschrieben.
 
 ## Ablauf (High‑Level)
-1. Command kommt von Relay oder lokaler HTTP‑API.
-2. Bridge validiert und rendert Layer über Offscreen‑Renderer.
-3. Frames werden compositet und an den Output‑Adapter gestreamt.
-4. Adapter schreibt Frames an nativen DeckLink Helper.
-5. Helper gibt Frames auf der Hardware aus.
+1. Command kommt über den Relay. Eine lokale HTTP‑Route für `graphics_*` gibt es nicht.
+2. Bridge validiert und rendert Layer über den Offscreen‑Renderer.
+3. Der Renderer schreibt die Frames in den FrameBus (Shared Memory). Die Bridge compositet nicht.
+4. Der Output‑Adapter startet und überwacht den nativen Helper (`sendFrame` ist ein No‑op).
+5. Der Helper liest aus dem FrameBus und gibt die Frames auf der Hardware aus.
 
 ## End‑to‑End Sequenz (Mermaid)
 ```mermaid
@@ -17,22 +21,23 @@ sequenceDiagram
   participant Bridge as Bridge Server
   participant GM as GraphicsManager
   participant R as Renderer (Electron)
+  participant FB as FrameBus
   participant OA as OutputAdapter
-  participant HW as DeckLink Helper/Hardware
+  participant HW as Helper (DeckLink/Display)
 
   Cloud->>Bridge: graphics_* command
   Bridge->>GM: validate + sanitize
   GM->>R: create/update layer
-  R-->>GM: RGBA frame
-  GM->>OA: sendFrame
-  OA->>HW: frame stream
+  OA->>HW: spawn + ready/metrics
+  R->>FB: write
+  HW->>FB: read
 ```
 
 ## Schnittstellen
 - Relay Command: `command` Message mit `graphics_*`
 - Bridge Internal: `graphicsManager.*` Methoden
-- Renderer IPC: lokal, token‑auth, frames als binary payload
-- Helper IO: stdin stream mit Header + RGBA
+- Renderer IPC: lokal, token‑auth, Control Plane (keine Frames)
+- Helper IO: `--framebus-name`, stdout‑Events `ready`, `playback_started`, `metrics`, `warning`, `fatal` (`apps/bridge/native/decklink-helper/README.md`)
 
 ## Sicherheit
 - Untrusted Commands: Zod + Sanitizing

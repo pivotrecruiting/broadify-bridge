@@ -1,5 +1,7 @@
 # Meeting Status Contract
 
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 `meeting_status` ist der Live-Vertrag fuer den Meeting-Zustand. Die Bridge ist
 dabei die Single Source of Truth: alle WebApp-Clients spiegeln denselben
 Snapshot, statt eigene Meeting-/Recording-/Program-State-Mutationen zu raten.
@@ -1080,9 +1082,12 @@ Jetzt gilt:
   nicht, liegen zwischen zwei gescheiterten Snapshots rund 25 s (fuenf
   Anfragen mit je 5 s Timeout). Dann traegt nur der erste die Abschnitte.
 - Die Grenze schuetzt Clients, die `engine_stale` nicht lesen: sie zeigen nie
-  lange einen vergangenen Stand als aktuell. Nach fuenf Verbindungsfehlern in
-  Folge beendet die Bridge den Helper ohnehin und startet ihn neu
-  (`helper_control_channel_lost`).
+  lange einen vergangenen Stand als aktuell. Nach fuenf Verbindungsfehlern oder
+  Zeitueberschreitungen in Folge beendet die Bridge den Helper ohnehin und
+  startet ihn neu (`meeting_error` `helper_control_channel_lost`). Helfen die
+  schnellen Neustarts nicht, meldet sie einmal `meeting_error`
+  `helper_restart_exhausted` und versucht es danach in groesserem Abstand ohne
+  Ende weiter.
 - Ein Client behandelt `engine_stale: true` als "unbekannt": nichts
   umschalten, nichts neu starten, auf den naechsten Snapshot warten. Aus
   `engine: null` darf er nur bei `engine_stale: false` auf "keine Engine"
@@ -1178,7 +1183,8 @@ serialisiert.
 Belegte Forced-/Edge-Reasons:
 
 - Lifecycle: `engine_started`, `engine_stopped`, `engine_exited`,
-  `engine_restarted`.
+  `engine_restarted`, `engine_restored_on_start` (Sitzung beim Bridge-Start
+  wiederhergestellt).
 - Camera-Health: `camera_stalled`, `camera_recovered`,
   `camera_reopen_scheduled`, `camera_reopen_success`,
   `camera_reopen_failure`, `camera_capture_error`, `camera_open_failure`,
@@ -1197,7 +1203,8 @@ Belegte Forced-/Edge-Reasons:
 - Kamera-Kommandos: `camera_select`, `camera_start`, `camera_stop`,
   `camera_program_select`, `camera_open_set`, `camera_pip_set`;
   `camera_open_pending`, sobald der Helper ein Oeffnen als Auftrag angenommen
-  hat (seit Dez 2026, macOS).
+  hat (seit Dez 2026, macOS); `camera_restored`, wenn die Bridge die Kamera
+  in einem laufenden Helper wieder geoeffnet hat.
 - Kamera-Permission: `camera_permission_preflight`,
   `camera_permission_completed`.
 - Screen: `screen_start`, `screen_stop`, `screen_pick`,
@@ -1281,7 +1288,7 @@ genutzt vom GPU-Plan und vom CPU-Pfad ueber `visibleBackgroundImage`): bei
   Ebenen dieser Flaeche nicht unterscheiden. Ob ein Hintergrund-TEMPLATE bei
   Keying aus zu sehen ist, entscheidet deshalb die WebApp: sie sendet die Ebene
   `meeting-background-template` im Meeting-Modus nur bei Keying an und entfernt
-  sie beim Ausschalten (`docs/meeting/recording-format.md` der WebApp, "Ohne
+  sie beim Ausschalten (`webapp:docs/meeting/recording-format.md`, also im Webapp-Repo, "Ohne
   Keying kein Hintergrund"). Ein Client, der die Ebene bei Keying aus trotzdem
   sendet, bekommt sie gezeichnet.
 
@@ -1430,4 +1437,4 @@ Web-App ablehnen: dann das Schema aendern, nicht die Datei.
 Quellen fuer die belegten Keys: `meeting-status-types.ts`, `meeting-content-source-state.ts`,
 `meeting-helper-manager.ts`, `meeting-command-handler.ts`,
 `status-publish-policy.ts`, `relay-client.ts` und der native
-`control_server.cpp` aus den Stage-2-Sibling-Worktrees.
+`apps/bridge/native/meeting-helper/src/control/control_server.cpp`.

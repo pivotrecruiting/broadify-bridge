@@ -1,9 +1,12 @@
 # Conversation Intelligence — Integration Contract (v0, draft)
 
 Status: **v0 draft** — Stufe 1 (usage tracking + call detection) is implemented
-bridge-side; the relay/cloud counterparts consume this contract. Breaking
+bridge-side. The relay counterpart is not in relay `main` (ed40a09, no `ci_*`
+code); it exists only on the branch `feature/conversation-intelligence`. Breaking
 changes bump the per-line `v` field, never mutate the meaning of an existing
 version.
+
+Checked against code: 2026-12-31 (Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 **Product scope (decision 2026-09-18): MEETING mode only.** Studio stays out
 for now (Conference, also out at the time, was removed 2026-12). Bridge-side this is enforced by a single
@@ -52,7 +55,7 @@ Guarantees and non-guarantees:
 - Events are append-only and idempotent to re-process; dedupe key for ingest is
   (`call_id`, `at`, `type`, `layer_id`).
 - Meeting-plane identity is only meaningful once the webapp sends
-  `report_preset_id` (webapp PR #262). Until then meeting lines carry only
+  `report_preset_id`. Until then meeting lines carry only
   `layer_id` (`meeting-session-<uuid>-preset-<category>`); ingest stores them
   but cannot join to a template.
 
@@ -76,7 +79,7 @@ Known limitation (documented, accepted for v1): a call without the Broadify
 camera selected is invisible; a Teams/Zoom device-preview can arm the detector
 (the 5 s rising hysteresis filters most of it).
 
-## 3. Relay broker messages (implemented: bridge + relay + RPCs)
+## 3. Relay broker messages (implemented: bridge; relay: branch `feature/conversation-intelligence`, not in `main`; RPCs: webapp migration)
 
 WS message types, bridge → relay, authenticated by the existing Ed25519
 bridge session (the relay matches `wsToBridgeId` exactly like
@@ -111,6 +114,11 @@ usage slice: events with `at` in `[started_at − 5 min, ended_at + 5 s]`,
 call markers filtered to this `call_id`; intervals opened before the window
 appear as orphan `graphic_hidden` and are synthesized from call start at
 ingest (see §1).
+
+Without a broker (relay `main` today) no `ci_result` arrives; the tasks stay in
+the persistent queue and are retried with backoff (30 s up to 30 min,
+`ci-session-coordinator.ts`). This behaviour was read from the code, not
+reproduced.
 
 Storage paths (server-constructed, the bridge never chooses paths):
 `orgs/{orgId}/calls/{callId}/graphics.jsonl` and `…/transcript.jsonl` in the

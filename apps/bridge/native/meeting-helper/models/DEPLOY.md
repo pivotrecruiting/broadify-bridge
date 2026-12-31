@@ -1,13 +1,19 @@
-# MODNet Model Release Asset
+# MODNet Models (Windows ONNX asset, macOS CoreML package)
+
+Status: 2026-12-31 (checked against code, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
+## Windows (ONNX)
 
 The MODNet ONNX model is not stored in git. Windows release builds download it
-from a pinned GitHub Release asset URL (`MODNET_MODEL_URL` secret).
+from a pinned GitHub Release asset URL (`MODNET_MODEL_URL` secret). macOS does
+not download an ONNX model; it uses the `MODNet.mlpackage` tracked in git (see
+"macOS (CoreML)" below).
 
 Security: CI verifies the downloaded file against `sha256` in `manifest.json`.
 
-## One-time setup
+### One-time setup
 
-### 1. Obtain `modnet.onnx`
+#### 1. Obtain `modnet.onnx`
 
 Place the model locally:
 
@@ -21,7 +27,7 @@ Update `manifest.json` if the hash changed:
 bash scripts/hash-meeting-model.sh modnet.onnx
 ```
 
-### 2. Prepare the release asset
+#### 2. Prepare the release asset
 
 ```bash
 npm run prepare:modnet-model-release
@@ -29,31 +35,33 @@ npm run prepare:modnet-model-release
 
 This prints the SHA256 and the asset path (`modnet.onnx`).
 
-### 3. Upload to GitHub Releases
+#### 3. Upload to GitHub Releases
 
-Recommended: separate assets repo (e.g. `broadify-meeting-models`), same pattern
-as DeckLink helper.
+The assets are attached to releases of the bridge repo, because the separate
+assets repo is not writable (see the 2026-09-15 entry below). Same pattern as
+the other helper assets.
 
-1. Open GitHub → assets repo → **Releases** → **Draft a new release**
-2. Tag, e.g. `v1.0.0`
+1. Open GitHub → bridge repo → **Releases** → **Draft a new release**
+2. Use a tag that does not start with `v` and do not mark the release as
+   "Latest", so that neither the app updater nor the release workflow reacts
 3. Upload `modnet.onnx`
 4. **Publish release**
 
-### 4. Set secret in the app repo
+#### 4. Set secret in the app repo
 
 GitHub → app repo → **Settings** → **Secrets and variables** → **Actions**:
 
 - `MODNET_MODEL_URL` =
-  `https://github.com/<owner>/<assets-repo>/releases/download/<tag>/modnet.onnx`
+  `https://github.com/<owner>/<repo>/releases/download/<tag>/modnet.onnx`
 
 The SHA256 is read from `manifest.json` at build time; no separate hash secret
 is required.
 
-### 5. Verify
+#### 5. Verify
 
 Run **Test Release Build** (Windows matrix job) or re-run a failed release build.
 
-## Updating the model
+### Updating the model
 
 1. Replace `modnet.onnx` locally
 2. Update `manifest.json` hash (`hash-meeting-model.sh`)
@@ -61,7 +69,9 @@ Run **Test Release Build** (Windows matrix job) or re-run a failed release build
 4. Update `MODNET_MODEL_URL` to the new download URL
 5. Commit manifest change to the app repo
 
-## macOS Core ML model provenance
+## macOS (CoreML)
+
+### Model provenance
 
 `MODNet.mlpackage` (tracked in git) history:
 

@@ -1,4 +1,6 @@
-# Relay Enterprise Architecture (Bridge V2)
+# Relay Enterprise Architecture
+
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Ziel
 Diese Doku beschreibt die aktuelle produktive Relay-Architektur nach den Reliability-Upgrades:
@@ -42,7 +44,13 @@ flowchart LR
 - Relay sendet signierten `command` mit `sequence` + `requestId`.
 - Bridge sendet `command_received` erst nach erfolgreicher Signatur-/TTL-/JTI-
   und Allowlist-Pruefung sowie Annahme in die Ausfuehrungsqueue.
-- Danach folgt `command_result`.
+- Danach folgen `command_queued` (Aufnahme in die Lane) und `command_started`
+  (lokale Ausfuehrung beginnt), dann `command_result`.
+- Async-Commands antworten mit `operation_accepted` und melden das Ergebnis
+  spaeter als `operation_result`.
+- Antworten, die die Verbindung gerade nicht tragen konnte, haelt die Bridge in
+  einer Result-Outbox (`apps/bridge/src/services/relay-result-outbox.ts`) und
+  sendet sie nach dem Reconnect.
 - Bei Duplikaten (`requestId`) nutzt Bridge In-flight-Dedupe oder den Result-
   Cache und fuehrt den Command nicht doppelt aus.
 
@@ -59,19 +67,16 @@ Transport-Liveness ist von Command-SLAs getrennt. WebSocket Heartbeats duerfen
 nur tote Verbindungen erkennen; sie bewerten kein fachliches Command-Ergebnis.
 
 Die Timeout-Policy fuer Bridge-Commands liegt in
-`apps/bridge/src/services/relay-command-policy.ts`:
-
-| Klasse | Relay-Timeout | Bridge lokale SLA |
-| --- | ---: | ---: |
-| Fast commands | 12s | 8s |
-| `engine_connect` | 18s | 11s |
-| `list_outputs` | 15s | 11s |
-| Graphics configure/send/update/remove | 20s | 16s |
-| Helper-start Commands | 35s | 30s |
+`apps/bridge/src/services/relay-command-policy.ts`. Die Timeout-Tabelle ueber
+alle Stufen (Bridge, Relay, WebApp, Browser) steht nur an einer Stelle:
+`docs/bridge/architecture/production-timeout-dataflows.md`.
 
 Die Bridge loggt lokale SLA-Ueberschreitungen strukturiert, bricht nicht
-pauschal nicht-abortbare Library-Calls ab. Side-effecting Commands laufen pro
-Bridge seriell, Read-only Commands parallel mit begrenzter Concurrency.
+pauschal nicht-abortbare Library-Calls ab. Side-effecting Commands laufen
+seriell je Lane, nicht je Bridge: die Lane ist der `concurrencyKey` der Policy
+(z. B. `engine`, `graphics`, `mode`, `meeting.camera`, `meeting.graphics`,
+`companion`); verschiedene Lanes laufen unabhaengig voneinander. Read-only
+Commands laufen parallel mit begrenzter Concurrency.
 
 ## Reliability-Bausteine
 
@@ -103,8 +108,10 @@ Bridge seriell, Read-only Commands parallel mit begrenzter Concurrency.
 - `SUPABASE_SECRET_KEY`
 - `RELAY_SIGNING_PRIVATE_KEY`
 - `RELAY_SIGNING_KID`
-- `RELAY_CALLER_ASSERTION_PUBLIC_KEY`
-- `RELAY_CALLER_ASSERTION_KID`
+- `RELAY_CALLER_ASSERTION_PUBLIC_KEY` (wird nur erzwungen, wenn die
+  Caller-Assertion verlangt ist: `RELAY_REQUIRE_CALLER_ASSERTION=true` oder
+  `NODE_ENV=production` ohne `RELAY_REQUIRE_CALLER_ASSERTION=false`)
+- `RELAY_CALLER_ASSERTION_KID` (Default `webapp-1`)
 
 ### Bridge
 - `RELAY_JWKS_URL` (oder `BRIDGE_RELAY_JWKS_URL`)
@@ -115,6 +122,7 @@ Bridge seriell, Read-only Commands parallel mit begrenzter Concurrency.
 - `RELAY_PENDING_STORE_BACKEND=supabase`
 - `RELAY_PENDING_STORE_SUPABASE_TABLE=relay_pending_commands`
 - `RELAY_PENDING_STORE_FILE=/tmp/broadify-relay/pending-commands.json`
+- `RELAY_OPERATION_STORE_FILE` (Default `/tmp/broadify-relay/operations.json`): Operation-State der Async-Commands
 
 ## Test-Runbook (Praxis)
 
@@ -131,7 +139,7 @@ Bridge seriell, Read-only Commands parallel mit begrenzter Concurrency.
 2. Erwartung:
 - Bridge reconnectet automatisch.
 - `bridge_auth_ok` erscheint erneut.
-- Bridge sendet Resync-Snapshots (`bridge_status_snapshot`, `engine_status_snapshot`, `outputs_snapshot`, `graphics_snapshot`).
+- Bridge sendet Resync-Snapshots (`bridge_status_snapshot`, `engine_status_snapshot`, `connections_status_snapshot`, `outputs_snapshot`, `graphics_snapshot`, `graphics_meeting_snapshot`, `meeting_status_snapshot`, `streamdeck_status_snapshot`).
 - Danach laufen Engine-Live-Events wieder ueber `bridge_event(engine_status|engine_macro_execution|engine_error)` weiter.
 
 ### Test 3: Heartbeat/Timeout

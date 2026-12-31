@@ -1,5 +1,7 @@
 # Bridge Feature – Relay‑Protokoll
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Beschreibt das Relay‑Protokoll (Message‑Typen, Command‑Envelope, Resultate, Reconnect‑Strategie).
 
@@ -14,11 +16,15 @@ Wird direkt nach Verbindungsaufbau gesendet.
 {
   "type": "bridge_hello",
   "bridgeId": "<id>",
+  "protocolVersion": 2,
+  "sessionId": "<session-id>",
+  "lastProcessedSequence": 41,
   "version": "<semver>",
   "bridgeName": "<optional>",
   "auth": { "bridgeKeyId": "<key-id>", "algorithm": "ed25519" }
 }
 ```
+`lastProcessedSequence` ist die höchste `sequence`, die die Bridge bisher verarbeitet hat.
 
 ### bridge_auth_challenge / bridge_auth_response
 Relay authentisiert enrolled Bridges nach `bridge_hello` per Challenge‑Response.
@@ -64,6 +70,7 @@ Command‑Envelope vom Relay an die Bridge.
 {
   "type": "command",
   "requestId": "<uuid>",
+  "sequence": 42,
   "command": "graphics_send",
   "payload": { ... },
   "meta": {
@@ -166,7 +173,9 @@ damit "keine DeckLink-Outputs" von "DeckLink nicht unterstützt" unterscheiden.
 
 `data.capabilities` ist additiv: `canonXC`, `live_program`, `meeting` und
 `mode_activation: true` (Bridge unterstützt `mode_activate`; fehlt auf älteren
-Bridges, die Studio-Zustand noch selbst beim Start wiederherstellen).
+Bridges). Aktuelle Bridges stellen Studio-Zustand seit ADR-0014 ebenfalls beim
+eigenen Start wieder her; welche Verbindungen das sind, nennt
+`capabilities.connections.connects_on_start` (`docs/bridge/features/connection-list.md`).
 
 `capabilities.meeting` (`MeetingCapabilitiesT`, fehlt auf älteren Bridges):
 `program_portrait` – `meeting_engine_start` akzeptiert eine Hochformat-Leinwand
@@ -229,6 +238,8 @@ antworten unverändert am Ende. Fehlt unter Windows und auf älteren Bridges.
 Die Web-App meldet den gewählten Modus; die Bridge stellt Studio-Verbindungen
 (persistierte Engine, persistierte Graphics-Output-Config) nur für `studio`
 und `conference` wieder her. Idempotent, von mehreren Clients sendbar.
+Seit ADR-0014 stellt die Bridge beides schon beim eigenen Start wieder her
+(`startServer()` in `apps/bridge/src/server.ts`); der Command ist dann ein No-op.
 `conference` senden nur noch ältere Web-Apps (Conference entfernt 2026-12); der
 Wert bleibt gültig und wirkt wie `studio`.
 Details: `docs/bridge/features/mode-activation.md`.
@@ -404,6 +415,43 @@ Antwort der Bridge.
 ```json
 { "type": "command_result", "requestId": "<uuid>", "success": true, "data": { ... } }
 ```
+Fehlerform: `success: false`, `error` (Text) und optional `code` (z. B.
+`request_id_conflict`, `resource_busy` oder der `errorCode` des Handlers).
+```json
+{ "type": "command_result", "requestId": "<uuid>", "success": false, "error": "string", "code": "<optional>" }
+```
+
+### command_queued / command_started
+Nach `command_received` meldet die Bridge, in welcher Lane der Command wartet
+und wann er startet. `concurrencyKey` ist die Lane, `invalidates` die
+betroffenen Zustandsbereiche aus der Command-Policy.
+```json
+{ "type": "command_queued", "requestId": "<uuid>", "bridgeId": "<id>", "sequence": 42, "concurrencyKey": "graphics", "queuePosition": 0, "invalidates": ["graphics"] }
+```
+```json
+{ "type": "command_started", "requestId": "<uuid>", "bridgeId": "<id>", "sequence": 42, "concurrencyKey": "graphics", "invalidates": ["graphics"], "operationId": "<optional>" }
+```
+
+### operation_accepted / operation_result
+Async-Commands (in der Policy als `async` markiert, z. B. `meeting_engine_start`,
+`meeting_camera_start`, `engine_vmix_ensure_browser_input`) antworten sofort mit
+`operation_accepted` und später mit `operation_result`. `operationId` ist die
+`requestId` des auslösenden Commands. Läuft in derselben Lane bereits derselbe
+Command mit gleichem Payload, erhält der zweite Aufrufer dessen `operationId`
+(`join_existing`); sonst `command_result` mit `code: "resource_busy"`.
+```json
+{ "type": "operation_accepted", "requestId": "<uuid>", "operationId": "<uuid>", "bridgeId": "<id>", "command": "meeting_engine_start", "status": "queued|running", "concurrencyKey": "meeting.engine", "invalidates": ["meeting.engine"] }
+```
+```json
+{ "type": "operation_result", "operationId": "<uuid>", "requestId": "<uuid>", "bridgeId": "<id>", "command": "meeting_engine_start", "success": true, "data": { ... }, "error": "<optional>", "code": "<optional>", "invalidates": ["meeting.engine"] }
+```
+
+### ci_* / ci_result
+Conversation Intelligence: die Bridge sendet Broker-Anfragen (`ci_call_start`,
+`ci_call_end`, `ci_upload_request`, `ci_upload_complete`), das Relay antwortet
+mit `ci_result` (`op`, `callId`, `success`, optional `accepted`, `reason`,
+`uploadUrl`, `storagePath`, `error`). Nur Steuernachrichten; Dateien gehen
+direkt in den Storage. Vertrag: `docs/integration/conversation-intelligence-contract.md`.
 
 ## Timeout- und Ausfuehrungsmodell
 
@@ -420,13 +468,16 @@ Timeout-Policy der Bridge-SSOT: `apps/bridge/src/services/relay-command-policy.t
 | Command-Klasse | Relay-Timeout | Bridge lokale SLA |
 | --- | ---: | ---: |
 | Fast commands | 12s | 8s |
-| `engine_connect`, `mode_activate` | 18s | 17s |
+| `engine_connect`, `connection_set_desired`, `mode_activate` | 18s | 17s |
 | `list_outputs` | 15s | 11s |
 | Graphics configure/send/update/remove | 20s | 16s |
 | Helper-start Commands | 35s | 30s |
+| `meeting_media_fetch` | 120s | 115s |
+| Speicherdialoge (`meeting_recording_pick_path`, `pgm_recording_pick_path`) | 130s | 125s |
 
 Side-effecting Commands laufen pro Lane seriell; verschiedene Lanes laufen
-unabhaengig voneinander. Die Lane ist der `concurrencyKey` der Command-Policy,
+unabhaengig voneinander; je Lane warten hoechstens 8 Commands, weitere werden
+mit `queue_overflow` abgelehnt. Die Lane ist der `concurrencyKey` der Command-Policy,
 mit einer Ausnahme: `graphics_send`, `graphics_update_values`,
 `graphics_update_layout` und `graphics_remove` fuer eine Meeting-Ebene
 (`layerId` beginnt mit `meeting-`) laufen in der Lane `meeting.graphics` statt
@@ -596,6 +647,12 @@ Relay bis zu deren Zeitablauf. Die Bridge hebt solche Antworten jetzt auf (`Rela
 - Kein Certificate Pinning (Browser-Trust-Modell): Ein Proxy mit einer im OS
   vertrauten CA kann mitlesen, aber keine Bridge fälschen, weil die
   Bridge-Identität per Ed25519 signiert ist.
+- Gegenrichtung: Commands sind vom Relay signiert (siehe Security). Ein
+  mitlesender Proxy kann deshalb auch keine Commands einschleusen, solange die
+  Bridge den Signaturschlüssel nicht über denselben Kanal bezieht. Mit
+  `BRIDGE_RELAY_SIGNING_PUBLIC_KEY` (PEM) ist das erfüllt; mit
+  `BRIDGE_RELAY_JWKS_URL` holt die Bridge den Schlüssel per HTTPS, also über
+  denselben Trust Store.
 - Support: `docs/bridge/support/relay-tls-trust-runbook.md`
 
 ## Key Distribution
@@ -607,3 +664,8 @@ Relay bis zu deren Zeitablauf. Die Bridge hebt solche Antworten jetzt auf (`Rela
 ## Relevante Dateien
 - `apps/bridge/src/services/relay-client.ts`
 - `apps/bridge/src/services/command-router.ts`
+- `apps/bridge/src/services/relay-command-allowlist.ts`
+- `apps/bridge/src/services/relay-command-policy.ts`
+- `apps/bridge/src/services/relay-command-security.ts`
+- `apps/bridge/src/services/relay-result-outbox.ts`
+- `apps/bridge/src/services/relay-bridge-identity.ts`

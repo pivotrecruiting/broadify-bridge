@@ -1,5 +1,7 @@
 # DeckLink Helper Deploy (GitHub Release + Secrets)
 
+Stand: 2026-12-31 (gegen Code geprueft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Ziel
 
 Deploy des DeckLink Helper Binaries als GitHub Release Asset und Update der Secrets im Bridge Repo.
@@ -8,63 +10,50 @@ Deploy des DeckLink Helper Binaries als GitHub Release Asset und Update der Secr
 
 - macOS Build-Maschine mit installiertem Blackmagic Desktop Video.
 - DeckLink SDK lokal installiert (nur fuer Build).
-- Zugriff auf das Helper-Repo (Release Assets) und das Bridge-Repo (Secrets).
+- Schreibzugriff auf das Bridge-Repo (Release Assets und Secrets).
+- Der Helper wird nur fuer macOS gebaut; einen Windows-Build gibt es nicht (kein `build.ps1` in diesem Verzeichnis).
 - Compatibility rule: land/deploy the TS side first, then publish the new helper
   asset. Older helpers remain valid but do not emit `helperVersion`,
   `playback_started`, diagnostics envelopes or fatal codes.
 
 ## Ablauf (arm64)
 
-1) Build
+Standardweg vom Repo-Root:
+
+```bash
+DECKLINK_SDK_ROOT="<Pfad zum DeckLink SDK>" npm run prepare:decklink-helper-release
+```
+
+Das Skript (`scripts/prepare-decklink-helper-release.sh`) baut den Helper und legt ihn als `decklink-helper-arm64` (auf einem x86_64-Mac `decklink-helper-x64`) im Helper-Verzeichnis ab. Der zuletzt dokumentierte Release-Build nutzte das DeckLink SDK 16.0.
+
+Rueckfall von Hand:
 
 ```bash
 cd apps/bridge/native/decklink-helper
-./build.sh
-```
-
-Fuer den aktuellen Release-SDK-Pfad auf Gabriels Mac:
-
-```bash
-DECKLINK_SDK_ROOT="/Users/gabrielbaeuerle/Downloads/Blackmagic DeckLink SDK 16.0" ./build.sh
-```
-
-2) Binary umbenennen
-
-```bash
+DECKLINK_SDK_ROOT="<Pfad zum DeckLink SDK>" ./build.sh
 mv decklink-helper decklink-helper-arm64
-```
-
-3) SHA256 erzeugen
-
-```bash
 shasum -a 256 decklink-helper-arm64
 ```
 
-4) Binary auf Desktop kopieren
+Danach:
 
-```bash
-cp decklink-helper-arm64 ~/Desktop/
-```
+1) GitHub Release Asset hochladen
 
-5) GitHub Release Asset hochladen
-
-- Helper-Repo oeffnen (z. B. `broadify-decklink-helper`).
-- **Releases** -> **Draft a new release**.
-- Tag setzen (z. B. `v1.0.0`).
+- Die Assets liegen in einem Release des Bridge-Repos (siehe "Asset-Standort"), nicht in einem eigenen Helper-Repo.
 - Asset hochladen: `decklink-helper-arm64`.
-- Release publizieren.
+- Kein `v*`-Tag verwenden und das Release nicht als "Latest" markieren, sonst reagieren App-Updater und Release-Workflow darauf.
 
-6) Secrets im Bridge-Repo aktualisieren
+2) Secrets im Bridge-Repo aktualisieren
 
 - Bridge-Repo -> **Settings** -> **Secrets and variables** -> **Actions**.
 - Secrets setzen:
   - `DECKLINK_HELPER_URL_ARM64` =
-    `https://github.com/<owner>/<helper-repo>/releases/download/<tag>/decklink-helper-arm64`
-  - `DECKLINK_HELPER_SHA256_ARM64` = SHA256 aus Schritt 3
+    `https://github.com/<owner>/<repo>/releases/download/<tag>/decklink-helper-arm64`
+  - `DECKLINK_HELPER_SHA256_ARM64` = SHA256 des Binaries
 
-## Optional: x64 Build
+## x64 Build
 
-Wenn ein x64 Binary benoetigt wird, Build auf einem x86_64 Mac wiederholen:
+Der Release-Workflow liest `DECKLINK_HELPER_URL_X64` ein, und `dist:mac:x64` ruft `download:decklink-helper` und `check:decklink-helper` auf. Build auf einem x86_64 Mac wiederholen:
 
 - Binary Name: `decklink-helper-x64`
 - Secrets:

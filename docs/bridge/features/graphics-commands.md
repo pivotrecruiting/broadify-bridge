@@ -1,5 +1,7 @@
 # Bridge Feature – Graphics Commands & Payloads
 
+Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Zweck
 Diese Doku beschreibt die Graphics‑Commands (`graphics_*`), deren Payload‑Schemas, Validierung und Laufzeit‑Verhalten.
 
@@ -10,7 +12,7 @@ Diese Doku beschreibt die Graphics‑Commands (`graphics_*`), deren Payload‑Sc
 - Orchestrierung: `apps/bridge/src/services/graphics/graphics-manager.ts`
 
 ## Command‑Envelope (Relay)
-Relay liefert eine Message vom Typ `command`:
+Relay liefert eine Message vom Typ `command`. Das Beispiel ist verkürzt: der echte Envelope trägt zusätzlich `sequence`, `meta` und `signature` (siehe [Relay‑Protokoll](./relay-protocol.md)).
 ```json
 {
   "type": "command",
@@ -38,6 +40,11 @@ Antwort:
 - `graphics_remove_preset`
 - `graphics_test_pattern`
 - `graphics_list`
+- `graphics_list_meeting`
+
+## Größenlimits
+- Der Relay begrenzt eine WebSocket-Nachricht auf 2 MiB; das gilt für den gesamten Command samt Bundle.
+- Der Renderer-IPC begrenzt den Header einer Nachricht auf 64 KiB (siehe `docs/bridge/subsystems/renderer-ipc.md`).
 
 ## Ausführung: Lanes
 Side-Effect-Commands laufen pro Lane strikt seriell, verschiedene Lanes
@@ -145,7 +152,7 @@ Schema: `GraphicsSendSchema`
 - Assets müssen im Bundle enthalten oder bereits registriert sein.
 - Bei Outputs mit Alpha wird `backgroundMode` erzwungen auf `transparent`.
 - Unterstützte Kategorien sind `backgrounds`, `lower-thirds`, `overlays` und `slides`.
-- Default-Layering ist `backgrounds` < `slides` < `overlays` < `lower-thirds`.
+- Die Bridge gibt kein Layering je Kategorie vor: `zIndex` ist ein Pflichtfeld der Payload und wird unverändert übernommen.
 
 ## 3) graphics_update_values
 Schema: `GraphicsUpdateValuesSchema`

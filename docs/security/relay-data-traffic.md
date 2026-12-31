@@ -1,21 +1,32 @@
 # Relay Data Traffic Documentation (WebApp -> Relay -> Bridge)
 
+Status: 2026-12-31 (checked against code, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+
 ## Scope
-This document describes the exact data traffic that flows between the WebApp, the Relay server, and the Bridge. It focuses on message formats, commands, payloads, responses, and where the data is processed.
+This document describes the data traffic that flows between the WebApp, the Relay server, and the Bridge: which data is sent, where it is processed and stored, and how sensitive it is.
+
+The message formats below are a summary. The protocol itself is maintained in `docs/bridge/features/relay-protocol.md` and `docs/integration/flows/relay-flow.md`; when they differ from this file, the code and those two documents win.
 
 ## Sources (code of record)
-WebApp (Next.js, repo: broadify):
-- broadify/app/api/bridges/[bridgeId]/command/route.ts
-- broadify/app/api/bridges/pair/route.ts
-- broadify/lib/bridge-commands.ts
-- broadify/lib/stores/graphics-store.ts
+WebApp (Next.js, repo: broadify-webapp):
+- app/api/bridges/[bridgeId]/command/route.ts
+- app/api/bridges/pair/route.ts
+- lib/bridge-commands.ts
+- lib/bridge-command-timeouts.ts
+- stores/graphics-store.bridge.ts
+- services/server/relay-caller-assertion.ts
 
 Relay server (repo: broadify-relay):
-- broadify-relay/src/index.ts
+- src/index.ts
   - JWKS: `/.well-known/jwks.json`
+- src/command-timeouts.ts
 
-Bridge (repo: broadify-bridge-v2):
+Bridge (repo: broadify-bridge):
 - apps/bridge/src/services/relay-client.ts
+- apps/bridge/src/services/relay-command-allowlist.ts
+- apps/bridge/src/services/relay-command-policy.ts
+- apps/bridge/src/services/relay-command-security.ts
+- apps/bridge/src/services/relay-command-schemas.ts
 - apps/bridge/src/services/command-router.ts
 - apps/bridge/src/services/graphics/graphics-manager.ts
 - apps/bridge/src/services/graphics/graphics-schemas.ts
@@ -23,8 +34,8 @@ Bridge (repo: broadify-bridge-v2):
 - apps/bridge/src/server.ts
 
 ## Components
-- WebApp: Next.js app that sends commands to the Relay via API routes.
-- Relay server: Fastify HTTP endpoint + WebSocket broker for bridge connections.
+- WebApp: Next.js app that sends commands to the Relay via API routes and subscribes to bridge status over a Relay WebSocket.
+- Relay server: Fastify HTTP endpoint + WebSocket broker for bridge connections. Stores pending commands and bridge sessions in Supabase.
 - Bridge: Local service that connects outbound to the Relay and executes commands.
 
 ## Transport flow (end-to-end)
@@ -37,8 +48,9 @@ sequenceDiagram
   participant Router as CommandRouter
 
   WebApp->>Api: POST /api/bridges/[bridgeId]/command
-  Api->>Relay: POST /relay/command { bridgeId, orgId, command, payload }
-  Relay->>Bridge: WS message { type: "command", requestId, command, payload, meta, signature }
+  Api->>Relay: POST /relay/command { bridgeId, orgId, command, payload, callerAuth }
+  Relay->>Bridge: WS message { type: "command", requestId, sequence, command, payload, meta, signature }
+  Bridge-->>Relay: WS message { type: "command_received", requestId }
   Bridge->>Router: handleCommand(command, payload)
   Router-->>Bridge: result { success, data|error }
   Bridge-->>Relay: WS message { type: "command_result", requestId, success, data|error }
@@ -88,6 +100,7 @@ sequenceDiagram
   "callerAuth": {
     "claims": {
       "iss": "broadify-webapp",
+      "sub": "user:<uuid>",
       "actor_user_id": "uuid",
       "org_id": "uuid",
       "role": "owner|admin|member|viewer",
@@ -109,6 +122,9 @@ sequenceDiagram
 {
   "type": "bridge_hello",
   "bridgeId": "string",
+  "protocolVersion": 2,
+  "sessionId": "string",
+  "lastProcessedSequence": 0,
   "version": "string?",
   "bridgeName": "string?",
   "auth": { "bridgeKeyId": "string", "algorithm": "ed25519" }
@@ -146,6 +162,7 @@ sequenceDiagram
 {
   "type": "command",
   "requestId": "uuid",
+  "sequence": 1,
   "command": "string",
   "payload": {},
   "meta": {
@@ -164,37 +181,42 @@ sequenceDiagram
 { "type": "command_result", "requestId": "uuid", "success": true, "data": {} }
 ```
 ```json
-{ "type": "command_result", "requestId": "uuid", "success": false, "error": "string" }
+{ "type": "command_result", "requestId": "uuid", "success": false, "error": "string", "code": "string?" }
 ```
 
-## Command catalog (actual WebApp usage)
-Source: broadify/lib/bridge-commands.ts
+Further Bridge -> Relay messages (types in `apps/bridge/src/services/relay-client.ts`):
+- `command_received`, `command_queued`, `command_started`: delivery and queue progress of a command (request id, sequence, concurrency key; no payload).
+- `operation_accepted`, `operation_result`: long-running commands; `operation_result` carries `data` or `error` and `code`.
+- `bridge_event`: status events (`event`, `data`, `timestamp`) that the Relay forwards to subscribed browsers.
+- `ci_call_start`, `ci_call_end`, `ci_upload_request`, `ci_upload_complete` and the answer `ci_result` (Conversation Intelligence control messages) are defined in the Bridge client. Relay main ed40a09 contains no handler for them.
 
-Core:
-- get_status -> {}
-- list_outputs -> { refresh?: boolean }
-- bridge_pair_validate -> { pairingCode: string } (only used via /api/bridges/pair)
+### Browser <-> Relay (WebSocket, status channel)
+```json
+{ "type": "webapp_subscribe", "bridgeId": "uuid", "accessToken": "supabase access token" }
+```
+```json
+{ "type": "webapp_subscribed", "bridgeId": "uuid", "success": true, "error": "string?" }
+```
+After a successful subscription the browser receives `bridge_event` messages of that bridge. The Supabase access token of the user is sent to the Relay in this message.
 
-Engine:
-- engine_connect -> { type: "atem"|"tricaster"|"vmix", ip: string, port: number }
-- engine_disconnect -> {}
-- engine_get_status -> {}
-- engine_get_macros -> {}
-- engine_run_macro -> { macroId: number }
-- engine_stop_macro -> { macroId: number }
-- engine_vmix_run_action -> { actionType: "script_start"|"script_stop", scriptName: string }
+## Command catalog
+The authoritative list is the Bridge allowlist (`apps/bridge/src/services/relay-command-allowlist.ts`) together with the policy table (`relay-command-policy.ts`). It holds 101 commands:
 
-Graphics:
-- graphics_configure_outputs -> { outputKey, targets, format }
-- graphics_send -> { layerId, category, backgroundMode, layout, canvas?, zIndex, bundle, values, presetId?, durationMs? }
-- graphics_test_pattern -> {}
-- graphics_update_values -> { layerId, values }
-- graphics_update_layout -> { layerId, layout, zIndex? }
-- graphics_remove -> { layerId }
-- graphics_remove_preset -> { presetId }
-- graphics_list -> {}
+| Group | Count |
+| --- | --- |
+| `meeting_*` | 44 |
+| `pgm_*` | 11 |
+| `graphics_*` | 9 |
+| `engine_*` | 8 |
+| `canon_*` | 7 |
+| `streamdeck_*` | 6 |
+| `companion_*` | 5 |
+| `power_*` | 5 |
+| `bridge_pair_validate`, `get_status`, `list_outputs`, `mode_*`, `connection_set_desired`, `connections_*` | 6 |
 
-Note: bridge-commands.ts also contains a legacy `configure_outputs` command helper that does not match the Bridge command list. It appears unused in current UI flows.
+Only the payloads that matter for data protection are described below.
+
+Note: `lib/bridge-commands.ts` in the WebApp still contains a legacy `configure_outputs` helper that is not on the Bridge allowlist.
 
 ## Payload details (high-signal)
 ### graphics_send
@@ -209,7 +231,7 @@ The WebApp builds and sends a full rendering bundle:
 This is full content payload and not just metadata.
 
 ### engine_connect
-The payload includes `ip` and `port` of the target device. This is network-relevant data (can be used for lateral movement if not controlled).
+The payload is `{ type, ip, port }` or, for USB transport (ATEM only), `{ type, transport }`. `type` is one of `atem`, `tricaster`, `vmix`, `rodecaster`. IP and port are network-relevant data (can be used for lateral movement if not controlled).
 
 ### list_outputs
 Returns device and port metadata (names, ids, formats, roles).
@@ -229,60 +251,65 @@ Identifiers:
 - bridgeId (UUID)
 - orgId (server-side only, WebApp)
 - requestId (relay internal)
+- actor_user_id and role (caller assertion, WebApp -> Relay)
 
 Secrets:
-- pairingCode (short-lived, currently transported to Bridge and sent over Relay during validation)
+- pairingCode (short-lived, sent over the Relay to the Bridge during validation)
+- Supabase access token of the user (`webapp_subscribe`, Browser -> Relay)
+- TURN credentials for the WebRTC program stream (issued by the WebApp, short-lived; part of the `pgm_webrtc_offer` payload)
 
 Content payloads:
 - HTML/CSS templates (graphics_send)
 - values (dynamic content; can contain PII)
+- meeting media commands (`meeting_media_*`)
 
 Network data:
 - engine_connect ip/port
+- hosts and URLs of switchable power sockets (`power_socket_save`)
 
 Device data:
 - device ids, display names, port formats and roles
+- Stream Deck key mapping
 
 Operational data:
 - status, engine macros, outputsConfigured, version
+- meeting and camera control data, recording control
+
+Camera pictures, program video and audio do not travel through the Relay; only the signalling does.
+
+## Storage in the Relay
+The Relay does not only transport data:
+- Pending commands are persisted with the complete signed message, including the payload, in the Supabase table `relay_pending_commands` (default backend `supabase`; `broadify-relay/src/index.ts`, `toDurablePendingRecord`). A pg_cron job deletes rows older than one hour every 15 minutes (`broadify-webapp/supabase/migrations/20261027090000_relay_pending_commands_table_cleanup.sql`).
+- Bridge sessions are kept in `relay_bridge_sessions` (which bridge is connected to which machine).
 
 ## Logging behavior (data exposure)
-Phase-0 Aenderungen:
-- WebApp: Voll-Payload-Logging entfernt; optionales Debug-Logging nur als Zusammenfassung
-  (gesteuert ueber NEXT_PUBLIC_BRIDGE_DEBUG=true).
-- Relay: HTTP-Body- und WS-Payload-Limits je 2 MB; Logs ohne Payloads (nur Message-Typ).
-- Bridge: Relay-Payload-Logging entfernt; lokale Endpoints per Token/Loopback geschuetzt.
-
 WebApp:
-- bridge-commands.ts loggt nur Zusammenfassungen (keine Payload-Dumps).
-- list_outputs Debug-Logging ist optional und auf Summaries reduziert.
+- bridge-commands.ts logs summaries only (no payload dumps).
+- Debug logging is optional (`NEXT_PUBLIC_BRIDGE_DEBUG=true`) and reduced to summaries.
 
 Relay:
-- Logs enthalten keine Payloads, nur Message-Typen.
+- Logs contain no payloads, only message types.
 
 Bridge:
-- relay-client logs nur Command-Name + RequestId (keine Payload-Dumps).
-- /logs endpoint ist lokal oder per Token geschuetzt.
+- relay-client logs command name + requestId only (no payload dumps).
+- The /logs endpoint is protected (loopback or token).
 
 ## Validation and sanitization points
-- WebApp API: validates only that command is a string; does not validate payload structure.
-- Relay: verifies WebApp caller assertion (signature + TTL + replay + payload hash), then signs Relay->Bridge commands (Ed25519) and forwards payload as-is.
+- WebApp API: validates only that command is a string; does not validate payload structure. The route maps each command to a permission (`bridges:command`, or `bridges:view_program` for watching the program picture) and rejects callers without it.
+- Relay: verifies WebApp caller assertion (signature + TTL + replay + payload hash), then signs Relay->Bridge commands (Ed25519) and forwards payload as-is. The `role` claim is only type-checked.
 - Relay: enforces org↔bridge binding (Supabase `organization_bridges`).
 - Bridge:
   - Graphics payloads validated by Zod schemas and template sanitization.
-  - Nicht-Graphics Commands werden via Zod in `CommandRouter` validiert
-    (`relay-command-schemas.ts`).
-  - Signature/TTL/Replay validation for relay commands.
-  - Public key source: `BRIDGE_RELAY_SIGNING_PUBLIC_KEY` oder `BRIDGE_RELAY_JWKS_URL`
+  - Most non-graphics commands are validated with Zod (`relay-command-schemas.ts`). Exceptions: `streamdeck_set_page`, `streamdeck_press` and the `power_socket_*` commands read their payload fields by hand in `command-router.ts`.
+  - Signature/scope/TTL/replay validation for relay commands (`relay-command-security.ts`).
+  - Public key source: `BRIDGE_RELAY_SIGNING_PUBLIC_KEY` (key id `BRIDGE_RELAY_SIGNING_KID`) or `BRIDGE_RELAY_JWKS_URL`; fallbacks `RELAY_SIGNING_PUBLIC_KEY`, `RELAY_SIGNING_KID`, `RELAY_JWKS_URL`.
 
 ## Security observations relevant to data traffic
-- Relay transportiert weiterhin volle Payloads und Responses (Content bleibt sensitiv).
-- Pairing ist ein separater Command und gate-keine anderen Commands.
-- Relay hat signierte Command-Envelope + Org-Bridge-Mapping; starke Client-Authentisierung am HTTP-Command-Einstieg (`POST /relay/command`) ist nun als Caller-Assertion integriert (Rollout ueber Env-Key-Provisionierung).
-- Relay verifiziert bei enrolled Bridges `bridge_hello` via Challenge-Response (Bridge Keypair / Enrollment Public Key).
-- Fuer ungepairte Bridges gibt es einen `pairing-only` Bootstrap-Modus (nur `bridge_pair_validate`), damit Erst-Pairing auch bei aktiviertem `RELAY_REQUIRE_BRIDGE_HELLO_AUTH=true` moeglich bleibt.
-- Payload-Logging wurde reduziert, dennoch bleibt Content-Exposure im Transportpfad bestehen.
-
+- The Relay transports full payloads and responses and stores pending commands including payload (see "Storage in the Relay"). Content stays sensitive.
+- Pairing is a separate command and does not gate other commands.
+- The caller assertion on `POST /relay/command` is required by default in production (`NODE_ENV=production` and `RELAY_REQUIRE_CALLER_ASSERTION` not `false`).
+- The Relay verifies `bridge_hello` via challenge-response for enrolled bridges (bridge keypair / enrollment public key). Enforcing it for all bridges needs `RELAY_REQUIRE_BRIDGE_HELLO_AUTH=true`; the default is off.
+- Unpaired bridges can connect in a `pairing-only` bootstrap mode (only `bridge_pair_validate`), so first pairing still works with `RELAY_REQUIRE_BRIDGE_HELLO_AUTH=true`.
 
 ## Payload limits and timeouts
 - Bridge HTTP bodyLimit: 2 MB
@@ -290,5 +317,5 @@ Bridge:
 - Bridge Relay inbound WS message drop: 2 MB
 - Relay HTTP bodyLimit: 2 MB
 - Relay WS maxPayload: 2 MB
-- Bridge request timeout: 15s
-- WebApp error message on size exceed: "Payload zu groß. Maximal 2 MB."
+- Relay: 5 s for the Bridge to acknowledge a command (`command_received`), 12 s relay budget for fast commands (`broadify-relay/src/command-timeouts.ts`)
+- WebApp: at least 20 s per API call; relay budget 22 s for fast commands, 43 s for `engine_connect`, 35 s for graphics commands (`broadify-webapp/lib/bridge-command-timeouts.ts`)
