@@ -40,6 +40,9 @@ export const RendererConfigureSchema = z
      * writes is invisible to readers of the new region.
      */
     framebusReattach: z.boolean().optional().default(false),
+    // Whether layers are on air and the bridge draws them again after a renderer
+    // start. Without them, a picture already in the region is stale.
+    layersActive: z.boolean().optional().default(false),
   })
   .strict();
 

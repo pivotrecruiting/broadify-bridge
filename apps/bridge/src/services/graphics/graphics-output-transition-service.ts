@@ -55,7 +55,9 @@ export class GraphicsOutputTransitionError extends Error {
     public readonly stage: OutputTransitionStageT,
     message: string,
     /** Typed code of the underlying GraphicsError, when there was one. */
-    public readonly code: GraphicsErrorCodeT | null = null
+    public readonly code: GraphicsErrorCodeT | null = null,
+    /** The output that ran before the transition runs again. */
+    public readonly previousOutputRestored: boolean = false
   ) {
     super(message);
     this.name = "GraphicsOutputTransitionError";
@@ -175,7 +177,11 @@ export class GraphicsOutputTransitionService {
       throw new GraphicsOutputTransitionError(
         stage,
         `${message}${rollbackSuffix}`,
-        error instanceof GraphicsError ? error.code : null
+        error instanceof GraphicsError ? error.code : null,
+        // A recovery does not start the previous adapter again, see rollback().
+        rollbackResult.ok &&
+          options.recovery !== true &&
+          previous.outputConfig !== null
       );
     }
   }

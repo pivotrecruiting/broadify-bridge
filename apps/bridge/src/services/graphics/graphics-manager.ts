@@ -328,8 +328,18 @@ export class GraphicsManager {
           );
         },
         buildRendererConfig: (config) => this.buildRendererConfig(config),
-        publishGraphicsError: (code, message) =>
-          this.reportGraphicsError(code, message),
+        reportOutputFailure: (code, message) => {
+          this.outputStatus = "error";
+          this.reportGraphicsError(code, message);
+        },
+        reportRendererError: (message) => {
+          // One rejected layer or a caught exception leaves the picture on the
+          // output. Only a renderer that is given up takes the output with it.
+          if (this.renderer.getLifecycleState?.() === "degraded") {
+            this.outputStatus = "error";
+          }
+          this.reportGraphicsError("renderer_error", message);
+        },
       });
     this.outputSupervisor =
       this.deps.outputSupervisor ?? this.createOutputSupervisor();
@@ -1252,6 +1262,16 @@ export class GraphicsManager {
         this.noteQuietOutputFailure(code, message);
         throw new GraphicsError(code, message);
       }
+      const restored =
+        error instanceof GraphicsOutputTransitionError &&
+        error.previousOutputRestored;
+      this.outputStatus = restored ? "ready" : "error";
+      if (restored && isRealOutput(this.outputConfig)) {
+        // The configure took the running output from the supervisor; it is
+        // kept up again from now on.
+        this.outputSupervisor.adopt?.(this.outputConfig);
+      }
+      this.notifyOutputConnectionChange();
       this.failGraphics(code, message);
     }
   }
@@ -1353,6 +1373,7 @@ export class GraphicsManager {
         messageParts.push(`stderr=${event.lastStderr.join(" | ")}`);
       }
       const message = messageParts.join(" ");
+      this.outputStatus = "error";
       this.reportGraphicsError("output_helper_error", message);
       this.outputSupervisor.start({
         reason: "helper_exit",
@@ -1400,8 +1421,12 @@ export class GraphicsManager {
     throw new GraphicsError(code, message);
   }
 
+  /**
+   * Announce an error. It says nothing about the output: whoever knows that
+   * the output changed sets `outputStatus` first. The web app locks the
+   * graphics buttons while the status is not `ready`.
+   */
   private reportGraphicsError(code: string, message: string): void {
-    this.outputStatus = "error";
     this.lastOutputError = {
       code,
       message,

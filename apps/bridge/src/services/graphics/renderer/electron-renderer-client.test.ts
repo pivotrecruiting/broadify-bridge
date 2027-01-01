@@ -115,6 +115,7 @@ type RendererConfigureCommandT = {
   framebusSlotCount: number;
   framebusSize: number;
   framebusReattach?: boolean;
+  layersActive?: boolean;
 };
 
 function attachMockSocketErrorHandler(socket: net.Socket): void {
@@ -911,6 +912,175 @@ describe("ElectronRendererClient", () => {
         (secondChild as { signalCode: NodeJS.Signals | null }).signalCode = null;
       }
       await c.shutdown();
+    });
+
+    describe("layers across a renderer that ended", () => {
+      const config = {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        pixelFormat: 1,
+        framebusName: "/test-shm",
+        framebusSlotCount: 2,
+        framebusSize: 16588928,
+        backgroundMode: "transparent" as const,
+      };
+      const layer = (layerId: string) => ({
+        layerId,
+        html: "<div></div>",
+        css: "",
+        values: { title: "first" },
+        layout: { x: 0, y: 0, scale: 1 },
+        backgroundMode: "transparent" as const,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        zIndex: 1,
+      });
+
+      /** Every command the renderer got, over all its processes; it acks each configure. */
+      const recordCommands = () => {
+        const commands: Array<Record<string, unknown>> = [];
+        const attached = new Set<net.Socket>();
+        const timer = setInterval(() => {
+          const socket = clientSocket;
+          if (!socket || attached.has(socket)) {
+            return;
+          }
+          attached.add(socket);
+          let buffer = Buffer.alloc(0);
+          socket.on("data", (chunk) => {
+            buffer = Buffer.concat([buffer, chunk]);
+            for (;;) {
+              const decoded = decodeNextIpcPacket(buffer) as DecodedIpcPacketT & {
+                remaining?: Buffer;
+              };
+              if (decoded.kind !== "packet") {
+                return;
+              }
+              buffer = Buffer.from(decoded.remaining ?? Buffer.alloc(0));
+              const command = decoded.header as Record<string, unknown>;
+              commands.push(command);
+              if (command.type === "renderer_configure") {
+                sendRendererReadyAck(command as unknown as RendererConfigureCommandT);
+              }
+            }
+          });
+        }, 1);
+        return { commands, stop: () => clearInterval(timer) };
+      };
+
+      const waitFor = async (condition: () => boolean): Promise<void> => {
+        const deadline = Date.now() + 2000;
+        while (!condition() && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(condition()).toBe(true);
+      };
+
+      const types = (commands: Array<Record<string, unknown>>) =>
+        commands.map((command) => command.type);
+
+      const endClient = async (c: ElectronRendererClient, stop: () => void) => {
+        stop();
+        clientSocket?.destroy();
+        clientSocket = null;
+        const child = mockSpawn.mock.results[mockSpawn.mock.results.length - 1]?.value;
+        (child as { exitCode: number | null }).exitCode = 0;
+        await c.shutdown();
+      };
+
+      it("tells the renderer that no layer is on air, and after a crash that one is", async () => {
+        const c = await initializeClientWithHandshake();
+        const { commands, stop } = recordCommands();
+        await c.configureSession(config);
+        expect(commands[0]).toMatchObject({ type: "renderer_configure", layersActive: false });
+        await c.renderLayer(layer("layer-1"));
+        await waitFor(() => commands.length === 2);
+
+        commands.length = 0;
+        mockSpawn.mock.results[0]?.value.emit("exit", 1, "SIGABRT");
+        await waitFor(() => types(commands).includes("create_layer"));
+
+        expect(commands[0]).toMatchObject({ type: "renderer_configure", layersActive: true });
+        expect(types(commands).filter((type) => type === "create_layer")).toHaveLength(1);
+        await endClient(c, stop);
+      });
+
+      it("draws the remaining layers again when the next call is a removal", async () => {
+        const c = await initializeClientWithHandshake();
+        const { commands, stop } = recordCommands();
+        const assets = { logo: { filePath: "/assets/logo.png", mime: "image/png" } };
+        await c.setAssets(assets);
+        await c.configureSession(config);
+        await c.renderLayer(layer("layer-1"));
+        await c.renderLayer(layer("layer-2"));
+        await waitFor(() => commands.length === 4);
+
+        // Ended from outside: no recovery, the next call starts a new renderer.
+        commands.length = 0;
+        mockSpawn.mock.results[0]?.value.emit("exit", null, "SIGKILL");
+        await c.removeLayer("layer-1");
+        await waitFor(() => types(commands).includes("remove_layer"));
+
+        expect(types(commands)).toEqual([
+          "set_assets",
+          "renderer_configure",
+          "create_layer",
+          "remove_layer",
+        ]);
+        expect(commands[0]).toMatchObject({ assets });
+        expect(commands[1]).toMatchObject({ layersActive: true });
+        expect(commands[2]).toMatchObject({ layerId: "layer-2" });
+        await endClient(c, stop);
+      });
+
+      it("asks for the idle picture when the removed layer was the last one", async () => {
+        const c = await initializeClientWithHandshake();
+        const { commands, stop } = recordCommands();
+        await c.configureSession(config);
+        await c.renderLayer(layer("layer-1"));
+        await waitFor(() => commands.length === 2);
+
+        commands.length = 0;
+        mockSpawn.mock.results[0]?.value.emit("exit", null, "SIGKILL");
+        await c.removeLayer("layer-1");
+        await waitFor(() => types(commands).includes("remove_layer"));
+
+        expect(types(commands)).toEqual(["renderer_configure", "remove_layer"]);
+        expect(commands[0]).toMatchObject({ layersActive: false });
+        await endClient(c, stop);
+      });
+
+      it("sends one configure for calls at the same time, and the newest values last", async () => {
+        const c = await initializeClientWithHandshake();
+        const { commands, stop } = recordCommands();
+        await c.configureSession(config);
+        await c.renderLayer(layer("layer-1"));
+        await waitFor(() => commands.length === 2);
+
+        commands.length = 0;
+        mockSpawn.mock.results[0]?.value.emit("exit", null, "SIGKILL");
+        await c.updateValues("layer-1", { title: "second" });
+        c.invalidateFrameBusAttachment();
+        await Promise.all([
+          c.configureSession(config),
+          c.updateValues("layer-1", { title: "third" }),
+        ]);
+        await waitFor(
+          () => types(commands).filter((type) => type === "update_values").length === 2,
+        );
+
+        expect(types(commands)).toEqual([
+          "renderer_configure",
+          "create_layer",
+          "update_values",
+          "renderer_configure",
+          "update_values",
+        ]);
+        expect(commands[4]).toMatchObject({ values: { title: "third" } });
+        await endClient(c, stop);
+      });
     });
 
     it("does not recover after a clean renderer exit", async () => {

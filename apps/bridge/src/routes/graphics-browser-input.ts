@@ -103,7 +103,9 @@ export async function registerGraphicsBrowserInputRoute(
   fastify.get("/graphics/browser-input/ws", { websocket: true } as any, (connection, request) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const client = connection.socket as any;
-    const authFailure = deps.getAuthFailure(request);
+    // The page above opens this socket, and a browser names the page's origin
+    // in every WebSocket handshake: the bridge's own address.
+    const authFailure = deps.getAuthFailure(request, { allowOwnOrigin: true });
 
     if (authFailure) {
       client.close(1008, "Forbidden");

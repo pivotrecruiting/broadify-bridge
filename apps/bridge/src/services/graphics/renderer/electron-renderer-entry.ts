@@ -128,6 +128,8 @@ let rendererConfig: {
   backgroundMode: string;
   clearColor?: { r: number; g: number; b: number; a: number };
 } | null = null;
+/** The bridge has layers on air, see `layersActive` of renderer_configure. */
+let rendererLayersActive = false;
 let rendererBackgroundMode = "transparent";
 let rendererClearColor: { r: number; g: number; b: number; a: number } | null =
   null;
@@ -725,6 +727,7 @@ function ensureFrameBusWriter(
     const seedDecision = shouldSeedFreshWriter({
       carriedFrame: carriedFrame !== null,
       existingSeq,
+      layersActive: rendererLayersActive || singleLayerSnapshots.size > 0,
     });
     if (seedDecision !== "existing_region") {
       // Seed the fresh region. Hard zeros are only safe on an output that reads
@@ -812,6 +815,7 @@ function applyRendererConfig(message: unknown): void {
     backgroundMode: config.backgroundMode,
     clearColor: config.clearColor,
   };
+  rendererLayersActive = config.layersActive === true;
   rendererBackgroundMode = config.backgroundMode;
   rendererClearColor = config.clearColor ?? null;
 
@@ -2041,9 +2045,14 @@ async function handleMessage(message: unknown): Promise<void> {
 
   if (msg.type === "shutdown") {
     clearFrameBusReadyRetry();
-    stopFrameBusHeartbeat();
     singleLayerSnapshots.clear();
     await destroySingleWindow();
+    if (frameBusWriter) {
+      // The region outlives this process: leave the idle picture behind, not
+      // the last graphic.
+      writeIdleFrame("shutdown");
+    }
+    stopFrameBusHeartbeat();
     if (frameBusWriter) {
       frameBusWriter.close();
       frameBusWriter = null;

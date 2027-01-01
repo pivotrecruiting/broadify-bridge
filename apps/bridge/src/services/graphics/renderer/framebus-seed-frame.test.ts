@@ -42,19 +42,25 @@ describe("selectFrameBusSeedFrame", () => {
 describe("shouldSeedFreshWriter", () => {
   it("keeps a retained frame when one was carried across writer recreation", () => {
     expect(
-      shouldSeedFreshWriter({ carriedFrame: true, existingSeq: 0n })
+      shouldSeedFreshWriter({ carriedFrame: true, existingSeq: 0n, layersActive: false })
     ).toBe("retained_frame");
   });
 
-  it("skips seeding when an attached existing region already carries frames", () => {
+  it("keeps the picture of an existing region while layers are on air", () => {
     expect(
-      shouldSeedFreshWriter({ carriedFrame: false, existingSeq: 5n })
+      shouldSeedFreshWriter({ carriedFrame: false, existingSeq: 5n, layersActive: true })
     ).toBe("existing_region");
+  });
+
+  it("replaces the picture of an existing region when no layer is on air", () => {
+    expect(
+      shouldSeedFreshWriter({ carriedFrame: false, existingSeq: 5n, layersActive: false })
+    ).toBe("idle_color");
   });
 
   it("seeds the idle colour for a new region with no retained frame", () => {
     expect(
-      shouldSeedFreshWriter({ carriedFrame: false, existingSeq: 0n })
+      shouldSeedFreshWriter({ carriedFrame: false, existingSeq: 0n, layersActive: true })
     ).toBe("idle_color");
   });
 });

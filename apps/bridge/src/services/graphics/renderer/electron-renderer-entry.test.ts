@@ -210,6 +210,7 @@ describe("electron-renderer-entry", () => {
 
   async function bootRendererWithPackets(
     packets: Array<Record<string, unknown>>,
+    config: Record<string, unknown> = validFrameBusConfig,
   ): Promise<void> {
     process.env.BRIDGE_GRAPHICS_IPC_PORT = "9999";
     process.env.BRIDGE_FRAMEBUS_NAME = "/test-shm";
@@ -228,7 +229,7 @@ describe("electron-renderer-entry", () => {
         return mockSocket;
       }
     );
-    mockSafeParse.mockReturnValue({ success: true, data: validFrameBusConfig });
+    mockSafeParse.mockReturnValue({ success: true, data: config });
     for (const packet of packets) {
       mockDecodeNextIpcPacket.mockReturnValueOnce({
         kind: "packet" as const,
@@ -1779,34 +1780,82 @@ describe("electron-renderer-entry", () => {
     );
   });
 
-  it("skips the idle seed when the reused region already carries frames", async () => {
-    const writeFrame = jest.fn();
-    mockLoadFrameBusModule.mockReturnValue({
-      createWriter: jest.fn().mockReturnValue({
-        name: "/test-shm",
-        size: 16588928,
-        header: {
-          width: 1920,
-          height: 1080,
-          fps: 30,
-          slotCount: 2,
-          pixelFormat: 1,
-          seq: 5n,
-        },
-        writeFrame,
-        close: jest.fn(),
-      }),
+  describe("a reused region that already carries frames", () => {
+    const attachToUsedRegion = () => {
+      const calls: string[] = [];
+      const writeFrame = jest.fn((_buffer: Buffer, _timestampNs: bigint) => {
+        calls.push("write");
+      });
+      const close = jest.fn(() => {
+        calls.push("close");
+      });
+      mockLoadFrameBusModule.mockReturnValue({
+        createWriter: jest.fn().mockReturnValue({
+          name: "/test-shm",
+          size: 16588928,
+          header: {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            slotCount: 2,
+            pixelFormat: 1,
+            seq: 5n,
+          },
+          writeFrame,
+          close,
+        }),
+      });
+      return { calls, writeFrame, close };
+    };
+
+    it("gets the idle picture when no layer is on air", async () => {
+      const { writeFrame } = attachToUsedRegion();
+
+      await bootRendererWithPackets(
+        [{ type: "renderer_configure", ...validFrameBusConfig }],
+        { ...validFrameBusConfig, backgroundMode: "green" },
+      );
+
+      expect(writeFrame).toHaveBeenCalledTimes(1);
+      const frame = writeFrame.mock.calls[0][0];
+      expect(frame).toHaveLength(1920 * 1080 * 4);
+      expect([...frame.subarray(0, 4)]).toEqual([0, 255, 0, 255]);
+      expect(mockPinoInfo).toHaveBeenCalledWith(
+        expect.objectContaining({ seededFrom: "idle_color" }),
+        "[GraphicsRenderer] FrameBus writer initialized"
+      );
     });
 
-    await bootRendererWithPackets([
-      { type: "renderer_configure", ...validFrameBusConfig },
-    ]);
+    it("keeps its picture while layers are on air", async () => {
+      const { writeFrame } = attachToUsedRegion();
 
-    expect(writeFrame).not.toHaveBeenCalled();
-    expect(mockPinoInfo).toHaveBeenCalledWith(
-      expect.objectContaining({ seededFrom: "existing_region" }),
-      "[GraphicsRenderer] FrameBus writer initialized"
-    );
+      await bootRendererWithPackets(
+        [{ type: "renderer_configure", ...validFrameBusConfig }],
+        { ...validFrameBusConfig, layersActive: true },
+      );
+
+      expect(writeFrame).not.toHaveBeenCalled();
+      expect(mockPinoInfo).toHaveBeenCalledWith(
+        expect.objectContaining({ seededFrom: "existing_region" }),
+        "[GraphicsRenderer] FrameBus writer initialized"
+      );
+    });
+
+    it("is left with the idle picture on shutdown", async () => {
+      const { calls, writeFrame } = attachToUsedRegion();
+
+      await bootRendererWithPackets(
+        [
+          { type: "renderer_configure", ...validFrameBusConfig },
+          { type: "shutdown" },
+        ],
+        { ...validFrameBusConfig, backgroundMode: "green", layersActive: true },
+      );
+
+      expect(calls).toEqual(["write", "close"]);
+      expect([...writeFrame.mock.calls[0][0].subarray(0, 4)]).toEqual([0, 255, 0, 255]);
+      expect(mockApp.quit).toHaveBeenCalled();
+    });
   });
 
   it("still force-recreates an incompatible region (self-heal)", async () => {

@@ -34,6 +34,16 @@ describe("RendererConfigureSchema", () => {
     expect(result.backgroundMode).toBe("black");
   });
 
+  it("takes layersActive as a boolean and defaults to no layers", () => {
+    expect(RendererConfigureSchema.parse(validPayload).layersActive).toBe(false);
+    expect(
+      RendererConfigureSchema.parse({ ...validPayload, layersActive: true }).layersActive
+    ).toBe(true);
+    expect(() =>
+      RendererConfigureSchema.parse({ ...validPayload, layersActive: "yes" })
+    ).toThrow();
+  });
+
   it("accepts valid clearColor", () => {
     const result = RendererConfigureSchema.parse({
       ...validPayload,

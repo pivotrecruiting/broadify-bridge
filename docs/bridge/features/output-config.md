@@ -141,6 +141,9 @@ sequenceDiagram
   war: UltraStudio bei laufender Bridge abgezogen, zwei Sekunden später war die Config von der Platte gelöscht, und
   nach einem Bridge-Neustart gab es keinen Ausgang mehr wiederherzustellen. Für eine Config, die der Anwender anwendet
   (`graphics_configure_outputs`), bleibt das Rollback mit dem Löschen bei gescheitertem Rollback, wie es war.
+- **Ein gescheiterter Wechsel lässt den laufenden Ausgang bereit.** Wird die neue Config schon bei der Prüfung
+  abgelehnt oder gelingt das Rollback, bleibt `outputStatus` `ready` mit der bisherigen `outputConfig`; der Grund steht
+  in `lastOutputError` und kommt als `graphics_error`. Erst wenn auch das Rollback scheitert, wird der Status `error`.
 - Das Warten auf den Device-Change hängt an der Geräteüberwachung. Die
   DeckLink-Überwachung (`watchDecklinkDevices`) startet ihren Helper nach einem
   Exit mit Backoff neu (1 s → 30 s). Acht Exits in Folge ohne stabilen Lauf

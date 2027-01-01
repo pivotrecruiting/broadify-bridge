@@ -2,7 +2,11 @@ import { createHash, timingSafeEqual } from "node:crypto";
 
 import type { FastifyReply, FastifyRequest } from "fastify";
 
-import { isAllowedHostHeader, isAllowedOrigin } from "./origin-allowlist.js";
+import {
+  isAllowedHostHeader,
+  isAllowedOrigin,
+  isBridgeOwnOrigin,
+} from "./origin-allowlist.js";
 
 type AuthFailure = {
   status: number;
@@ -42,14 +46,25 @@ const getHeaderToken = (request: FastifyRequest): string | null => {
   return trimmed;
 };
 
-export const getAuthFailure = (request: FastifyRequest): AuthFailure | null => {
+type AuthOptionsT = {
+  /** Also accept pages the bridge serves itself; only for routes such a page needs. */
+  allowOwnOrigin?: boolean;
+};
+
+export const getAuthFailure = (
+  request: FastifyRequest,
+  options: AuthOptionsT = {},
+): AuthFailure | null => {
   // A cross-origin browser request always carries an Origin header; anything
   // not on the allowlist is rejected regardless of source IP. Loopback alone
   // is no authorization - any web page open in a local browser reaches the
   // bridge from 127.0.0.1.
   const rawOrigin = request.headers.origin;
   const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
-  if (!isAllowedOrigin(origin)) {
+  const isOwnOrigin =
+    options.allowOwnOrigin === true &&
+    isBridgeOwnOrigin(origin, request.headers.host);
+  if (!isOwnOrigin && !isAllowedOrigin(origin)) {
     return { status: 403, message: "Origin not allowed" };
   }
 

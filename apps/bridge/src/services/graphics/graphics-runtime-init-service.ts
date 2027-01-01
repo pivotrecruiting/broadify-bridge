@@ -27,7 +27,10 @@ type GraphicsRuntimeInitServiceDepsT = {
   selectOutputAdapter: (config: GraphicsOutputConfigT) => Promise<GraphicsOutputAdapter>;
   applyFrameBusConfig: (config: GraphicsOutputConfigT) => void;
   buildRendererConfig: (config: GraphicsOutputConfigT) => GraphicsRendererConfigT;
-  publishGraphicsError: (code: string, message: string) => void;
+  /** The saved output did not come up. */
+  reportOutputFailure: (code: string, message: string) => void;
+  /** The renderer reported an error; the output may well keep running. */
+  reportRendererError: (message: string) => void;
 };
 
 export type GraphicsRuntimeInitResultT = {
@@ -112,7 +115,7 @@ export class GraphicsRuntimeInitService {
     }
 
     renderer.onError((error) => {
-      this.deps.publishGraphicsError("renderer_error", error.message);
+      this.deps.reportRendererError(error.message);
     });
     await renderer.setAssets(assetRegistry.getAssetMap());
   }
@@ -145,7 +148,7 @@ export class GraphicsRuntimeInitService {
           : stage === "renderer"
             ? "renderer_error"
             : "output_helper_error";
-      this.deps.publishGraphicsError(errorCode, errorMessage);
+      this.deps.reportOutputFailure(errorCode, errorMessage);
       getBridgeContext().logger.error(
         `[Graphics] Failed to apply persisted output config, falling back to stub: ${errorMessage}`
       );

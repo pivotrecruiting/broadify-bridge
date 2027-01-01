@@ -1,6 +1,8 @@
 import { EventEmitter } from "events";
+import type { AddressInfo } from "node:net";
 import Fastify from "fastify";
 import websocket from "@fastify/websocket";
+import { WebSocket } from "ws";
 import { registerGraphicsBrowserInputRoute } from "./graphics-browser-input.js";
 
 class FakeSocket extends EventEmitter {
@@ -242,5 +244,63 @@ describe("registerGraphicsBrowserInputRoute integration", () => {
 
     expect(socket.close).toHaveBeenCalledWith(1008, "Forbidden");
     expect(registerBrowserClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("browser-input websocket with the real guard", () => {
+  const startApp = async () => {
+    const app = Fastify();
+    await app.register(websocket);
+    await app.register(registerGraphicsBrowserInputRoute);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    return { app, port: (app.server.address() as AddressInfo).port };
+  };
+
+  /** The first message, or the close code when the bridge refuses. */
+  const openSocket = (port: number, headers: Record<string, string>) =>
+    new Promise<string | number>((resolve, reject) => {
+      const socket = new WebSocket(
+        `ws://127.0.0.1:${port}/graphics/browser-input/ws`,
+        { headers },
+      );
+      socket.on("message", (data) => {
+        resolve(JSON.parse(String(data)).type);
+        socket.close();
+      });
+      socket.on("close", (code) => resolve(code));
+      socket.on("error", reject);
+    });
+
+  it("accepts the page the bridge serves and refuses every other origin", async () => {
+    const { app, port } = await startApp();
+    const snapshot = "browser_input.snapshot";
+    try {
+      // What a browser sends for the page under each of its two addresses.
+      expect(
+        await openSocket(port, { Origin: `http://127.0.0.1:${port}` }),
+      ).toBe(snapshot);
+      expect(
+        await openSocket(port, {
+          Origin: `http://localhost:${port}`,
+          Host: `localhost:${port}`,
+        }),
+      ).toBe(snapshot);
+
+      expect(await openSocket(port, { Origin: "http://example.com" })).toBe(
+        1008,
+      );
+      // Another local server, and a foreign name that resolves to this machine.
+      expect(
+        await openSocket(port, { Origin: `http://127.0.0.1:${port + 1}` }),
+      ).toBe(1008);
+      expect(
+        await openSocket(port, {
+          Origin: `http://example.com:${port}`,
+          Host: `example.com:${port}`,
+        }),
+      ).toBe(1008);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -97,7 +97,8 @@ Die gepackte Desktop-Binary importiert im Aux Mode die per `--renderer-entry` an
 Jede Ablehnung loggt nur den Grund (`[GraphicsRenderer] Rejected renderer entry (<reason>)`), nie den untrusted Pfad, und beendet den Prozess mit `app.exit(1)`. Legitimer Spawner ist ausschliesslich `electron-renderer-client.ts` (Graphics-Renderer); er uebergibt Entries aus `<bridge-cwd>/dist/...`, also `<resources>/bridge/dist/...` im Paket bzw. `apps/bridge/dist/...` im Dev-Repo (= unter `app.getAppPath()`).
 
 Im Dev-Modus (Electron-Binary aus `node_modules`) greift die Policy nicht: Electrons Default-App laedt den ersten Nicht-Options-Parameter (`<path>`) direkt als App, `main.ts` wird dort nicht ausgefuehrt.
-- Session-Setup: `renderer_configure` enthält `framebusName`, `framebusSlotCount`, `framebusSize`, `pixelFormat`
+- Session-Setup: `renderer_configure` enthält `framebusName`, `framebusSlotCount`, `framebusSize`, `pixelFormat`, `layersActive`
+- Läuft für dieselbe Session-Konfiguration schon ein `renderer_configure`, warten weitere Befehle auf dessen `ready`, statt ein zweites zu senden.
 - FrameBus-Namen im `ready`-ACK werden für den Vergleich kanonisiert: POSIX kann ein führendes `/`, Windows den Object-Namespace `Local\` oder `Global\` ergänzen. Alle übrigen Config-Metadaten und der kanonische Segmentname müssen weiterhin exakt zur ausstehenden Konfiguration passen.
 
 ## Relevante Dateien

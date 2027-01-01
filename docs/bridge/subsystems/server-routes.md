@@ -90,6 +90,7 @@ flowchart LR
 - Der Browser-Input-Pfad ist fuer `v1` same-machine-first modelliert: die Bridge liefert in Status-Metadaten bewusst Loopback-URLs (`127.0.0.1`) aus, auch wenn die HTTP-Bindung im LAN weiter gefasst ist.
 - Die Browser-Input-Routen liefern den Zustand der geteilten `browserInputRuntime` aus. Nur der Studio-`graphicsManager` schreibt in sie; die Meeting-Planes haben eigene, private Runtimes und veraendern die Seite nicht.
 - Remote-Zugriff auf Browser-Input-Routen ist nur ueber den bestehenden local-or-token Guard erlaubt; unautorisierte WebSocket-Clients werden sofort mit Policy-Violation geschlossen.
+- `GET /graphics/browser-input/ws` nimmt neben der Allowlist den eigenen Origin der Bridge an (`isBridgeOwnOrigin`): Die Seite kommt von der Bridge selbst, und ein Browser sendet beim WebSocket immer einen `Origin`-Header. Alle anderen Routen bleiben bei der Allowlist.
 
 ## Start und Wiederherstellung
 `startServer()` (`apps/bridge/src/server.ts`) stellt nach `listen()` wieder her, was die Bridge zuletzt gehalten hat (ADR-0014), ohne Web-App und vor dem Relay-Connect:

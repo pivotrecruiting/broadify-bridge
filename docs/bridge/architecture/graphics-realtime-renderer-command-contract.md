@@ -26,6 +26,7 @@ Definiert die Control-Plane Nachrichten zwischen Bridge und Renderer für das Si
   - `backgroundMode`
   - `clearColor` (optional, `{ r, g, b, a }`, r/g/b 0-255, a 0-1)
   - `framebusReattach` (optional): der Renderer verwirft seinen FrameBus-Writer und hängt sich per Name neu an, auch bei unverändertem Namen und Format. Nötig, nachdem die Bridge die Region neu angelegt hat.
+  - `layersActive` (optional, Standard `false`): ob Layer on air sind, die der Client nach dem `ready` erneut sendet. Ohne Layer ersetzt der Renderer ein Bild, das die Region noch trägt, durch das Idle-Frame.
 
 ## Asset-Handling
 ### `set_assets`

@@ -27,6 +27,18 @@ describe("getAuthFailure", () => {
     expect(failure).toBeNull();
   });
 
+  it("accepts the bridge's own origin only where a route asks for it", () => {
+    const request = makeRequest("127.0.0.1", {
+      origin: "http://127.0.0.1:8787",
+      host: "127.0.0.1:8787",
+    });
+    expect(getAuthFailure(request, { allowOwnOrigin: true })).toBeNull();
+    expect(getAuthFailure(request)).toEqual({
+      status: 403,
+      message: "Origin not allowed",
+    });
+  });
+
   it("rejects non-local requests when token is missing", () => {
     delete process.env.BRIDGE_API_TOKEN;
     const failure = getAuthFailure(makeRequest("192.168.1.20"));

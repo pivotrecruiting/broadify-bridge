@@ -82,7 +82,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn(),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -130,7 +131,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn(),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -185,7 +187,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter,
       applyFrameBusConfig,
       buildRendererConfig,
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -250,7 +253,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn(),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn(),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -295,7 +299,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn().mockResolvedValue({ configure: jest.fn(), stop: jest.fn(), sendFrame: jest.fn() }),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -348,7 +353,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn(),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -382,7 +388,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn(),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -426,7 +433,8 @@ describe("GraphicsRuntimeInitService", () => {
       selectOutputAdapter: jest.fn(),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError: jest.fn(),
+      reportOutputFailure: jest.fn(),
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -448,7 +456,7 @@ describe("GraphicsRuntimeInitService", () => {
       colorspace: "auto",
     };
     mockGetConfig.mockReturnValue(persistedConfig);
-    const publishGraphicsError = jest.fn();
+    const reportOutputFailure = jest.fn();
     const stubAdapter = { configure: jest.fn(), stop: jest.fn(), sendFrame: jest.fn() };
     const renderer = {
       initialize: jest.fn().mockResolvedValue(undefined),
@@ -478,7 +486,8 @@ describe("GraphicsRuntimeInitService", () => {
         ),
       applyFrameBusConfig: jest.fn(),
       buildRendererConfig: jest.fn().mockReturnValue({}),
-      publishGraphicsError,
+      reportOutputFailure,
+      reportRendererError: jest.fn(),
     });
 
     await service.initialize();
@@ -486,7 +495,7 @@ describe("GraphicsRuntimeInitService", () => {
       persistedApplyFailed: true,
       persistedConfig,
     });
-    expect(publishGraphicsError).toHaveBeenCalledWith(
+    expect(reportOutputFailure).toHaveBeenCalledWith(
       "output_device_not_found",
       "Display output display-7 is not connected"
     );

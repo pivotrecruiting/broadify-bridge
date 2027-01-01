@@ -470,6 +470,7 @@ describe("GraphicsManager", () => {
 
     await manager.initialize();
     await manager.configureOutputs(createValidConfig());
+    expect(manager.getStatus().outputStatus).toBe("ready");
     lifecycleHandler?.({
       type: "exited",
       code: 1,
@@ -477,6 +478,7 @@ describe("GraphicsManager", () => {
       requested: false,
       lastStderr: ["DeckLink device not found"],
     });
+    expect(manager.getStatus().outputStatus).toBe("error");
 
     expect(publishGraphicsError).toHaveBeenCalledWith(
       "output_helper_error",
@@ -488,6 +490,145 @@ describe("GraphicsManager", () => {
       error: expect.objectContaining({
         message: expect.stringContaining("DeckLink device not found"),
       }),
+    });
+  });
+
+  describe("an error while the output runs", () => {
+    /** A manager whose output on a device is up. */
+    const createRunningOutput = async () => {
+      let rendererFails: ((error: Error) => void) | null = null;
+      let lifecycleState = "ready";
+      const renderer = {
+        ...createRenderer(),
+        onError: jest.fn((callback: (error: Error) => void) => {
+          rendererFails = callback;
+        }),
+        getLifecycleState: () => lifecycleState,
+      } as unknown as GraphicsRenderer & { configureSession: jest.Mock };
+      const adapter = {
+        configure: jest.fn().mockResolvedValue(undefined),
+        stop: jest.fn().mockResolvedValue(undefined),
+        sendFrame: jest.fn(),
+      };
+      const outputSupervisor = {
+        start: jest.fn(),
+        cancel: jest.fn(),
+        reset: jest.fn(),
+        adopt: jest.fn(),
+        getState: jest.fn(() => ({ active: false, reason: null, attempt: 0, nextRetryAt: null })),
+      };
+      const publishGraphicsError = jest.fn();
+      const validateOutputTargets = jest.fn(async () => undefined);
+      const manager = new GraphicsManager({
+        createRenderer: () => renderer,
+        selectOutputAdapter: async () => adapter as never,
+        isDevelopmentMode: () => false,
+        validateOutputTargets,
+        validateOutputFormat: jest.fn(async () => undefined),
+        outputSupervisor: outputSupervisor as never,
+        publishGraphicsError,
+      });
+      await manager.initialize();
+      await manager.configureOutputs(createRealOutputConfig());
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: true,
+        outputStatus: "ready",
+      });
+      return {
+        manager,
+        renderer,
+        adapter,
+        outputSupervisor,
+        publishGraphicsError,
+        validateOutputTargets,
+        failRenderer: (message: string, state = "ready") => {
+          lifecycleState = state;
+          rendererFails?.(new Error(message));
+        },
+      };
+    };
+
+    it("keeps the output ready when the renderer reports an error and goes on", async () => {
+      const { manager, publishGraphicsError, failRenderer } = await createRunningOutput();
+
+      failRenderer("layer rejected");
+
+      expect(publishGraphicsError).toHaveBeenCalledWith("renderer_error", "layer rejected");
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: true,
+        outputStatus: "ready",
+        lastOutputError: { code: "renderer_error", message: "layer rejected" },
+      });
+    });
+
+    it("reports the output as failed when the renderer is given up", async () => {
+      const { manager, failRenderer } = await createRunningOutput();
+
+      failRenderer("degraded after repeated failures", "degraded");
+
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: false,
+        outputStatus: "error",
+      });
+    });
+
+    it("keeps the output ready when another configuration is rejected before it is applied", async () => {
+      const { manager, validateOutputTargets, outputSupervisor } = await createRunningOutput();
+      outputSupervisor.cancel.mockClear();
+      validateOutputTargets.mockRejectedValueOnce(new Error("port is not there"));
+
+      await expect(manager.configureOutputs(createRealOutputConfig())).rejects.toMatchObject({
+        code: "output_config_error",
+      });
+      await expect(manager.configureOutputs({})).rejects.toMatchObject({
+        code: "output_config_error",
+      });
+
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: true,
+        outputStatus: "ready",
+        outputConfig: { outputKey: "video_sdi" },
+      });
+      expect(outputSupervisor.cancel).not.toHaveBeenCalled();
+    });
+
+    it("is ready and kept up again when a failed change went back to the output before it", async () => {
+      const { manager, adapter, outputSupervisor } = await createRunningOutput();
+      outputSupervisor.adopt.mockClear();
+      adapter.configure.mockRejectedValueOnce(new Error("device is held"));
+
+      await expect(
+        manager.configureOutputs({
+          ...createRealOutputConfig(),
+          targets: { output1Id: "decklink-2-sdi" },
+        }),
+      ).rejects.toMatchObject({ code: "output_helper_error" });
+
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: true,
+        outputStatus: "ready",
+        outputConfig: { targets: { output1Id: "decklink-1-sdi" } },
+        lastOutputError: { code: "output_helper_error" },
+      });
+      expect(outputSupervisor.adopt).toHaveBeenCalledWith(
+        expect.objectContaining({ targets: { output1Id: "decklink-1-sdi" } }),
+      );
+    });
+
+    it("is failed when the way back fails too", async () => {
+      const { manager, adapter, outputSupervisor } = await createRunningOutput();
+      outputSupervisor.adopt.mockClear();
+      adapter.configure.mockRejectedValue(new Error("device is held"));
+
+      await expect(
+        manager.configureOutputs(createRealOutputConfig()),
+      ).rejects.toMatchObject({ code: "output_helper_error" });
+
+      expect(manager.getStatus()).toMatchObject({
+        outputsConfigured: false,
+        outputStatus: "error",
+      });
+      expect(outputSupervisor.adopt).not.toHaveBeenCalled();
     });
   });
 

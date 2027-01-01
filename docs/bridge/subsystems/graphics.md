@@ -151,9 +151,16 @@ Timestamp und rendern nichts erneut.
 Studio-FrameBus-Regionen werden beim Renderer-Start per Name wiederverwendet
 (`forceRecreate: false`). Stirbt der Electron-Renderer mitten in einer Show,
 attached der Ersatzprozess an dieselbe Shared-Memory-Region, die DeckLink- oder
-Display-Helper bereits gemappt haben. Der Writer seedet nur dann ein Idle-Frame,
-wenn die Region noch keine Frames trägt; ist `seq > 0`, bleibt das letzte Frame
-des alten Renderers stehen, bis der Client die aktuellen Layer erneut ausspielt.
+Display-Helper bereits gemappt haben. Sind Layer on air (`layersActive: true` in
+`renderer_configure`) und trägt die Region schon Frames (`seq > 0`), bleibt das
+letzte Frame des alten Renderers stehen, bis der Client die Layer direkt nach dem
+`ready` erneut ausspielt. Sonst schreibt der Writer beim Anhängen das Idle-Frame:
+Die Region überlebt unter macOS jeden Prozess bis zum Neustart des Rechners, ihr
+Inhalt kann also von einem früheren Lauf stammen. Beim `shutdown` schreibt der
+Renderer das Idle-Frame, bevor er den Writer schließt.
+Der Client spielt die Layer nach jedem Ende des Renderers einmal neu aus, auch
+wenn erst der nächste Befehl (`create_layer`, `update_values`, `update_layout`,
+`remove_layer`) den neuen Renderer startet.
 Eine Force-Recreation passiert nur als Self-Heal bei inkompatiblen Headern oder
 Größen, weil diese Region dann für die aktuelle Geometrie ohnehin nicht nutzbar
 ist.
@@ -248,6 +255,17 @@ Re-Apply-Schleife mit Backoff. Die Transition laeuft weiterhin ueber
 `GraphicsOutputTransitionService.runAtomicTransition`; es gibt keinen zweiten
 Renderer, kein Bridge-Compositing und keinen Output-Fallback.
 
+`outputStatus` beschreibt nur den Ausgang, `lastOutputError` den letzten Fehler.
+Beide können nebeneinander stehen: `ready` mit gesetztem `lastOutputError` heißt,
+dass der Ausgang läuft. Auf `error` geht der Status, wenn
+- der Output-Helper endet,
+- der Renderer aufgegeben wird (`rendererLifecycleState: "degraded"`),
+- ein Ausgang nicht angewendet werden kann und kein vorheriger weiterläuft.
+
+Ein einzelner Fehler des Renderers, eine abgelehnte Konfiguration und ein
+gescheiterter Wechsel mit gelungenem Rollback lassen den Status stehen, wie er
+war. Nach dem Rollback hält der Supervisor den vorherigen Ausgang wieder.
+
 Wenn ein persistierter Output beim Start nicht angewendet werden kann, bleibt
 der Status ebenfalls auf `error` statt auf `unconfigured` zurueckzufallen.
 Snapshots tragen dann zusaetzlich `pendingOutputConfig` und `outputRecovery`
@@ -271,7 +289,7 @@ Architekturentscheidungen:
 
 Betrieb und Sicherheit:
 - Same-machine: Die Bridge gibt in den Metadaten Loopback-URLs (`127.0.0.1`) aus, auch wenn ihr HTTP-Server breiter gebunden ist. Ein LAN-Bind exponiert den Browser-Input-Pfad damit nicht stillschweigend.
-- Die Routen sind lokal oder per Token erreichbar (`enforceLocalOrToken`).
+- Die Routen sind lokal oder per Token erreichbar (`enforceLocalOrToken`). Der WebSocket der Seite nimmt zusätzlich den eigenen Origin der Bridge an (gleicher Host und Port wie die Anfrage, nur unter einem lokalen Hostnamen), siehe `docs/bridge/subsystems/server-routes.md`.
 - Logging: keine Layer-Payloads, kein HTML/CSS und keine Secrets in Betriebslogs; der Browser-Input-Handshake nur als Meta-Information.
 
 `engine_vmix_ensure_browser_input` (optionaler Relay-Command):

@@ -44,21 +44,25 @@ export type FrameBusSeedDecisionT =
 /**
  * Decide whether a newly opened writer should publish a seed frame.
  *
- * Reused regions may already carry the previous renderer's last frame. In that
- * case an idle seed would blank the live output before the client replays the
- * current layer state.
+ * Reused regions may already carry the previous renderer's last frame. While
+ * layers are on air, an idle seed would blank the live output before the client
+ * replays them. Without layers that frame is stale: on macOS the region outlives
+ * every process until the next reboot, so it can be the graphic of an earlier
+ * bridge run.
  */
 export function shouldSeedFreshWriter({
   carriedFrame,
   existingSeq,
+  layersActive,
 }: {
   carriedFrame: boolean;
   existingSeq: bigint;
+  layersActive: boolean;
 }): FrameBusSeedDecisionT {
   if (carriedFrame) {
     return "retained_frame";
   }
-  if (existingSeq > 0n) {
+  if (existingSeq > 0n && layersActive) {
     return "existing_region";
   }
   return "idle_color";

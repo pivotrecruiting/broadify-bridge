@@ -107,6 +107,8 @@ export class ElectronRendererClient implements GraphicsRenderer {
   private isShuttingDown = false;
   private latestAssets: RendererAssetMapT | null = null;
   private latestLayers = new Map<string, GraphicsRenderLayerInputT>();
+  /** The renderer that drew `latestLayers` is gone; its successor needs them. */
+  private layersLost = false;
   private launchWithGpuDisabled =
     process.env.BRIDGE_GRAPHICS_DISABLE_GPU === "1";
   private gpuFallbackAttempted = this.launchWithGpuDisabled;
@@ -333,6 +335,10 @@ export class ElectronRendererClient implements GraphicsRenderer {
     await this.ensureReady();
     await this.ensureRendererConfigured();
     this.latestLayers.set(input.layerId, { ...input });
+    this.sendCreateLayer(input);
+  }
+
+  private sendCreateLayer(input: GraphicsRenderLayerInputT): void {
     this.sendCommand({
       type: "create_layer",
       layerId: input.layerId,
@@ -363,6 +369,7 @@ export class ElectronRendererClient implements GraphicsRenderer {
     bindings?: GraphicsTemplateBindingsT,
   ): Promise<void> {
     await this.ensureReady();
+    await this.ensureRendererConfigured();
     const cached = this.latestLayers.get(layerId);
     if (cached) {
       this.latestLayers.set(layerId, {
@@ -408,8 +415,11 @@ export class ElectronRendererClient implements GraphicsRenderer {
    * @param layerId Layer identifier.
    */
   async removeLayer(layerId: string): Promise<void> {
-    await this.ensureReady();
+    // First, so that a renderer started by this call neither draws the layer
+    // again nor keeps the picture it left behind.
     this.latestLayers.delete(layerId);
+    await this.ensureReady();
+    await this.ensureRendererConfigured();
     this.sendCommand({ type: "remove_layer", layerId });
   }
 
@@ -488,6 +498,7 @@ export class ElectronRendererClient implements GraphicsRenderer {
     this.ipcAuthenticated = false;
     this.pendingCommands = [];
     this.latestLayers.clear();
+    this.layersLost = false;
     this.ipcToken = null;
     if (this.configReadyRejecter) {
       this.configReadyRejecter(new Error("Renderer shutdown"));
@@ -535,6 +546,7 @@ export class ElectronRendererClient implements GraphicsRenderer {
 
   private resetRuntimeStateAfterExit(exitError: Error): Promise<void> {
     this.child = null;
+    this.layersLost = this.latestLayers.size > 0;
     this.readyPromise = null;
     this.readyResolver = null;
     this.readyRejecter = null;
@@ -647,7 +659,6 @@ export class ElectronRendererClient implements GraphicsRenderer {
       if (this.sessionConfig) {
         await this.configureSession(this.sessionConfig);
       }
-      await this.replayLatestLayers();
       this.lifecycleState = this.launchWithGpuDisabled ? "gpu_fallback" : "ready";
       this.logStructured(
         "info",
@@ -706,16 +717,27 @@ export class ElectronRendererClient implements GraphicsRenderer {
     return this.recoveryAttemptTimes.length;
   }
 
-  private async replayLatestLayers(): Promise<void> {
-    const layers = Array.from(this.latestLayers.values());
-    for (const layer of layers) {
-      await this.renderLayer(layer);
+  /**
+   * Give a new renderer the layers its predecessor was showing. Synchronous, so
+   * that no update or removal can slip in between two layers.
+   */
+  private replayLostLayers(): void {
+    if (!this.layersLost) {
+      return;
+    }
+    this.layersLost = false;
+    for (const layer of this.latestLayers.values()) {
+      this.sendCreateLayer(layer);
     }
   }
 
   private async ensureReady(): Promise<void> {
     if (!this.child) {
       await this.initialize();
+      if (this.latestAssets) {
+        // A new process knows no assets; the layers refer to them.
+        this.sendCommand({ type: "set_assets", assets: this.latestAssets });
+      }
       return;
     }
     if (this.readyPromise) {
@@ -756,8 +778,16 @@ export class ElectronRendererClient implements GraphicsRenderer {
       clearColor,
     ].join("|");
 
-    if (this.rendererConfigured && this.lastSentConfigKey === configKey) {
-      return;
+    if (this.lastSentConfigKey === configKey) {
+      if (this.rendererConfigured) {
+        return;
+      }
+      if (this.configReadyPromise) {
+        // The same configure is on its way: join it. A second one would reject
+        // the first as superseded.
+        await this.configReadyPromise;
+        return;
+      }
     }
 
     this.lastSentConfigKey = configKey;
@@ -824,6 +854,8 @@ export class ElectronRendererClient implements GraphicsRenderer {
       backgroundMode: config.backgroundMode,
       clearColor: config.clearColor,
       framebusReattach: this.pendingFrameBusReattach,
+      // Without a layer, whatever picture the bus still carries is stale.
+      layersActive: this.latestLayers.size > 0,
     });
     this.pendingFrameBusReattach = false;
     this.rendererConfigured = false;
@@ -831,6 +863,7 @@ export class ElectronRendererClient implements GraphicsRenderer {
     if (this.configReadyPromise) {
       await this.configReadyPromise;
     }
+    this.replayLostLayers();
   }
 
   private clearConfigReadyTimeout(): void {
@@ -915,6 +948,11 @@ export class ElectronRendererClient implements GraphicsRenderer {
    * @returns Allocated port number for IPC server.
    */
   private async startIpcServer(): Promise<number> {
+    if (this.ipcServerStopPromise) {
+      // The server of the renderer that just ended is still closing; its port
+      // is of no use to the next one.
+      await this.stopIpcServer();
+    }
     if (this.ipcServerReady) {
       return this.ipcServerReady;
     }

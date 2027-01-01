@@ -266,6 +266,8 @@ describe("GraphicsOutputTransitionService", () => {
         name: "GraphicsOutputTransitionError",
         stage: "renderer_configure",
         message: expect.stringContaining("configure failed"),
+        // Nothing ran before, so there was nothing to go back to.
+        previousOutputRestored: false,
       });
     });
 
@@ -292,6 +294,7 @@ describe("GraphicsOutputTransitionService", () => {
       await expect(service.runAtomicTransition(baseConfig)).rejects.toMatchObject({
         name: "GraphicsOutputTransitionError",
         message: expect.stringMatching(/rollback_failed|stop_next_adapter/),
+        previousOutputRestored: false,
       });
     });
   });

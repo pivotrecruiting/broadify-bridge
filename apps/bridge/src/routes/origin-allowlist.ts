@@ -65,3 +65,16 @@ export const isAllowedHostHeader = (hostHeader: string | undefined): boolean => 
   }
   return splitEnvList(process.env.BRIDGE_ALLOWED_HOSTS).includes(hostname);
 };
+
+/**
+ * True for a page the bridge served itself: its Origin is the address the
+ * request goes to. The Host header must name the bridge locally, otherwise a
+ * foreign domain that resolves to 127.0.0.1 would count as the bridge's own.
+ */
+export const isBridgeOwnOrigin = (
+  origin: string | undefined,
+  hostHeader: string | undefined,
+): boolean =>
+  Boolean(origin && hostHeader) &&
+  origin === `http://${hostHeader}` &&
+  isAllowedHostHeader(hostHeader);
