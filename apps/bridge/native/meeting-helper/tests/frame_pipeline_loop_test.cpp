@@ -9,6 +9,7 @@
 #include "compose/program_geometry.h"
 #include "control/control_server.h"
 #include "framebus_reader.h"
+#include "pipeline/camera_stall_watch.h"
 #include "pipeline/frame_pipeline.h"
 #include "preview/preview_frame_store.h"
 #include "recorder/meeting_recorder.h"
@@ -282,6 +283,9 @@ void checkStallRecoveryOff() {
     std::lock_guard<std::mutex> lock(program.state.mutex);
     return program.state.cameraStalled;
   };
+  // Taken before the call, so the grace the loop sees ends no earlier than
+  // wakeAt + 3 s, however long this thread is held up in between.
+  const auto wakeAt = steady_clock::now();
   if (program.rpc("{\"id\":\"off2\",\"method\":\"camera.wake\"}").find("\"ok\":true") ==
       std::string::npos) {
     failLoop(program, "camera.wake was refused");
@@ -290,15 +294,18 @@ void checkStallRecoveryOff() {
   const auto stallStart = steady_clock::now();
   (void)program.camera.updateDevice(
       "camera-a", [](SyntheticCameraDevice &script) { script.delivering = false; });
-  while (steady_clock::now() < stallStart + milliseconds(2500)) {
-    if (stalled()) {
-      failLoop(program, "the stall was counted during the wake grace");
-    }
-    std::this_thread::sleep_for(milliseconds(20));
+  if (!waitUntil(stalled, milliseconds(5500))) {
+    failLoop(program, "recovery off: the stall was not reported after the grace");
   }
-  if (!waitUntil(stalled, milliseconds(3000)) ||
-      steady_clock::now() < stallStart + milliseconds(4400)) {
-    failLoop(program, "recovery off: the stall was not reported 1.5 s after the grace");
+  // The first tick after the grace counts at most kCameraStallMaxTickGap of
+  // the time before it, the rest of the stall window passes after the grace.
+  // Load on the machine only makes the report later.
+  constexpr milliseconds kEarliestReport = broadify::meeting::kCameraWakeGrace +
+                                           broadify::meeting::kCameraStallWindow -
+                                           broadify::meeting::kCameraStallMaxTickGap;
+  static_assert(kEarliestReport == milliseconds(4250));
+  if (steady_clock::now() < wakeAt + kEarliestReport) {
+    failLoop(program, "recovery off: the wake grace did not delay the stall report");
   }
   // The event says that no reopen follows: the bridge then promises none.
   bool saysNoRecovery = false;
