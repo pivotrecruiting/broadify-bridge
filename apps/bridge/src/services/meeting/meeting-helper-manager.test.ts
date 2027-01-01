@@ -822,7 +822,7 @@ describe("meeting-helper-manager", () => {
 
     it("hands the rotations over inside startInternal, before the engine is reported running", () => {
       // Start and crash restart both go through startInternal; the push sits
-      // between the ping and `state = "running"`, so no client can start a
+      // between the ping and the transition to running, so no client can start a
       // camera before the helper knows its rotation.
       const source = require("node:fs").readFileSync(
         require.resolve("./meeting-helper-manager.ts"),
@@ -830,7 +830,7 @@ describe("meeting-helper-manager", () => {
       ) as string;
       const start = source.indexOf("private async startInternal(");
       const push = source.indexOf("await pushMeetingCameraRotations(client", start);
-      const running = source.indexOf('this.state = "running";', start);
+      const running = source.indexOf('this.transition("ready")', start);
       expect(start).toBeGreaterThan(0);
       expect(push).toBeGreaterThan(start);
       expect(push).toBeLessThan(running);

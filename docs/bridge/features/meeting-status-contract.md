@@ -1088,7 +1088,10 @@ Jetzt gilt:
   startet ihn neu (`meeting_error` `helper_control_channel_lost`). Helfen die
   schnellen Neustarts nicht, meldet sie einmal `meeting_error`
   `helper_restart_exhausted` und versucht es danach in groesserem Abstand ohne
-  Ende weiter.
+  Ende weiter. Waehrenddessen ist `manager.state` `error` oder `starting`;
+  `stopped` steht dort nur nach einem Stopp. Endet der Prozess eines frueheren
+  Starts verspaetet, aendert das den Stand nicht.
+  Die Uebergaenge stehen in `meeting-helper-lifecycle.ts`.
 - Ein Client behandelt `engine_stale: true` als "unbekannt": nichts
   umschalten, nichts neu starten, auf den naechsten Snapshot warten. Aus
   `engine: null` darf er nur bei `engine_stale: false` auf "keine Engine"

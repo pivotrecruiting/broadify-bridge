@@ -34,6 +34,11 @@ import {
 } from "./meeting-session-store.js";
 import { streamDeckManager } from "../streamdeck/stream-deck-manager.js";
 import {
+  nextLifecycle,
+  type MeetingHelperLifecycleEventT,
+  type MeetingHelperLifecycleStateT,
+} from "./meeting-helper-lifecycle.js";
+import {
   HELPER_NOT_REACHABLE_CODE,
   MeetingHelperClient,
   MeetingHelperRequestError,
@@ -239,12 +244,6 @@ const MEETING_HELPER_FORWARDED_ENV_KEYS = [
   "BROADIFY_MEETING_WARM_HANDOVER",
 ] as const;
 const MEETING_HELPER_ENV_VALUE_PATTERN = /^[A-Za-z0-9._,+-]{1,64}$/;
-
-type MeetingHelperLifecycleStateT =
-  | "stopped"
-  | "starting"
-  | "running"
-  | "error";
 
 type MeetingHelperStartOptionsT = {
   width?: number;
@@ -940,6 +939,14 @@ export class MeetingHelperManager {
 
   private state: MeetingHelperLifecycleStateT = "stopped";
   private process: ChildProcess | null = null;
+  /**
+   * The child of the current start attempt. Unlike `process` it stays set
+   * after the kill: its exit arrives later and still belongs to this attempt,
+   * while the exit of an older child must not touch a newer one.
+   */
+  private attemptChild: ChildProcess | null = null;
+  /** Children ended by stop(); their exit counts as `stopped`. */
+  private readonly stoppedChildren = new WeakSet<ChildProcess>();
   private client: MeetingHelperClient | null = null;
   private port: number | null = null;
   private lastError: string | null = null;
@@ -1052,6 +1059,14 @@ export class MeetingHelperManager {
   private recordingProbeAttempts = 0;
   private recordingProbeSettled = false;
   private recordingProbe: MeetingRecordingProbeT | null = null;
+
+  /** The only place that moves `state` (table: meeting-helper-lifecycle.ts). */
+  private transition(
+    event: MeetingHelperLifecycleEventT,
+  ): MeetingHelperLifecycleStateT {
+    this.state = nextLifecycle(this.state, event);
+    return this.state;
+  }
 
   getClient(): MeetingHelperClient | null {
     return this.client;
@@ -1736,7 +1751,7 @@ export class MeetingHelperManager {
     this.killProcess();
     this.client = null;
     this.port = null;
-    this.state = "stopped";
+    this.transition("stop");
     this.lastRuntimeBackendStatus = null;
     this.stopping = false;
     this.lastCameraRead = null;
@@ -2001,10 +2016,12 @@ export class MeetingHelperManager {
     options: MeetingHelperStartOptionsT,
   ): Promise<MeetingHelperManagerStatusT> {
     const logger = getLogger();
+    this.transition("start");
+    this.attemptChild = null;
     const helperPath = resolveMeetingHelperPath();
     if (!existsSync(helperPath)) {
       this.helperIdentity = inspectMeetingHelperIdentity(helperPath);
-      this.state = "error";
+      this.transition("fail");
       this.lastError = "Meeting helper is not installed.";
       logger.debug?.(`[Meeting] Helper not found at ${helperPath}`);
       publishMeetingErrorEvent("helper_missing", this.lastError);
@@ -2054,7 +2071,7 @@ export class MeetingHelperManager {
           ? join(modelsDir, "modnet.onnx")
           : null;
     if (requiredModelPath !== null && !existsSync(requiredModelPath)) {
-      this.state = "error";
+      this.transition("fail");
       this.lastError = `Meeting keyer model not found at ${requiredModelPath}`;
       publishMeetingErrorEvent("keyer_model_missing", this.lastError);
       logger.error(`[Meeting] ${this.lastError}`);
@@ -2064,7 +2081,6 @@ export class MeetingHelperManager {
       `[Meeting] Models directory resolved: ${modelsDir}${requiredModelPath ? ` model=${requiredModelPath}` : ""}`,
     );
 
-    this.state = "starting";
     this.lastError = null;
     this.stdoutBuffer = "";
     this.vcamRawBindFailed = null;
@@ -2118,6 +2134,11 @@ export class MeetingHelperManager {
 
       await releaseStaleMeetingHelperVcamPort(DEFAULT_MEETING_VCAM_FRAME_PORT, logger);
 
+      // A stop during the preparation: nothing is spawned yet, and nothing may be.
+      if (this.state !== "starting") {
+        return this.getStatus();
+      }
+
       const useLaunchServices =
         platform() === "darwin" && this.helperIdentity.appPath !== null;
       this.stdoutConnected = !useLaunchServices;
@@ -2154,8 +2175,11 @@ export class MeetingHelperManager {
         logger,
       );
       if (!healthy) {
+        if (this.transition("fail") === "stopped") {
+          this.killProcess();
+          return this.getStatus();
+        }
         this.lastError = "Meeting helper did not respond to control.ping";
-        this.state = "error";
         publishMeetingErrorEvent("helper_ping_failed", this.lastError);
         logger.warn(
           `[Meeting] ${this.lastError} after ${HELPER_PING_ATTEMPTS} attempts`,
@@ -2173,8 +2197,10 @@ export class MeetingHelperManager {
         );
       }
       await pushMeetingCameraRotations(client, storedRotations, logger);
+      if (this.transition("ready") !== "running") {
+        throw new Error("Meeting helper ended during its start");
+      }
       this.client = client;
-      this.state = "running";
       this.lastRunningSince = Date.now();
       this.consecutiveControlFailures = 0;
       this.startStatusPolling();
@@ -2182,9 +2208,13 @@ export class MeetingHelperManager {
       await this.publishStatus("engine_started", true);
       return this.getStatus();
     } catch (error: unknown) {
+      if (this.transition("fail") === "stopped") {
+        // The operator stopped the engine while it started: no failure.
+        this.killProcess();
+        return this.getStatus();
+      }
       const message = error instanceof Error ? error.message : String(error);
       this.lastError = message;
-      this.state = "error";
       publishMeetingErrorEvent(
         error instanceof MeetingHelperRequestError ? error.code : "start_failed",
         message,
@@ -2200,6 +2230,7 @@ export class MeetingHelperManager {
    */
   private watchHelperProcess(child: ChildProcess, logger: LoggerT): void {
     this.process = child;
+    this.attemptChild = child;
     this.helperProcess.starts += 1;
     this.controlChannelKillPending = false;
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -2215,11 +2246,24 @@ export class MeetingHelperManager {
       logger.info(
         `[Meeting] Helper exited (code ${code ?? "null"}, signal ${signal ?? "null"})`,
       );
+      if (this.attemptChild !== child) {
+        // A child of an earlier attempt: the engine is another one by now.
+        this.helperProcess.exits[
+          this.stoppedChildren.has(child) ? "stopped" : "start_failed"
+        ] += 1;
+        return;
+      }
       this.handleProcessExit(code);
     });
     child.on("error", (error) => {
+      if (this.attemptChild !== child) {
+        logger.warn(
+          `[Meeting] Error of an earlier helper process: ${error.message}`,
+        );
+        return;
+      }
       this.lastError = error.message;
-      this.state = "error";
+      this.transition("fail");
       publishMeetingErrorEvent("spawn_failed", error.message);
       this.readyRejecter?.(error);
     });
@@ -2687,16 +2731,14 @@ export class MeetingHelperManager {
     const crashed = wasRunning && !this.stopping && !this.shutdownRequested;
     this.helperProcess.exits[this.helperExitReason(crashed)] += 1;
     this.controlChannelKillPending = false;
-    if (this.state !== "stopped") {
-      if (crashed) {
-        this.state = "error";
-        this.lastError = `Meeting helper exited unexpectedly (code ${code})`;
-      } else {
-        this.state = code === 0 || code === null ? "stopped" : "error";
-        if (this.state === "error") {
-          this.lastError = `Meeting helper exited with code ${code}`;
-        }
-      }
+    const stateAtExit = this.state;
+    // An end we asked for, or any other. After a failed start the state is
+    // `error` already and stays so: its recovery is scheduled.
+    this.transition(this.stopping || this.shutdownRequested ? "stop" : "exit");
+    if (crashed) {
+      this.lastError = `Meeting helper exited unexpectedly (code ${code})`;
+    } else if (stateAtExit === "starting" && this.state === "error") {
+      this.lastError = `Meeting helper exited with code ${code}`;
     }
     if (wasRunning) {
       // The recorder died with the helper; publishStatus derives the deck's
@@ -2809,7 +2851,7 @@ export class MeetingHelperManager {
             this.restartExhaustionAnnounced = false;
             await this.restoreRuntimeConfig();
             await this.publishStatus("engine_restarted", true);
-          } else {
+          } else if (status.state === "error") {
             this.scheduleRestart();
           }
           return status;
@@ -2833,6 +2875,9 @@ export class MeetingHelperManager {
     const child = this.process;
     const client = this.client;
     this.process = null;
+    if (this.stopping) {
+      this.stoppedChildren.add(child);
+    }
     const terminate = () => {
       try {
         child.kill("SIGTERM");
