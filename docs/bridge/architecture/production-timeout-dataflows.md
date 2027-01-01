@@ -406,9 +406,9 @@ Im Relay vorhanden (`broadify-relay/src/reliability-metrics.ts`):
 - `relay_command_phase_duration_ms_*{phase="total"}`
 - `relay_command_phase_duration_ms_*{phase="operation"}`
 - `relay_command_phase_duration_ms_*{phase="late_result"}`
-- Timeout-Counter: `command_timeout_delivery_total`,
-  `command_timeout_queue_total`, `command_timeout_execution_total`,
-  `command_timeout_late_result_total`
+- Timeout-Counter: `relay_command_timeout_delivery_total`,
+  `relay_command_timeout_queue_total`, `relay_command_timeout_execution_total`,
+  `relay_command_timeout_late_result_total`
 
 ## Aktuelle Implementierungsorte
 
