@@ -982,8 +982,11 @@ export class RelayClient {
     }, policy.bridgeLocalSlaMs);
     timeoutId.unref?.();
 
+    let success = false;
     try {
-      return await handleCommand(command, payload);
+      const result = await handleCommand(command, payload);
+      success = result.success;
+      return result;
     } finally {
       clearTimeoutFn(timeoutId);
       const durationMs = Date.now() - startedAt;
@@ -992,11 +995,15 @@ export class RelayClient {
         requestId,
         executionMode: policy.executionMode,
         timeoutClass: policy.timeoutClass,
+        success,
         durationMs,
         bridgeLocalSlaMs: policy.bridgeLocalSlaMs,
       });
       if (exceededSla) {
         this.logger.warn(`[RelayClient] command_completed_after_sla ${logPayload}`);
+      } else if (policy.executionMode === "side_effect") {
+        // What changed something must be in the log at its default level.
+        this.logger.info(`[RelayClient] command_completed ${logPayload}`);
       } else {
         this.logger.debug?.(`[RelayClient] command_completed ${logPayload}`);
       }

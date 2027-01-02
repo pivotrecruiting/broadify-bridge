@@ -486,6 +486,10 @@ Transport-Liveness und fachliche Command-SLAs sind getrennt:
 - Die Bridge bricht lokale Commands nicht pauschal ab, sondern loggt
   `command_sla_exceeded` und spaeter `command_completed_after_sla`, falls die
   darunterliegende Library nicht abortbar ist.
+- Jeder Befehl mit Seiteneffekt schreibt nach dem Ende eine Zeile
+  `command_completed` auf `info` (Befehl, `requestId`, `success`, Dauer, nie der
+  Payload), lesende Befehle auf `debug`. Dieselbe `requestId` steht in der
+  Zeile des Relays.
 
 Timeout-Policy der Bridge-SSOT: `apps/bridge/src/services/relay-command-policy.ts`. Auszug fuer Relay und Webapp: `packages/protocol/relay-commands.json` (per Test aktuell gehalten, beide Repos halten eine Kopie und pruefen ihre Tabellen dagegen).
 
