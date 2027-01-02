@@ -1,13 +1,14 @@
 # Release-Prozess
 
-Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
+Stand: 2027-01-02 (gegen Code geprüft, Bridge v0.27.3-rc.37 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 Diese Datei ist die einzige verbindliche Beschreibung des Release-Ablaufs der Broadify Bridge Desktop App. Maßgeblich ist der Workflow `.github/workflows/release.yml`; weicht diese Datei davon ab, gilt der Workflow. `docs/SHORT_RELEASE_PROCESS.md` ist nur ein Spickzettel der Befehle.
 
 ## Überblick
 
-- Auslöser: jeder gepushte Tag `v*` startet den Workflow `Release Build`. Der Workflow kennt keine Branch-Regel: er läuft auf jedem getaggten Commit, der die Workflow-Datei enthält. Er prüft auch nicht, ob der Tag zur Version in `package.json` passt.
+- Auslöser: jeder gepushte Tag `v*` startet den Workflow `Release Build`. Andere Auslöser gibt es nicht. Der erste Job `check-tag` prüft den Tag (`scripts/check-release-tag.cjs`, Regeln unter „Release-Kanäle“) und stoppt den Lauf, bevor etwas gebaut wird.
 - Gebaut werden genau zwei Plattformen: macOS arm64 (`macos-15`, `dist:mac:arm64`) und Windows x64 (`windows-2022`, `dist:win`), mit Node 22. Es gibt keinen macOS-x64- und keinen Linux-Build im Release-Workflow; die npm-Skripte `dist:mac:x64`, `dist:linux` und `dist:all` ruft kein Workflow auf.
+- Der Job `build` läuft im GitHub-Environment `release`. Ist dort eine Freigabe eingestellt, wartet er, bis eine berechtigte Person in GitHub Actions zustimmt. Dasselbe gilt für `Test Release Build` und `Build Presentation Runtime macOS Asset`.
 - Nach den Builds veröffentlicht der Job `release` sofort ein GitHub Release (`draft: false`) mit allen Artefakten. Installierte Apps ziehen ihre Updates aus diesen Releases.
 
 ## Voraussetzungen
@@ -56,7 +57,11 @@ Tag-Regel:
 - `v0.27.4` => normales Release auf Kanal `latest`
 - `v0.27.4-rc.1` => GitHub Pre-Release auf Kanal `rc`
 
-Der Workflow erkennt den Kanal allein am Teilstring `-rc.` im Tag-Namen. Jedes andere Suffix (z. B. `-beta.1`) würde als Stable gebaut und veröffentlicht.
+Der Job `check-tag` bricht ab, wenn
+
+- der Tag nicht `v` plus die Version aus `package.json` ist,
+- die Version weder `x.y.z` noch `x.y.z-rc.n` ist (zum Beispiel `-beta.1`),
+- ein Stable-Tag auf einem Commit sitzt, der nicht auf `main` liegt.
 
 Wirkung:
 
@@ -137,9 +142,17 @@ Hinweise zum heutigen Stand:
 
 Das Skript kennt auch `npm run release:test` (RC-Tag direkt vom aktuellen Branch, mit direktem Push auf diesen Branch). Für RCs auf `dev` gilt der Weg über den Pull Request oben.
 
-## Manueller Workflow-Lauf: Warnung
+## Testbuild ohne Veröffentlichung
 
-`Release Build` lässt sich in GitHub Actions auch über „Run workflow" starten. Die Eingabe `test_mode` steht standardmäßig auf `false`. Dann läuft der Job `release` und veröffentlicht ein Release mit `tag_name` gleich dem Branch-Namen; ohne `-rc.` im Namen wird es als Stable gebaut und nicht als Pre-Release markiert. Für Testbuilds ohne Veröffentlichung den Workflow `Test Release Build` (`.github/workflows/test-release.yml`) nutzen.
+`Release Build` lässt sich nicht von Hand starten. Für Testbuilds den Workflow `Test Release Build` (`.github/workflows/test-release.yml`) nutzen, er lädt die Installer nur als Artefakte hoch.
+
+## Workflows ändern
+
+`scripts/release-workflow-contract.test.cjs` (`npm run test:release-contracts`) prüft:
+
+- Jede Action ist auf einen Commit festgelegt, die Version steht als Kommentar dahinter. Beim Aktualisieren beides ändern.
+- Signier-Secrets stehen nur an den Schritten, die signieren, nie am ganzen Job.
+- Das PowerShell-Modul `TrustedSigning` wird in fester Version installiert.
 
 ## DeckLink Helper Hosting (ohne SDK) - Einmalig vorbereiten
 

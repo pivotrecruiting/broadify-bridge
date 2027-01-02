@@ -152,10 +152,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
           vsversion: 2022
@@ -234,12 +234,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # From here to "Transpile Electron": the steps of release.yml in front
       # of its first `npm run build`, unchanged.
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: "npm"
@@ -380,10 +380,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
           vsversion: 2022
@@ -432,10 +432,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
           vsversion: 2022
@@ -460,7 +460,7 @@ jobs:
       # Static OpenSSL: built once per manifest/script change (several minutes),
       # afterwards the script short-circuits on the restored tree.
       - name: Cache static OpenSSL (vcpkg)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: apps/bridge/native/live-stream/deps/vcpkg_installed
           key: pgm-win-openssl-${{ runner.os }}-${{ hashFiles('apps/bridge/native/live-stream/vcpkg.json', 'scripts/prepare-windows-pgm-deps.ps1') }}
@@ -492,7 +492,7 @@ jobs:
 
       - name: Cache libdatachannel sources
         id: ldc-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/libdatachannel-src
           key: pgm-win-libdatachannel-${{ steps.ldc.outputs.tag }}
@@ -579,7 +579,7 @@ jobs:
 
       - name: Cache opus sources
         id: opus-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/opus-src
           key: pgm-win-opus-${{ steps.opus.outputs.tag }}
@@ -820,7 +820,7 @@ jobs:
       # on the branch provides the exe.
       - name: Upload pgm-helper.exe (unsigned)
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pgm-helper-windows-x64-unsigned-${{ github.sha }}
           path: apps/bridge/native/pgm-helper/pgm-helper.exe
@@ -848,10 +848,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
           vsversion: 2022
@@ -879,7 +879,7 @@ jobs:
         run: ./scripts/prepare-windows-meeting-helper-deps.ps1
 
       - name: Cache OpenVINO runtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: apps/bridge/native/meeting-helper/deps/openvino/windows-x64
           key: pgm-win-openvino-${{ runner.os }}-${{ hashFiles('scripts/prepare-windows-openvino-deps.ps1') }}
@@ -925,7 +925,7 @@ jobs:
 
       - name: Cache static OpenSSL (vcpkg)
         if: matrix.pgm_windows == '1'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: apps/bridge/native/live-stream/deps/vcpkg_installed
           key: pgm-win-openssl-${{ runner.os }}-${{ hashFiles('apps/bridge/native/live-stream/vcpkg.json', 'scripts/prepare-windows-pgm-deps.ps1') }}
@@ -956,7 +956,7 @@ jobs:
       - name: Cache libdatachannel sources
         if: matrix.pgm_windows == '1'
         id: ldc-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/libdatachannel-src
           key: pgm-win-libdatachannel-${{ steps.ldc.outputs.tag }}
@@ -1152,10 +1152,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 

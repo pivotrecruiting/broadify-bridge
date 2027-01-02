@@ -7,7 +7,9 @@ on:
         description: "GitHub runner label for the presentation runtime build"
         required: true
         default: "macos-15"
-        type: string
+        type: choice
+        options:
+          - macos-15
       publish_release:
         description: "Publish the bundle to a dedicated GitHub release"
         required: true
@@ -25,17 +27,16 @@ permissions:
 jobs:
   build:
     runs-on: ${{ inputs.runner_label }}
+    environment: release
     env:
       APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      CSC_LINK: ${{ secrets.CSC_LINK }}
-      CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
@@ -48,6 +49,9 @@ jobs:
           xcodebuild -version
 
       - name: Validate signing configuration
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
@@ -61,6 +65,9 @@ jobs:
           fi
 
       - name: Import macOS signing certificate
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
@@ -157,7 +164,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload presentation runtime bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: ${{ steps.meta.outputs.artifact_path }}

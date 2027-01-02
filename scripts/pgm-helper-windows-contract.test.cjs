@@ -226,7 +226,7 @@ test("the CI workflow builds the helper through the switch and proves there is n
   assert.match(full, /\$_\.type -eq 'pgm_encoder_configured'/);
   assert.match(full, /\$recording\.error\.code -ne 'recording_unsupported'/);
   assert.match(full, /verify-windows-native-dependencies\.cjs/);
-  assert.match(full, /uses: actions\/upload-artifact@v4\n        with:\n          name: pgm-helper-windows-x64-unsigned-/);
+  assert.match(full, /uses: actions\/upload-artifact@\S+ # v4\.\S+\n        with:\n          name: pgm-helper-windows-x64-unsigned-/);
   // Never on a release branch, never publishing anything.
   assert.match(workflow, /\n  push:\n    branches:\n      - "feature\/pgm-win-\*\*"\n/);
   assert.match(workflow, /\npermissions:\n  contents: read\n/);

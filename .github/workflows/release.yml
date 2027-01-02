@@ -4,16 +4,28 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      test_mode:
-        description: "Test mode (skip release creation)"
-        required: false
-        default: false
-        type: boolean
+
+permissions:
+  contents: read
 
 jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.tag.outputs.channel }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release tag
+        id: tag
+        run: node scripts/check-release-tag.cjs
+
   build:
+    needs: check-tag
     strategy:
       fail-fast: false
       matrix:
@@ -26,20 +38,11 @@ jobs:
             dist_script: dist:win
 
     runs-on: ${{ matrix.os }}
+    environment: release
     env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SKIP_DECKLINK_HELPER_BUILD: "1"
       SKIP_ATEM_USB_HELPER_BUILD: "1"
       APPLE_SIGNING_IDENTITY: ${{ matrix.os == 'macos-15' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-      CSC_LINK: ${{ matrix.os == 'macos-15' && secrets.CSC_LINK || '' }}
-      CSC_KEY_PASSWORD: ${{ matrix.os == 'macos-15' && secrets.CSC_KEY_PASSWORD || '' }}
-      APPLE_API_KEY: ${{ matrix.os == 'macos-15' && secrets.APPLE_API_KEY || '' }}
-      APPLE_API_KEY_ID: ${{ matrix.os == 'macos-15' && secrets.APPLE_API_KEY_ID || '' }}
-      APPLE_API_ISSUER: ${{ matrix.os == 'macos-15' && secrets.APPLE_API_ISSUER || '' }}
-      VCAM_APP_PROVISION_PROFILE: ${{ matrix.os == 'macos-15' && secrets.VCAM_APP_PROVISION_PROFILE || '' }}
-      AZURE_TENANT_ID: ${{ matrix.os == 'windows-2022' && secrets.AZURE_TENANT_ID || '' }}
-      AZURE_CLIENT_ID: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CLIENT_ID || '' }}
-      AZURE_CLIENT_SECRET: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CLIENT_SECRET || '' }}
       AZURE_CODE_SIGNING_ENDPOINT: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CODE_SIGNING_ENDPOINT || '' }}
       AZURE_CODE_SIGNING_ACCOUNT_NAME: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME || '' }}
       AZURE_CODE_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CODE_SIGNING_CERTIFICATE_PROFILE_NAME || '' }}
@@ -77,7 +80,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Resolve release channel and relay config
         shell: bash
@@ -134,6 +139,13 @@ jobs:
 
       - name: Validate macOS release secrets
         if: matrix.os == 'macos-15'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          VCAM_APP_PROVISION_PROFILE: ${{ secrets.VCAM_APP_PROVISION_PROFILE }}
         shell: bash
         run: |
           set -euo pipefail
@@ -164,6 +176,10 @@ jobs:
 
       - name: Validate Windows release secrets
         if: matrix.os == 'windows-2022'
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         shell: bash
         run: |
           set -euo pipefail
@@ -189,7 +205,7 @@ jobs:
           fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: "npm"
@@ -322,13 +338,13 @@ jobs:
 
       # node-gyp (used by build:framebus) requires distutils, removed in Python 3.12+
       - name: Setup Python for node-gyp
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
       - name: Setup MSVC Developer Command Prompt (Windows)
         if: matrix.os == 'windows-2022'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
           vsversion: 2022
@@ -391,6 +407,10 @@ jobs:
 
       - name: Diagnose Windows Trusted Signing context
         if: matrix.os == 'windows-2022'
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         shell: bash
         run: |
           set -euo pipefail
@@ -434,7 +454,10 @@ jobs:
           NODE
 
       - name: Import macOS signing certificate for native helper codesign
-        if: matrix.os == 'macos-15' && env.CSC_LINK != '' && env.CSC_KEY_PASSWORD != '' && env.APPLE_SIGNING_IDENTITY != ''
+        if: matrix.os == 'macos-15'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
@@ -481,7 +504,11 @@ jobs:
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
       - name: Prepare Apple notary API key file
-        if: matrix.os == 'macos-15' && env.APPLE_API_KEY != '' && env.APPLE_API_KEY_ID != '' && env.APPLE_API_ISSUER != ''
+        if: matrix.os == 'macos-15'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         shell: bash
         run: |
           set -euo pipefail
@@ -546,7 +573,7 @@ jobs:
           }
           if (-not (Get-Module -ListAvailable -Name TrustedSigning)) {
             Invoke-WithRetry -Label "Install TrustedSigning module" -Action {
-              Install-Module -Name TrustedSigning -Force -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
+              Install-Module -Name TrustedSigning -RequiredVersion 0.5.8 -Force -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
             }
           }
           Import-Module TrustedSigning
@@ -554,6 +581,8 @@ jobs:
 
       - name: Install vcam provisioning profile (macOS)
         if: matrix.os == 'macos-15'
+        env:
+          VCAM_APP_PROVISION_PROFILE: ${{ secrets.VCAM_APP_PROVISION_PROFILE }}
         shell: bash
         run: |
           set -euo pipefail
@@ -595,7 +624,7 @@ jobs:
 
       - name: Cache MODNet model (meeting-helper, Windows only)
         if: matrix.os == 'windows-2022'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: apps/bridge/native/meeting-helper/models/modnet.onnx
           key: modnet-model-${{ hashFiles('apps/bridge/native/meeting-helper/models/manifest.json') }}
@@ -606,6 +635,15 @@ jobs:
 
       - name: Build Electron App
         if: ${{ !startsWith(matrix.os, 'ubuntu-') }}
+        # APPLE_API_KEY is the key file from the notary step.
+        env:
+          CSC_LINK: ${{ matrix.os == 'macos-15' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.os == 'macos-15' && secrets.CSC_KEY_PASSWORD || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.os == 'macos-15' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ matrix.os == 'macos-15' && secrets.APPLE_API_ISSUER || '' }}
+          AZURE_TENANT_ID: ${{ matrix.os == 'windows-2022' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ matrix.os == 'windows-2022' && secrets.AZURE_CLIENT_SECRET || '' }}
         run: npm run ${{ matrix.dist_script }}
 
       - name: Verify Windows native helper dependencies (dumpbin)
@@ -720,14 +758,14 @@ jobs:
 
       - name: Upload Windows MSI smoke logs
         if: failure() && matrix.os == 'windows-2022'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-msi-smoke-logs-${{ matrix.artifact }}
           path: ${{ runner.temp }}/broadify-bridge-msi-smoke*.log
           if-no-files-found: ignore
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -741,15 +779,14 @@ jobs:
           if-no-files-found: warn
 
   release:
-    needs: build
+    needs: [check-tag, build]
     runs-on: ubuntu-latest
-    if: ${{ !inputs.test_mode || github.event_name != 'workflow_dispatch' }}
     permissions:
       contents: write
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -766,13 +803,13 @@ jobs:
           find artifacts -type f | sort || true
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
           files: artifacts/**/*
           draft: false
-          prerelease: ${{ contains(github.ref_name, '-rc.') }}
+          prerelease: ${{ needs.check-tag.outputs.channel == 'rc' }}
           generate_release_notes: false
           fail_on_unmatched_files: false
         env:

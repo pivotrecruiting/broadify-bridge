@@ -908,7 +908,8 @@ test("release.yml builds the Windows live program for the RC channel only, befor
   assert.match(script, /if \[\[ "\$TAG_NAME" == \*"-rc\."\* \]\]; then\n {2}CHANNEL="rc"\n/);
 
   // The first step after checkout, so every step that reads the switch sees it.
-  const names = workflowSteps(release).map((entry) => entry.split("\n")[0].replace("      - name: ", ""));
+  const buildJob = release.slice(release.indexOf("\n  build:\n"));
+  const names = workflowSteps(buildJob).map((entry) => entry.split("\n")[0].replace("      - name: ", ""));
   assert.equal(names.indexOf(channelStep), 1);
   assert.equal(names[0], "Checkout code");
 });
