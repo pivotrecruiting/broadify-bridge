@@ -39,7 +39,10 @@ import {
   initCommandRouter,
   stopCommandRouter,
 } from "./services/command-router.js";
-import { ensureBridgeLogFile } from "./services/log-file.js";
+import {
+  createBridgeLogStream,
+  ensureBridgeLogFile,
+} from "./services/log-file.js";
 import { bindConsoleToLogger } from "./services/console-to-pino.js";
 import { logRuntimeDiagnostics } from "./services/runtime-diagnostics.js";
 import type { BridgeConfigT } from "./config.js";
@@ -85,7 +88,7 @@ export async function createServer(config: BridgeConfigT) {
     { level: baseLevel },
     pino.multistream([
       { level: consoleLevel, stream: process.stdout },
-      { level: fileLevel, stream: pino.destination({ dest: logPath, sync: false }) },
+      { level: fileLevel, stream: createBridgeLogStream(logPath) },
     ])
   );
   bindConsoleToLogger(logger);

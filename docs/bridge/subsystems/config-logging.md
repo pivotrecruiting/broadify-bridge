@@ -6,7 +6,7 @@ Dieses Subsystem verwaltet Runtime‑Konfiguration und Logging/Log‑Rotation de
 ## Verantwortlichkeiten
 - Runtime‑Config (Outputs/Engine) setzen/lesen/clearen
 - Status über `/status` bereitstellen
-- Log‑Datei anlegen und rotieren
+- Log‑Datei anlegen und rotieren: beim Start ab 5 MB, im laufenden Betrieb ab 20 MB. Es bleiben höchstens 5 rotierte Dateien (`bridge-<timestamp>.log`) mit zusammen höchstens 100 MB.
 - Log‑Abruf und Filterung via `/logs`
 - Bridge‑Context (u. a. bridgeId/bridgeName/Pairing‑Metadaten) bereitstellen
 

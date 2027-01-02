@@ -2,6 +2,12 @@ import dotenv from "dotenv";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { loadDefaultConfig } from "./default-config-loader.js";
+import {
+  createFatalErrorHandler,
+  ignoreOutputPipeErrors,
+} from "./services/shared/fatal-error-guard.js";
+
+ignoreOutputPipeErrors();
 
 loadDefaultConfig();
 
@@ -30,18 +36,16 @@ loadDotenv();
 // bridge with no log line and no helper cleanup (Node >= 15 hard-exits). Log,
 // then reuse the SIGTERM path so the graceful shutdown in server.ts runs and
 // helpers (camera, recorder!) are stopped; force-exit if that hangs.
-let fatalErrorHandled = false;
-const handleFatalError = (kind: string, error: unknown): void => {
-  console.error(`[Bridge] ${kind}:`, error);
-  if (fatalErrorHandled) {
-    return;
-  }
-  fatalErrorHandled = true;
-  process.kill(process.pid, "SIGTERM");
-  setTimeout(() => {
-    process.exit(1);
-  }, 30_000).unref();
-};
+const handleFatalError = createFatalErrorHandler({
+  // Looked up per call: server.ts redirects console into the log file.
+  log: (...args) => console.error(...args),
+  startShutdown: () => {
+    process.kill(process.pid, "SIGTERM");
+    setTimeout(() => {
+      process.exit(1);
+    }, 30_000).unref();
+  },
+});
 process.on("uncaughtException", (error) => {
   handleFatalError("uncaughtException", error);
 });

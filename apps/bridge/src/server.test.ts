@@ -75,6 +75,7 @@ jest.mock("./services/bridge-context.js", () => ({
 }));
 
 jest.mock("./services/log-file.js", () => ({
+  createBridgeLogStream: () => ({ write: () => undefined }),
   ensureBridgeLogFile: (...args: unknown[]) =>
     mockEnsureBridgeLogFile(...args),
 }));
