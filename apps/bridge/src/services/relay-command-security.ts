@@ -9,6 +9,12 @@ export interface RelayCommandMetaT {
   exp: number;
   jti: string;
   kid: string;
+  /** Relay clock (ms) when the command was sent first; newer relays only. */
+  sentAtMs?: number;
+  /** The relay reports a delivery timeout after this time. */
+  deliverWithinMs?: number;
+  /** The relay reports a queue timeout after this wait for the command's turn. */
+  startWithinMs?: number;
 }
 
 export interface SignedRelayCommandMessageT {

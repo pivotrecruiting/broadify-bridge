@@ -80,11 +80,35 @@ Command‑Envelope vom Relay an die Bridge.
     "iat": 1712345678,
     "exp": 1712345708,
     "jti": "<uuid>",
-    "kid": "<key-id>"
+    "kid": "<key-id>",
+    "sentAtMs": 1712345678123,
+    "deliverWithinMs": 5000,
+    "startWithinMs": 10000
   },
   "signature": "<base64url>"
 }
 ```
+
+#### Fristen: ein gemeldeter Timeout heisst "nicht ausgefuehrt"
+`sentAtMs`, `deliverWithinMs` und `startWithinMs` schickt der Relay seit Januar
+2027 mit. Sie sind Teil der signierten `meta`; aeltere Bridges ignorieren sie,
+und ohne sie gilt keine Frist.
+
+- **Zustellung:** War ein Command laenger unterwegs als `deliverWithinMs`
+  (abzueglich 500 ms fuer den Rueckweg), fuehrt die Bridge ihn nicht aus. Der
+  Relay hat dann schon `delivery_timeout` gemeldet.
+- **Warteschlange:** Kommt ein synchroner Command erst nach `startWithinMs` an
+  die Reihe, wird er ebenfalls verworfen (`queue_timeout` im Relay). Lesende
+  Commands und async-Commands sind ausgenommen.
+- Antwort in beiden Faellen: `command_result` mit `success: false`,
+  `code: "command_too_late"`.
+- Ob ein Command verspaetet ist, misst die Bridge ohne ihre eigene Uhrzeit
+  (`relay-delivery-clock.ts`): Die Pings des Relay tragen dessen Zeit in ms.
+  Die schnellste Nachricht der letzten 10 Minuten ist der Massstab, was
+  laenger braucht, ist verspaetet. Eine falsch gestellte Uhr aendert daran
+  nichts.
+
+Ein `execution_timeout` ist davon nicht erfasst: Der Command laeuft dann noch.
 
 ### command_received
 Die Bridge sendet `command_received` erst, nachdem Signatur, TTL/JTI und
@@ -463,7 +487,7 @@ Transport-Liveness und fachliche Command-SLAs sind getrennt:
   `command_sla_exceeded` und spaeter `command_completed_after_sla`, falls die
   darunterliegende Library nicht abortbar ist.
 
-Timeout-Policy der Bridge-SSOT: `apps/bridge/src/services/relay-command-policy.ts`.
+Timeout-Policy der Bridge-SSOT: `apps/bridge/src/services/relay-command-policy.ts`. Auszug fuer Relay und Webapp: `packages/protocol/relay-commands.json` (per Test aktuell gehalten, beide Repos halten eine Kopie und pruefen ihre Tabellen dagegen).
 
 | Command-Klasse | Relay-Timeout | Bridge lokale SLA |
 | --- | ---: | ---: |

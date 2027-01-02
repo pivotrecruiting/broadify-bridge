@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { RELAY_COMMAND_ALLOWLIST } from "./relay-command-allowlist.js";
 import {
   getRelayCommandPolicies,
@@ -10,6 +12,28 @@ describe("relay-command-policy", () => {
     expect(getRelayCommandPolicies().map((policy) => policy.command)).toEqual(
       RELAY_COMMAND_ALLOWLIST,
     );
+  });
+
+  it("keeps the command list for the relay and the web app up to date", () => {
+    // Both hold a copy and test their own tables against it. After a change:
+    // UPDATE_RELAY_COMMANDS=1 npx jest relay-command-policy, then copy the file.
+    const file = join(__dirname, "../../../../packages/protocol/relay-commands.json");
+    const commands = Object.fromEntries(
+      getRelayCommandPolicies().map((policy) => [
+        policy.command,
+        {
+          executionMode: policy.executionMode,
+          responseMode: policy.responseMode,
+          concurrencyKey: policy.concurrencyKey,
+          bridgeLocalSlaMs: policy.bridgeLocalSlaMs,
+          replayPolicy: policy.replayPolicy,
+        },
+      ]),
+    );
+    if (process.env.UPDATE_RELAY_COMMANDS) {
+      writeFileSync(file, `${JSON.stringify(commands, null, 2)}\n`);
+    }
+    expect(JSON.parse(readFileSync(file, "utf-8"))).toEqual(commands);
   });
 
   it("keeps bridge local SLAs shorter than relay command timeouts", () => {

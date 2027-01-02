@@ -1,0 +1,709 @@
+{
+  "get_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "bridge_pair_validate": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "list_outputs": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 11000,
+    "replayPolicy": "always"
+  },
+  "mode_activate": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "mode",
+    "bridgeLocalSlaMs": 17000,
+    "replayPolicy": "after_state_check"
+  },
+  "connections_get": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "connection_set_desired": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 17000,
+    "replayPolicy": "after_state_check"
+  },
+  "engine_connect": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 17000,
+    "replayPolicy": "after_state_check"
+  },
+  "engine_disconnect": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "engine_get_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "engine_get_macros": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "engine_run_macro": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "engine_stop_macro": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "engine_vmix_run_action": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "engine_vmix_ensure_browser_input": {
+    "executionMode": "side_effect",
+    "responseMode": "async",
+    "concurrencyKey": "engine",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "graphics_configure_outputs": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_send": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_test_pattern": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_update_values": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_update_layout": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_remove": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_remove_preset": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "graphics_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "graphics_list_meeting": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_get_state": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_engine_start": {
+    "executionMode": "side_effect",
+    "responseMode": "async",
+    "concurrencyKey": "meeting.engine",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_engine_stop": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.engine",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_camera_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_camera_select": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_camera_start": {
+    "executionMode": "side_effect",
+    "responseMode": "async",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_camera_stop": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_camera_open_set": {
+    "executionMode": "side_effect",
+    "responseMode": "async",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_camera_program_select": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_camera_pip_set": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_camera_audio_levels": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_camera_auto_director": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_camera_rotation_set": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.camera",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_screen_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_screen_start": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.screen",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_screen_stop": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.screen",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_screen_pick": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.screen",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "never"
+  },
+  "meeting_recording_microphones": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_recording_pick_path": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.recording.dialog",
+    "bridgeLocalSlaMs": 125000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_recording_start": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.recording",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_recording_stop": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.recording",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_recording_toggle": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.recording",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_recording_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_recording_upload_configure": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.recording_upload",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_keyer_get": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_keyer_configure": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.keyer",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_keyer_reset": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.keyer",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_program_get": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_program_update": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.program",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_output_configure": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_call_control": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.call",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_graphics_configure_outputs": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_background_image_fetch": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.media_fetch",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_media_fetch": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.media_fetch",
+    "bridgeLocalSlaMs": 115000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_media_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_media_get": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_media_delete": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.graphics",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_media_rendering_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_content_video_set": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_browser_source_set": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.graphics",
+    "bridgeLocalSlaMs": 16000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "canon_xc_list_devices": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "canon_xc_save_device": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "canon_xc",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "canon_xc_test_connection": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "canon_xc_delete_device": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "canon_xc",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "canon_xc_test_device": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "canon_xc_list_presets": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "canon_xc_recall_preset": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "canon_xc",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "never"
+  },
+  "streamdeck_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "streamdeck_configure": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "streamdeck",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "streamdeck_set_page": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "streamdeck",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "streamdeck_press": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "streamdeck",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "streamdeck_action_claim": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "streamdeck_action",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "streamdeck_action_result": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "streamdeck_action",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "never"
+  },
+  "power_socket_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "power_socket_save": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "power",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "power_socket_delete": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "power",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "power_socket_set": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "power",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "never"
+  },
+  "power_socket_test": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "pgm_get_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "pgm_inputs_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "pgm_source_select": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "pgm_source_clear": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "pgm_session_list": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "pgm_webrtc_offer": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "pgm_webrtc_close": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "pgm_snapshot": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "pgm_recording_pick_path": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm.recording.dialog",
+    "bridgeLocalSlaMs": 125000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "pgm_recording_start": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm.recording",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "pgm_recording_stop": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "pgm.recording",
+    "bridgeLocalSlaMs": 30000,
+    "replayPolicy": "after_state_check"
+  },
+  "meeting_program_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_program_sessions": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "meeting_program_offer": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.program",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "meeting_program_close": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "meeting.program",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "same_request_id_only"
+  },
+  "companion_configure": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "companion",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "companion_disconnect": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "companion",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "after_state_check"
+  },
+  "companion_get_status": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "companion_list_buttons": {
+    "executionMode": "read_only",
+    "responseMode": "sync",
+    "concurrencyKey": "read_only",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "always"
+  },
+  "companion_press": {
+    "executionMode": "side_effect",
+    "responseMode": "sync",
+    "concurrencyKey": "companion.press",
+    "bridgeLocalSlaMs": 8000,
+    "replayPolicy": "never"
+  }
+}

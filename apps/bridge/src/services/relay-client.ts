@@ -21,9 +21,11 @@ import {
 import { lookup } from "node:dns/promises";
 import net from "node:net";
 import { networkInterfaces } from "node:os";
+import { performance } from "node:perf_hooks";
 import { getRuntimeAppVersion } from "./runtime-app-version.js";
 import { describeRelaySocketError } from "./relay-socket-error.js";
 import { ReconnectScheduler } from "./shared/backoff.js";
+import { RelayDeliveryClock } from "./relay-delivery-clock.js";
 import { RelayResultOutbox } from "./relay-result-outbox.js";
 import {
   getNetworkFingerprint,
@@ -89,6 +91,25 @@ export class RelayCommandQueueOverflowError extends Error {
     this.name = "RelayCommandQueueOverflowError";
   }
 }
+
+/**
+ * The relay already told the caller that the command failed, so it must not
+ * run any more: the operator has seen the error and may have tried again.
+ */
+export class RelayCommandTooLateError extends Error {
+  readonly code = "command_too_late";
+
+  constructor() {
+    super("The command came too late and was not executed");
+    this.name = "RelayCommandTooLateError";
+  }
+}
+
+/** The acknowledgement needs time as well before the relay gives up. */
+const RELAY_ACK_RETURN_MARGIN_MS = 500;
+
+const isDuration = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0;
 
 const RELAY_PUBLIC_KEY_PEM =
   process.env.BRIDGE_RELAY_SIGNING_PUBLIC_KEY ||
@@ -395,7 +416,7 @@ type RelaySocketLikeT = {
   readyState: number;
   on(event: "open", listener: () => void): void;
   on(event: "message", listener: (data: WebSocket.Data) => void): void;
-  on(event: "ping", listener: () => void): void;
+  on(event: "ping", listener: (data?: Buffer) => void): void;
   on(event: "pong", listener: () => void): void;
   on(event: "close", listener: (code?: number, reason?: Buffer | string) => void): void;
   on(event: "error", listener: (error: Error) => void): void;
@@ -411,6 +432,8 @@ type RelayClientDepsT = {
   getEnrollmentPublicKey?: typeof getRelayBridgeEnrollmentPublicKey;
   signAuthChallenge?: typeof signRelayBridgeAuthChallenge;
   verifySignedCommand?: (message: RelayCommandMessage) => Promise<void>;
+  /** Steady clock in ms for deadlines; tests only. */
+  steadyNow?: () => number;
   isRelayCommand?: (command: string) => boolean;
   handleCommand?: (
     command: RelayCommand,
@@ -580,6 +603,7 @@ export class RelayClient {
   private bridgeName?: string;
   private readonly relaySessionId: string;
   private lastProcessedSequence = 0;
+  private readonly deliveryClock = new RelayDeliveryClock(() => this.steadyNow());
   private readonly commandResultCache = new Map<string, CommandResultCacheEntry>();
   private readonly inFlightCommandResults = new Map<
     string,
@@ -886,23 +910,29 @@ export class RelayClient {
     concurrencyKey: string,
     operation: () => Promise<T>,
     onStart: () => void,
+    startWithinMs?: number,
   ): Promise<T> {
     const lane = this.getSideEffectLane(concurrencyKey);
+    const queuedAt = this.steadyNow();
     return new Promise<T>((resolve, reject) => {
+      const runNext = () => {
+        lane.active = false;
+        const next = lane.queue.shift();
+        if (next) {
+          next();
+        } else {
+          this.sideEffectLanesByKey.delete(concurrencyKey);
+        }
+      };
       const run = () => {
+        if (isDuration(startWithinMs) && this.steadyNow() - queuedAt >= startWithinMs) {
+          reject(new RelayCommandTooLateError());
+          runNext();
+          return;
+        }
         lane.active = true;
         onStart();
-        operation()
-          .then(resolve, reject)
-          .finally(() => {
-            lane.active = false;
-            const next = lane.queue.shift();
-            if (next) {
-              next();
-            } else {
-              this.sideEffectLanesByKey.delete(concurrencyKey);
-            }
-          });
+        operation().then(resolve, reject).finally(runNext);
       };
 
       if (!lane.active) {
@@ -979,6 +1009,7 @@ export class RelayClient {
     sequence: number | undefined,
     payload?: Record<string, unknown>,
     operationId?: string,
+    startWithinMs?: number,
   ): Promise<{
     success: boolean;
     data?: unknown;
@@ -1029,7 +1060,7 @@ export class RelayClient {
     };
 
     if (policy.executionMode === "side_effect") {
-      return this.enqueueSideEffectCommand(laneKey, operation, onStart);
+      return this.enqueueSideEffectCommand(laneKey, operation, onStart, startWithinMs);
     }
 
     return this.enqueueReadOnlyCommand(operation, onStart);
@@ -1041,6 +1072,7 @@ export class RelayClient {
     sequence: number | undefined,
     payloadHash: string,
     payload?: Record<string, unknown>,
+    startWithinMs?: number,
   ): Promise<CommandResultMessage> {
     await Promise.resolve();
     let resultMessage: CommandResultMessage;
@@ -1050,6 +1082,8 @@ export class RelayClient {
         requestId,
         sequence,
         payload,
+        undefined,
+        startWithinMs,
       );
       resultMessage = {
         type: "command_result",
@@ -1068,7 +1102,8 @@ export class RelayClient {
         success: false,
         error: errorMessage,
         code:
-          error instanceof RelayCommandQueueOverflowError
+          error instanceof RelayCommandQueueOverflowError ||
+          error instanceof RelayCommandTooLateError
             ? error.code
             : undefined,
       };
@@ -1084,6 +1119,7 @@ export class RelayClient {
     sequence: number | undefined,
     payloadHash: string,
     payload?: Record<string, unknown>,
+    startWithinMs?: number,
   ): Promise<CommandResultMessage | OperationAcceptedMessage> {
     const policy = getRelayCommandPolicy(command);
     if (policy.responseMode !== "async") {
@@ -1093,6 +1129,7 @@ export class RelayClient {
         sequence,
         payloadHash,
         payload,
+        startWithinMs,
       );
     }
 
@@ -1423,6 +1460,7 @@ export class RelayClient {
         this.isConnecting = false;
         this.clearConnectTimer();
         this.linkOpenedAt = Date.now();
+        this.deliveryClock.reset();
         this.markRelayActivity("open");
         this.startRelayHeartbeat();
 
@@ -1435,7 +1473,10 @@ export class RelayClient {
         this.handleMessage(data);
       });
 
-      ws.on("ping", () => {
+      ws.on("ping", (data) => {
+        if (this.ws === ws && data && data.length > 0) {
+          this.deliveryClock.observe(Number(data.toString("utf-8")));
+        }
         this.markRelayActivity("ping");
       });
 
@@ -1721,12 +1762,30 @@ export class RelayClient {
       return;
     }
 
+    if (this.isDeliveredTooLate(message.meta)) {
+      const error = new RelayCommandTooLateError();
+      this.logger.warn(
+        `Dropped relay command that came too late: ${command} (requestId: ${message.requestId})`,
+      );
+      const result: CommandResultMessage = {
+        type: "command_result",
+        requestId: message.requestId,
+        success: false,
+        error: error.message,
+        code: error.code,
+      };
+      this.cacheCommandResult(message.requestId, sequence, command, payloadHash, result);
+      this.send(result);
+      return;
+    }
+
     const resultPromise = this.executeCommandToOutboundMessage(
       command,
       message.requestId,
       sequence,
       payloadHash,
       message.payload,
+      message.meta?.startWithinMs,
     );
     this.inFlightCommandResults.set(message.requestId, {
       command,
@@ -1746,6 +1805,21 @@ export class RelayClient {
     };
     this.send(receivedMessage);
     this.deliverAnswer(await resultPromise);
+  }
+
+  /** Local time that never jumps, unlike the wall clock. */
+  private steadyNow(): number {
+    return (this.deps.steadyNow ?? (() => performance.now()))();
+  }
+
+  /** True when the relay has given up on this command, or is about to. */
+  private isDeliveredTooLate(meta: RelayCommandMetaT | undefined): boolean {
+    if (!meta || !isDuration(meta.sentAtMs) || !isDuration(meta.deliverWithinMs)) {
+      return false;
+    }
+    const delayMs = this.deliveryClock.delayOf(meta.sentAtMs);
+    this.deliveryClock.observe(meta.sentAtMs);
+    return delayMs > Math.max(0, meta.deliverWithinMs - RELAY_ACK_RETURN_MARGIN_MS);
   }
 
   /**
