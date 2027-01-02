@@ -52,6 +52,8 @@ const getLogger = (): LoggerT => {
 
 /** How often the bridge-side session map is checked against the helper's live viewers. */
 const SESSION_RECONCILE_MS = 10_000;
+/** The helper reports nothing while it records; the file size is asked for. */
+const RECORDING_REFRESH_MS = 5_000;
 
 /**
  * After the input list changed, the helper gets this long to bring a replugged
@@ -190,6 +192,7 @@ export class PgmHelperManager {
   private eventLogOffset = 0;
   private eventLogTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
+  private recordingTimer: NodeJS.Timeout | null = null;
   private reacquireTimer: NodeJS.Timeout | null = null;
   private readonly sessions: PgmSessionManager;
   private readonly supervisor: ConnectionSupervisor<PgmWantedSourceT>;
@@ -729,7 +732,36 @@ export class PgmHelperManager {
 
   private setStatus(status: PgmStatusT, reason: string, force: boolean): void {
     this.status = { ...status, enabled: parsePgmEnv(this.deps.env).enabled };
+    this.updateRecordingRefresh();
     this.requestStatusPublish(reason, force);
+  }
+
+  /** Runs exactly while the status says that a recording is active. */
+  private updateRecordingRefresh(): void {
+    const recording = this.client !== null && this.status.recording?.active === true;
+    if (recording && !this.recordingTimer) {
+      this.recordingTimer = setInterval(() => {
+        void this.refreshRecordingStatus();
+      }, RECORDING_REFRESH_MS);
+      this.recordingTimer.unref?.();
+    } else if (!recording && this.recordingTimer) {
+      clearInterval(this.recordingTimer);
+      this.recordingTimer = null;
+    }
+  }
+
+  private async refreshRecordingStatus(): Promise<void> {
+    const client = this.client;
+    const status = await client?.status().catch(() => null);
+    if (this.client !== client || !client) {
+      // The helper ended meanwhile.
+      this.updateRecordingRefresh();
+      return;
+    }
+    // A stop that finished while this answer was on its way is newer.
+    if (status && this.status.recording?.active) {
+      this.setStatus(status, "recording_progress", false);
+    }
   }
 
   private requestStatusPublish(reason: string, force = false): void {

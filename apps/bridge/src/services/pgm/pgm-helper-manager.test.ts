@@ -143,6 +143,30 @@ describe("viewer session cleanup", () => {
     expect(manager.getSessions().sessions.map((s) => s.session_id).sort()).toEqual(["a", "c"]);
   });
 
+  it("keeps the recording size current while it records, and only then", async () => {
+    jest.useFakeTimers();
+    try {
+      const { manager, client } = runningManager(() => []);
+      let recording = { active: true, file_path: "/tmp/a.mp4", started_at_ms: 1, bytes: 0, error: null as string | null };
+      const status = jest.fn(async () => ({ ...idlePgmStatus(true), recording: { ...recording } }));
+      Object.assign(client, { status, recordingStart: jest.fn(async () => undefined), recordingStop: jest.fn(async () => undefined) });
+
+      await manager.recordingStart("/tmp/a.mp4");
+      expect(manager.getStatus().recording?.bytes).toBe(0);
+      recording.bytes = 5_000_000;
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(manager.getStatus().recording?.bytes).toBe(5_000_000);
+
+      recording = { ...recording, active: false };
+      await manager.recordingStop();
+      status.mockClear();
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(status).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("reconciles periodically against the helper's session list", async () => {
     const { manager } = runningManager(() => [{ viewer_id: "b", state: "connecting" }]);
     await manager.offer(offer("a"));
