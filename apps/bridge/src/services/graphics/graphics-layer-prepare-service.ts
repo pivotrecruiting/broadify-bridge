@@ -51,7 +51,7 @@ export async function prepareLayerForRender(
   }
 
   for (const asset of sanitizedBundle.assets || []) {
-    await assetRegistry.storeAsset(asset);
+    await assetRegistry.storeAsset(asset, assetIds);
   }
 
   for (const assetId of assetIds) {
@@ -81,5 +81,6 @@ export async function prepareLayerForRender(
     backgroundMode: enforcedBackground,
     values: initialValues,
     bindings,
+    assetIds: Array.from(assetIds),
   };
 }

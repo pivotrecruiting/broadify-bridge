@@ -95,7 +95,7 @@ nutzen dieselbe Funktion.
 - Template‑Sanitizing: `apps/bridge/src/services/graphics/template-sanitizer.ts`
   - Blockiert Scripts, Inline‑Events, externe URLs, `@import`, etc.
 - Asset‑Handling: `apps/bridge/src/services/graphics/asset-registry.ts`
-  - Größenlimits, Asset‑Manifest, `asset://`‑Protokoll im Renderer
+  - Größenlimits, Aufräumen nach letzter Benutzung, Asset‑Manifest, `asset://`‑Protokoll im Renderer
 - IPC‑Sicherheit Renderer:
   - Token‑Handshake, Payload‑Limits
   - Lokal gebunden an `127.0.0.1`

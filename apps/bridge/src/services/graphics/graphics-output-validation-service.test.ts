@@ -65,7 +65,13 @@ describe("validateOutputTargets", () => {
   });
 
   describe("key_fill_sdi", () => {
-    it("throws when output1Id or output2Id is missing", async () => {
+    it("refuses Key & Fill NDI, which no adapter can send", async () => {
+    await expect(
+      validateOutputTargets("key_fill_ndi", { ndiStreamName: "Broadify" })
+    ).rejects.toThrow("not available");
+  });
+
+  it("throws when output1Id or output2Id is missing", async () => {
       await expect(
         validateOutputTargets("key_fill_sdi", { output1Id: "p1" })
       ).rejects.toThrow("Output 1 and Output 2 are required");

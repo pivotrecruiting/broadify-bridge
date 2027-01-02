@@ -159,13 +159,13 @@ describe("layer box", () => {
   /** Loads the generated document into jsdom and returns its page API. */
   const loadRuntime = (renderScale = 1): RuntimeWindowT => {
     const html = buildSingleWindowDocument(renderScale, null);
-    const scriptStart = html.indexOf("<script>");
+    const scriptStart = html.indexOf("<script nonce=");
     document.body.innerHTML = html.slice(
       html.indexOf("<body>") + "<body>".length,
       scriptStart,
     );
     new Function(
-      html.slice(scriptStart + "<script>".length, html.lastIndexOf("</script>")),
+      html.slice(html.indexOf(">", scriptStart) + 1, html.lastIndexOf("</script>")),
     )();
     return window as unknown as RuntimeWindowT;
   };
@@ -207,6 +207,40 @@ describe("layer box", () => {
   afterEach(() => {
     jest.restoreAllMocks();
     document.body.innerHTML = "";
+  });
+
+  it("fills placeholders in text and shows values as text", () => {
+    const runtime = loadRuntime();
+    runtime.__createLayer({
+      ...layer({ html: '<div data-root="graphic"><b>{{name}}</b> ({{ info.role }}){{none}}</div>' }),
+      values: { name: "<i>A</i> & Co", info: { role: "Host" } },
+    } as LayerPayloadT);
+
+    const root = graphicRootOf(hostOf());
+    expect(root.textContent).toBe("<i>A</i> & Co (Host)");
+    expect(root.querySelector("i")).toBeNull();
+  });
+
+  it("fills them again when the values change", () => {
+    const runtime = loadRuntime() as RuntimeWindowT & {
+      __updateValues: (layerId: string, values: Record<string, unknown>) => void;
+    };
+    runtime.__createLayer({ ...layer({ html: "<p>{{name}}</p>" }), values: { name: "A" } } as LayerPayloadT);
+    runtime.__updateValues("layer-1", { name: "B" });
+    expect(graphicRootOf(hostOf()).textContent).toBe("B");
+  });
+
+  it("does not let a placeholder become part of the markup", () => {
+    const runtime = loadRuntime();
+    runtime.__createLayer({
+      ...layer({ html: '<b data-{{z}}x="1"></b><i title="{{name}}"></i><style>.a { color: {{name}}; }</style>' }),
+      values: { name: "red" },
+    } as LayerPayloadT);
+
+    const root = graphicRootOf(hostOf());
+    expect(root.querySelector("b")?.hasAttribute("data-x")).toBe(false);
+    expect(root.querySelector("i")?.getAttribute("title")).toBe("{{name}}");
+    expect(root.querySelector("style")?.textContent).toContain("{{name}}");
   });
 
   it("is the 1920x1080 baseline for a layer without a canvas, as before", () => {

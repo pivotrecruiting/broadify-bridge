@@ -97,7 +97,7 @@ opak, kein Alpha):
 
 **Grenzen/Ausbau:** 8-bit-HDMI + Kantenglättung kann Farbsäume erzeugen; der
 sauberste Weg wäre NDI mit Alphakanal (Geräte-Firmware ≥ 1.3.02), die Bridge
-hat aber bewusst noch keinen NDI-Ausgang (`key_fill_ndi` ist Stub). Ein frei
+hat aber bewusst noch keinen NDI-Ausgang (`key_fill_ndi` wird abgelehnt). Ein frei
 konfigurierbarer `clearColor` existiert im Renderer-Contract und ist als
 Ausbaustufe notiert.
 

@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { getStandardAnimationCss } from "./animation-css.js";
 import { getApplyLayoutRuntimeScript } from "./layout-runtime.js";
+import { buildRendererPagePolicy } from "./page-security.js";
+import { getPlaceholderRuntimeScript } from "./placeholder-runtime.js";
 
 // Design baseline for templates (format-agnostic rendering): the box of a
 // layer that carries no canvas of its own.
@@ -31,14 +34,18 @@ export function resolveBackgroundCssColor(mode: string | null | undefined): stri
 export function buildSingleWindowDocument(
   renderScale = 1,
   initialBackgroundMode: string | null = null,
+  meetingPlane = false,
 ): string {
   const standardCss = JSON.stringify(getStandardAnimationCss());
   const applyLayoutRuntimeScript = getApplyLayoutRuntimeScript(renderScale);
+  const placeholderRuntimeScript = getPlaceholderRuntimeScript();
   const perspectivePx = 1200 * renderScale;
+  const nonce = randomUUID();
   return `<!DOCTYPE html>
 <html>
   <head>
     <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="${buildRendererPagePolicy(nonce, meetingPlane)}" />
     <style>
       html, body {
         margin: 0;
@@ -69,7 +76,7 @@ export function buildSingleWindowDocument(
   <body>
     <div id="graphics-background"></div>
     <div id="graphics-root"></div>
-    <script>
+    <script nonce="${nonce}">
       const BASE_WIDTH = ${BASE_RENDER_WIDTH};
       const BASE_HEIGHT = ${BASE_RENDER_HEIGHT};
       const STANDARD_CSS = ${standardCss};
@@ -85,19 +92,7 @@ export function buildSingleWindowDocument(
           .replace(/'/g, "&#39;");
       };
 
-      const renderTemplate = (template, values) => {
-        // eslint-disable-next-line no-useless-escape
-        return template.replace(/{{\\s*([\\w.-]+)\\s*}}/g, (_match, key) => {
-          const value = key.split(".").reduce((acc, part) => {
-            if (acc && typeof acc === "object" && part in acc) {
-              return acc[part];
-            }
-            return undefined;
-          }, values);
-          return escapeHtml(value);
-        });
-      };
-
+${placeholderRuntimeScript}
       const getRootElement = (root) => {
         return (root && root.querySelector('[data-root="graphic"]')) || root;
       };
@@ -355,7 +350,8 @@ ${applyLayoutRuntimeScript}
 
         const container = layer.container;
         if (layer.hasPlaceholders) {
-          container.innerHTML = renderTemplate(layer.template, nextValues);
+          container.innerHTML = layer.template;
+          fillPlaceholders(container, nextValues);
         }
 
         const rootElement = getRootElement(container);

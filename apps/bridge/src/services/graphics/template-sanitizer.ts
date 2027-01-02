@@ -41,6 +41,81 @@ const ANIMATED_FILTER_PATTERN = /@(keyframes|-\w+-keyframes)[\s\S]*filter\s*:/i;
 const LARGE_BLUR_PX = 24;
 const LARGE_BOX_SHADOW_PX = 80;
 
+/** Named character references for the characters of URLs and at-rules. */
+const NAMED_REFERENCES: Record<string, string> = {
+  amp: "&",
+  apos: "'",
+  bsol: "\\",
+  colon: ":",
+  commat: "@",
+  lpar: "(",
+  newline: "\n",
+  period: ".",
+  quot: '"',
+  rpar: ")",
+  semi: ";",
+  sol: "/",
+  tab: "\t",
+};
+const HTML_REFERENCE_PATTERN =
+  /&(?:#x([0-9a-f]+)|#([0-9]+)|(amp|apos|bsol|colon|commat|lpar|newline|period|quot|rpar|semi|sol|tab));?/gi;
+const CSS_ESCAPE_PATTERN = /\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|\r?\n|([^\n\r\f0-9a-f]))/gi;
+// A scheme is enough for the browser ("http:host" loads from host), and it
+// reads "\\" like "/". Only in URL-bearing positions, so prose is not hit.
+const LOOSE_URL_PATTERN =
+  /(?:\b(?:src|href|poster|srcset|action|formaction|xlink:href)\s*=|url\()\s*["']?\s*(?:(?:https?|wss?|ftp|file|blob):|[\\/]{2})/i;
+
+const fromCodePoint = (hex: string | undefined, decimal?: string): string => {
+  const code = hex ? Number.parseInt(hex, 16) : Number(decimal);
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+};
+
+/**
+ * The forms in which the browser reads a template: character references
+ * resolved, CSS escapes resolved, and without the line breaks and tabs it
+ * drops from URLs. The checks run on these in addition to the original.
+ */
+function getDecodedForms(text: string): string[] {
+  const withoutReferences = text.replace(
+    HTML_REFERENCE_PATTERN,
+    (_match, hex?: string, decimal?: string, name?: string) =>
+      name
+        ? (NAMED_REFERENCES[name.toLowerCase()] ?? "")
+        : fromCodePoint(hex, decimal)
+  );
+  const withoutEscapes = withoutReferences.replace(
+    CSS_ESCAPE_PATTERN,
+    (_match, hex?: string, char?: string) =>
+      hex ? fromCodePoint(hex) : (char ?? "")
+  );
+  return [withoutReferences, withoutEscapes].map((form) =>
+    form.replace(/[\t\n\r]/g, "")
+  );
+}
+
+/**
+ * Apply the URL and import rules to the decoded forms of a template.
+ *
+ * @param html Raw HTML template string.
+ * @param css Raw CSS template string.
+ */
+function assertDecodedFormsAllowed(html: string, css: string): void {
+  for (const form of [...getDecodedForms(html), ...getDecodedForms(css)]) {
+    if (JAVASCRIPT_URL_PATTERN.test(form)) {
+      throw new Error("Template contains javascript: URLs");
+    }
+    const scannable = form
+      .replace(W3_NAMESPACE_ATTRIBUTE_PATTERN, " ")
+      .replace(SAFE_DATA_IMAGE_PATTERN, "");
+    if (EXTERNAL_URL_PATTERN.test(scannable) || LOOSE_URL_PATTERN.test(scannable)) {
+      throw new Error("Template contains external URLs");
+    }
+    if (IMPORT_PATTERN.test(form)) {
+      throw new Error("Template contains @import rules");
+    }
+  }
+}
+
 export type TemplateValidationResultT = {
   assetIds: Set<string>;
   warnings: string[];
@@ -111,6 +186,10 @@ export function sanitizeTemplateCss(css: string): string {
 /**
  * Validate HTML/CSS templates against a safe subset.
  *
+ * The web app checks the same when a template is saved
+ * (`lib/graphics-template-security.ts`); both run the cases in
+ * `template-security-cases.json`, which has to stay the same in both repos.
+ *
  * @param html Raw HTML template string.
  * @param css Raw CSS template string.
  * @returns Validation result with referenced asset ids.
@@ -165,6 +244,7 @@ export function validateTemplate(html: string, css: string): TemplateValidationR
   if (IMPORT_PATTERN.test(css)) {
     throw new Error("Template CSS contains @import rules");
   }
+  assertDecodedFormsAllowed(html, css);
 
   const assetIds = new Set<string>();
   const warnings: string[] = [];

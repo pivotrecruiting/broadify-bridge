@@ -19,6 +19,8 @@ export type GraphicsLayerStateT = {
   bindings: TemplateBindingsT;
   schema: Record<string, unknown>;
   defaults: Record<string, unknown>;
+  /** Assets the template refers to. */
+  assetIds?: string[];
   presetId?: string;
   // Reporting-only preset id (see GraphicsSendSchema.reportPresetId): surfaces in
   // status/activePresets but never drives preset ownership.
@@ -39,6 +41,7 @@ export type PreparedLayerT = GraphicsSendPayloadT & {
   backgroundMode: GraphicsBackgroundModeT;
   values: Record<string, unknown>;
   bindings: TemplateBindingsT;
+  assetIds?: string[];
 };
 
 export type GraphicsOutputStatusT =

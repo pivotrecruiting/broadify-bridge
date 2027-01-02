@@ -61,6 +61,7 @@ import {
   GraphicsOutputTransitionError,
   GraphicsOutputTransitionService,
 } from "./graphics-output-transition-service.js";
+import { assetRegistry } from "./asset-registry.js";
 import { prepareLayerForRender } from "./graphics-layer-prepare-service.js";
 import {
   summarizeRawPayload,
@@ -260,6 +261,9 @@ export class GraphicsManager {
     this.outputAdapter = new StubOutputAdapter();
     const selectOutputAdapter =
       this.deps.selectOutputAdapter ?? defaultSelectOutputAdapter;
+    assetRegistry.registerUsage(() =>
+      Array.from(this.layers.values()).flatMap((layer) => layer.assetIds ?? []),
+    );
     this.presetService = new GraphicsPresetService({
       layers: this.layers,
       categoryToLayer: this.categoryToLayer,

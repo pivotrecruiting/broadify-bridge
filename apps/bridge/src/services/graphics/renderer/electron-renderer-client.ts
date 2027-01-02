@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { GraphicsError } from "../graphics-errors.js";
 import type { GraphicsLayoutT } from "../graphics-schemas.js";
 import { getBridgeContext, type LoggerLikeT } from "../../bridge-context.js";
 import {
@@ -92,7 +93,7 @@ export class ElectronRendererClient implements GraphicsRenderer {
   private ipcToken: string | null = null;
   private ipcAuthenticated = false;
   // Commands queued before IPC handshake is complete.
-  private pendingCommands: Array<Record<string, unknown>> = [];
+  private pendingCommands: Buffer[] = [];
   private stdoutBuffer = "";
   private stderrBuffer = "";
   private rendererConfigured = false;
@@ -335,7 +336,13 @@ export class ElectronRendererClient implements GraphicsRenderer {
     await this.ensureReady();
     await this.ensureRendererConfigured();
     this.latestLayers.set(input.layerId, { ...input });
-    this.sendCreateLayer(input);
+    try {
+      this.sendCreateLayer(input);
+    } catch (error) {
+      // Not on air, so a restarted renderer must not try it again either.
+      this.latestLayers.delete(input.layerId);
+      throw error;
+    }
   }
 
   private sendCreateLayer(input: GraphicsRenderLayerInputT): void {
@@ -727,7 +734,11 @@ export class ElectronRendererClient implements GraphicsRenderer {
     }
     this.layersLost = false;
     for (const layer of this.latestLayers.values()) {
-      this.sendCreateLayer(layer);
+      try {
+        this.sendCreateLayer(layer);
+      } catch {
+        // Logged by sendCommand. The other layers still have to come back.
+      }
     }
   }
 
@@ -1345,45 +1356,47 @@ export class ElectronRendererClient implements GraphicsRenderer {
     })());
   }
 
+  /**
+   * Send a command to the renderer, or keep it until the renderer is connected.
+   *
+   * @param message Command to send.
+   * @throws When the command does not fit into an IPC packet. The caller must
+   *   hear about it: nothing would appear on the output.
+   */
   private sendCommand(message: Record<string, unknown>): void {
     const payload = this.ipcToken
       ? { ...message, token: this.ipcToken }
       : message;
-    if (!this.ipcSocket || !this.ipcAuthenticated) {
-      this.pendingCommands.push(payload);
-      return;
-    }
+    let packet: Buffer;
     try {
-      this.ipcSocket.write(encodeIpcPacket(payload));
+      packet = encodeIpcPacket(payload);
     } catch (error) {
-      const messageText = error instanceof Error ? error.message : String(error);
+      const reason = error instanceof Error ? error.message : String(error);
       this.logStructured(
         "warn",
-        { component: "graphics-renderer" },
-        `[GraphicsRenderer IPC] Failed to encode command: ${messageText}`,
+        { component: "graphics-renderer", type: message.type, layerId: message.layerId },
+        `[GraphicsRenderer IPC] Failed to encode command: ${reason}`,
+      );
+      throw new GraphicsError(
+        "graphics_error",
+        reason === "ipc_header_exceeds_limit"
+          ? "The graphic is too large to be shown"
+          : `The graphic could not be sent to the renderer: ${reason}`,
       );
     }
+    if (!this.ipcSocket || !this.ipcAuthenticated) {
+      this.pendingCommands.push(packet);
+      return;
+    }
+    this.ipcSocket.write(packet);
   }
 
   private flushPendingCommands(): void {
     if (!this.ipcSocket || !this.ipcAuthenticated) {
       return;
     }
-    while (this.pendingCommands.length > 0) {
-      const message = this.pendingCommands.shift();
-      if (!message) {
-        continue;
-      }
-      try {
-        this.ipcSocket.write(encodeIpcPacket(message));
-      } catch (error) {
-        const messageText = error instanceof Error ? error.message : String(error);
-        this.logStructured(
-          "warn",
-          { component: "graphics-renderer" },
-          `[GraphicsRenderer IPC] Failed to flush command: ${messageText}`,
-        );
-      }
+    for (const packet of this.pendingCommands.splice(0)) {
+      this.ipcSocket.write(packet);
     }
   }
 }

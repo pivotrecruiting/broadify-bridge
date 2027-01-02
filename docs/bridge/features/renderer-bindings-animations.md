@@ -37,7 +37,7 @@ sequenceDiagram
 - Klassen werden mit `state-enter/state-exit` kombiniert.
 
 ## Renderer‑Anwendung
-- `window.__applyValues` setzt Template‑HTML (falls `{{ }}` vorhanden)
+- `window.__applyValues` setzt Template‑HTML und ersetzt danach `{{ }}` in den Textknoten (falls vorhanden)
 - Text‑Bindings werden über `data-bid` gesetzt
 - CSS‑Variablen werden direkt auf `:root` gesetzt
 - Animation‑Class wird dem Root‑Element zugewiesen

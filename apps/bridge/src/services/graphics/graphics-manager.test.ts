@@ -14,6 +14,7 @@ const mockAssetGetMap = jest.fn().mockReturnValue({});
 const mockAssetInit = jest.fn().mockResolvedValue(undefined);
 jest.mock("./asset-registry.js", () => ({
   assetRegistry: {
+    registerUsage: jest.fn(),
     initialize: () => mockAssetInit(),
     storeAsset: (...args: unknown[]) => mockAssetStore(...args),
     getAsset: (id: string) => mockAssetGet(id),
@@ -914,7 +915,7 @@ describe("GraphicsManager", () => {
       expect(outputSupervisor.start).not.toHaveBeenCalled();
     });
 
-    it.each(["browser_input", "framebus", "key_fill_ndi"] as const)(
+    it.each(["browser_input", "framebus"] as const)(
       "applies a saved %s output at start: it has no device to wait for",
       async (outputKey) => {
         const persistedConfig = { ...createValidConfig(), outputKey, targets: {} };

@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { getStandardAnimationCss } from "./renderer/animation-css.js";
 import { getApplyLayoutRuntimeScript } from "./renderer/layout-runtime.js";
+import { buildBrowserInputPagePolicy } from "./renderer/page-security.js";
+import { getPlaceholderRuntimeScript } from "./renderer/placeholder-runtime.js";
 
 /**
  * Build the HTML document served to the vMix browser input.
@@ -10,11 +13,14 @@ import { getApplyLayoutRuntimeScript } from "./renderer/layout-runtime.js";
 export function buildBrowserInputPageHtml(): string {
   const standardCss = JSON.stringify(getStandardAnimationCss());
   const applyLayoutRuntimeScript = getApplyLayoutRuntimeScript();
+  const placeholderRuntimeScript = getPlaceholderRuntimeScript();
+  const nonce = randomUUID();
 
   return `<!DOCTYPE html>
 <html>
   <head>
     <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="${buildBrowserInputPagePolicy(nonce)}" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta http-equiv="Cache-Control" content="no-store" />
     <title>Broadify Browser Input</title>
@@ -43,7 +49,7 @@ export function buildBrowserInputPageHtml(): string {
   <body>
     <div id="graphics-background"></div>
     <div id="graphics-root"></div>
-    <script>
+    <script nonce="${nonce}">
       const STANDARD_CSS = ${standardCss};
       const SNAPSHOT_URL = "/graphics/browser-input/state";
       const WS_PATH = "/graphics/browser-input/ws";
@@ -60,18 +66,7 @@ export function buildBrowserInputPageHtml(): string {
           .replace(/'/g, "&#39;");
       };
 
-      const renderTemplate = (template, values) => {
-        return template.replace(/{{\\s*([\\w.-]+)\\s*}}/g, (_match, key) => {
-          const value = key.split(".").reduce((acc, part) => {
-            if (acc && typeof acc === "object" && part in acc) {
-              return acc[part];
-            }
-            return undefined;
-          }, values);
-          return escapeHtml(value);
-        });
-      };
-
+${placeholderRuntimeScript}
       const getRootElement = (root) => {
         return (root && root.querySelector('[data-root="graphic"]')) || root;
       };
@@ -336,7 +331,8 @@ ${applyLayoutRuntimeScript}
         layer.bindings = nextBindings;
 
         if (layer.hasPlaceholders) {
-          layer.container.innerHTML = renderTemplate(layer.template, nextValues);
+          layer.container.innerHTML = layer.template;
+          fillPlaceholders(layer.container, nextValues);
         }
 
         const rootElement = getRootElement(layer.container);

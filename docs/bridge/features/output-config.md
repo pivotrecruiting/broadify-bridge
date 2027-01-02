@@ -49,8 +49,7 @@ Diese Doku beschreibt, wie Outputs konfiguriert, validiert und für Hardware‑A
     auf die Hintergrundfarbe; Default Grün, siehe
     `docs/integration/rodecaster-video-integration.md`
 - `key_fill_ndi`
-  - NDI Streamname optional (derzeit nicht validiert)
-  - Output‑Adapter ist aktuell Stub (NDI nicht implementiert)
+  - Nicht verfügbar: Die Bridge lehnt den Ausgang mit `output_config_error` ab. Eine gespeicherte NDI‑Konfiguration aus früheren Versionen wird beim Start übergangen (Warnung im Log).
 - `stub`
   - Keine Targets erforderlich
 

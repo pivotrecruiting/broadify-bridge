@@ -16,7 +16,12 @@ export type AssetRecordT = {
   size: number;
   filePath: string;
   createdAt: string;
+  /** Last time a graphic used it; missing in manifests of earlier versions. */
+  lastUsedAt?: string;
 };
+
+/** Assets that layers on air refer to. */
+export type AssetUsageT = () => Iterable<string>;
 
 function getExtensionFromMime(mime: string): string {
   const normalized = mime.toLowerCase();
@@ -43,6 +48,7 @@ export class AssetRegistry {
   private assetsDir: string | null = null;
   private manifestPath: string | null = null;
   private totalBytes = 0;
+  private readonly usages = new Set<AssetUsageT>();
 
   /**
    * Initialize registry and load manifest from disk.
@@ -59,12 +65,26 @@ export class AssetRegistry {
   }
 
   /**
-   * Store or update an asset.
+   * Tell the registry which assets must stay, whatever their age.
+   *
+   * @param usage Called whenever space is needed.
+   */
+  registerUsage(usage: AssetUsageT): void {
+    this.usages.add(usage);
+  }
+
+  /**
+   * Store or update an asset. Makes room by removing the assets that were not
+   * used for the longest time.
    *
    * @param asset Asset payload (may include base64 data).
+   * @param keep Further assets the same graphic needs.
    * @returns Persisted asset record with file path and metadata.
    */
-  async storeAsset(asset: GraphicsAssetT): Promise<AssetRecordT> {
+  async storeAsset(
+    asset: GraphicsAssetT,
+    keep: Iterable<string> = [],
+  ): Promise<AssetRecordT> {
     if (!this.assetsDir || !this.manifestPath) {
       await this.initialize();
     }
@@ -74,6 +94,7 @@ export class AssetRegistry {
       if (!existing) {
         throw new Error(`Asset not found: ${asset.assetId}`);
       }
+      existing.lastUsedAt = new Date().toISOString();
       return existing;
     }
 
@@ -82,11 +103,10 @@ export class AssetRegistry {
       throw new Error(`Asset ${asset.assetId} exceeds 10MB limit`);
     }
 
-    const nextTotal =
-      this.totalBytes - (existing?.size || 0) + buffer.byteLength;
-    if (nextTotal > MAX_TOTAL_BYTES) {
-      throw new Error("Total asset storage exceeds 100MB limit");
-    }
+    await this.makeRoom(
+      buffer.byteLength - (existing?.size || 0),
+      new Set([asset.assetId, ...keep]),
+    );
 
     const extension = getExtensionFromMime(asset.mime);
     const fileName = `${asset.assetId}${extension}`;
@@ -100,10 +120,11 @@ export class AssetRegistry {
       size: buffer.byteLength,
       filePath,
       createdAt: existing?.createdAt || new Date().toISOString(),
+      lastUsedAt: new Date().toISOString(),
     };
 
     this.assets.set(asset.assetId, record);
-    this.totalBytes = nextTotal;
+    this.totalBytes += buffer.byteLength - (existing?.size || 0);
 
     await this.persistManifest();
 
@@ -131,6 +152,62 @@ export class AssetRegistry {
       entries[assetId] = { filePath: record.filePath, mime: record.mime };
     }
     return entries;
+  }
+
+  /**
+   * Remove the least recently used assets until the additional bytes fit.
+   *
+   * @param additionalBytes Bytes the next asset adds.
+   * @param keep Assets that must stay besides those on air.
+   * @throws When the assets in use alone leave too little room. Nothing is
+   *   removed in that case.
+   */
+  private async makeRoom(
+    additionalBytes: number,
+    keep: ReadonlySet<string>,
+  ): Promise<void> {
+    let excess = this.totalBytes + additionalBytes - MAX_TOTAL_BYTES;
+    if (excess <= 0) {
+      return;
+    }
+
+    const inUse = new Set(keep);
+    for (const usage of this.usages) {
+      for (const assetId of usage()) {
+        inUse.add(assetId);
+      }
+    }
+    const lastUse = (record: AssetRecordT): string =>
+      record.lastUsedAt ?? record.createdAt;
+    const candidates = Array.from(this.assets.values())
+      .filter((record) => !inUse.has(record.assetId))
+      .sort((a, b) => lastUse(a).localeCompare(lastUse(b)));
+
+    const removed: AssetRecordT[] = [];
+    for (const record of candidates) {
+      if (excess <= 0) {
+        break;
+      }
+      removed.push(record);
+      excess -= record.size;
+    }
+    if (excess > 0) {
+      throw new Error("The images of the graphics on air exceed the 100MB limit");
+    }
+
+    for (const record of removed) {
+      this.assets.delete(record.assetId);
+      this.totalBytes -= record.size;
+      await fs.rm(record.filePath, { force: true }).catch((error: unknown) => {
+        // The entry is gone either way; a file that stays only costs space.
+        getBridgeContext().logger.warn(
+          `[Graphics] Could not delete asset file: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }
+    getBridgeContext().logger.info(
+      `[Graphics] Removed ${removed.length} unused assets to make room`,
+    );
   }
 
   private async loadManifest(): Promise<void> {

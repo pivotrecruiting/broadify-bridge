@@ -17,7 +17,7 @@ Diese Doku beschreibt, wie Assets gespeichert und geladen werden, sowie die Sich
 - Struktur: `graphics-assets/` + `assets.json` Manifest.
 - Größenlimits:
   - Pro Asset: 10 MB
-  - Gesamt: 100 MB
+  - Gesamt: 100 MB. Reicht der Platz nicht, entfernt die Registry die am längsten nicht benutzten Assets (`lastUsedAt` im Manifest, ersatzweise `createdAt`) samt Datei. Assets der Ebenen auf Sendung (Studio und Meeting) und der Grafik, die gerade vorbereitet wird, bleiben immer. Reicht es auch dann nicht, schlägt das Senden fehl und nichts wird gelöscht.
 
 ### Asset‑IDs
 - `assetId` muss `[a-zA-Z0-9_-]+` matchen.
@@ -47,17 +47,27 @@ Blockiert werden:
 - `javascript:` URLs
 - Externe URLs (`http://`, `https://`, `ws://`, `wss://`, `data:`, `file:`, `ftp:`, `blob:`)
 - Protokoll‑relative URLs (`//host/...`) in URL‑tragenden Positionen: HTML‑Attribute `src`, `href`, `poster`, `srcset`, `action`, `formaction`, `xlink:href` sowie CSS `url(//…)` (auch mit Whitespace/Quotes). Prosa wie `a // b` oder `content: "//"` in CSS bleibt erlaubt.
-- `@import` in CSS
+- `@import` in CSS und HTML
 - `</style>` Sequenzen (Style Breakout)
+
+Die Regeln für `javascript:`, externe URLs, protokoll‑relative URLs und `@import` laufen zusätzlich über die aufgelöste Form der Vorlage, also so, wie der Browser sie liest: Zeichenreferenzen (`&#104;`, `&colon;`) und CSS‑Escapes (`\68`) aufgelöst, Zeilenumbrüche und Tabs entfernt.
 
 Bewusste Ausnahmen vom URL‑Scan (nur diese Formen):
 - `xmlns="http://www.w3.org/..."` / `xmlns:*` / `xml:*` Attribute mit w3.org‑Host (Namespace‑Identifier für Inline‑SVG, werden nie geladen).
 - `data:image/(png|jpeg|gif|webp|avif);base64,…` (eingebettete Raster‑Logos). `data:text/html` und `data:image/svg+xml` bleiben blockiert. Ab 256 KB eingebetteter Bilddaten gibt es eine Warnung.
 
-Der Renderer lädt Templates als `data:text/html` (`electron-renderer-entry.ts`), wodurch protokoll‑relative URLs dort voraussichtlich nicht auflösen. Das ist eine Mitigation, keine Garantie: Der Sanitizer ist das einzige Gate und blockiert diese Vektoren unabhängig davon (Defense in Depth).
+### Platzhalter
+`{{key}}` wird nur in Textknoten ersetzt, nachdem der Browser die Vorlage gelesen hat (`renderer/placeholder-runtime.ts`, gleich im Offscreen‑Renderer und auf der Browser‑Input‑Seite). Werte erscheinen als Text. In Attributen, Tag‑Namen und `<style>` bleibt `{{key}}` stehen; dafür gibt es `data-bid` und CSS‑Variablen.
+
+### Seitenrichtlinie und Anfragen des Renderers
+Beide Seiten tragen eine Content Security Policy mit Nonce (`renderer/page-security.ts`): Es läuft nur das Skript der Seite. Der Renderer filtert zusätzlich jede Anfrage:
+- Studio: nur `asset:` und `data:`.
+- Meeting‑Ebenen: dazu `https:`, `wss:` und `blob:` für die Browser‑Quelle sowie die Videos der Bridge unter `http://127.0.0.1:<Port>/meeting/media/`.
+
+Weitere Fenster, Navigation und Berechtigungsanfragen (Kamera, Mikrofon usw.) sind abgelehnt.
 
 ### Parität Bridge ↔ Webapp
-Die Webapp prüft Templates beim Speichern mit einem eigenen Validator (`lib/graphics-template-security.ts` im Repo `broadify-webapp`). Er spiegelt den Bridge‑Sanitizer: Die URL‑Muster (`ws://`, `wss://`, `blob:`, protokoll‑relative URLs), `<base>`, Meta‑Refresh, die Ausnahmen für w3.org‑`xmlns` und `data:image/*;base64` sowie die Prüfreihenfolge sind von dort kopiert. Beide Regelwerke müssen gemeinsam geändert werden; maßgeblich zur Laufzeit ist die Bridge.
+Die Webapp prüft Templates beim Speichern mit einem eigenen Validator (`lib/graphics-template-security.ts` im Repo `broadify-webapp`). Er spiegelt den Bridge‑Sanitizer: Die URL‑Muster (`ws://`, `wss://`, `blob:`, protokoll‑relative URLs), `<base>`, Meta‑Refresh, die Ausnahmen für w3.org‑`xmlns` und `data:image/*;base64` sowie die Prüfreihenfolge sind von dort kopiert. Beide Regelwerke müssen gemeinsam geändert werden. Die Fälle in `template-security-cases.json` liegen in beiden Repos und laufen dort in den Tests; maßgeblich zur Laufzeit ist die Bridge.
 
 Die Bridge‑Fehlermeldungen (`Template HTML contains <base> tags`, `Template HTML contains meta refresh`, `Template contains protocol-relative URLs`, `Template contains external URLs`) werden über den Prepare‑Pfad (`graphics-layer-prepare-service.ts`) als Validation Error zurückgegeben.
 
@@ -71,7 +81,7 @@ Die Bridge‑Fehlermeldungen (`Template HTML contains <base> tags`, `Template HT
 
 ## Fehlerbilder
 - Asset nicht vorhanden → Validation Error (`Missing asset reference`)
-- Asset zu groß → Error (10MB/100MB Limits)
+- Asset zu groß → Error (10 MB), zu viele Assets auf Sendung → Error (100 MB)
 - Template enthält unsichere Tags/URLs → Validation Error
 
 ## Relevante Dateien

@@ -125,6 +125,14 @@ export class GraphicsRuntimeInitService {
     if (!persisted) {
       return { persistedApplyFailed: false, persistedConfig: null };
     }
+    if (persisted.outputKey === "key_fill_ndi") {
+      // Earlier versions accepted it and showed nothing. There is nothing to
+      // wait for, so it must not go to the output supervisor.
+      getBridgeContext().logger.warn(
+        "[Graphics] Saved output Key & Fill NDI is not available; choose another output"
+      );
+      return { persistedApplyFailed: false, persistedConfig: null };
+    }
 
     this.deps.setOutputConfig(persisted);
     this.deps.applyFrameBusConfig(persisted);

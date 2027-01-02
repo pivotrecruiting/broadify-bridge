@@ -130,6 +130,7 @@ export function storePreparedLayerState(
     bindings: params.data.bindings,
     schema: { ...(params.data.bundle.schema || {}) },
     defaults: { ...(params.data.bundle.defaults || {}) },
+    assetIds: params.data.assetIds,
     presetId: params.data.presetId,
     reportPresetId: params.data.reportPresetId,
   });

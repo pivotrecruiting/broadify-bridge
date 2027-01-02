@@ -78,7 +78,7 @@ sequenceDiagram
 - 4‑Byte Big‑Endian Header‑Length\n
 - JSON‑Header enthält `type`, `token`, optional `bufferLength` + Metadaten\n
 - Danach optionaler Binary‑Payload (`bufferLength` Bytes)\n
-- Limits: Header 64KB, Payload 64MB, Max Frame Dimension 8192px
+- Limits: Header 8MB, Payload 64MB, Max Frame Dimension 8192px
 
 ## Startparameter (Renderer‑Process)
 - CLI: `--graphics-renderer --renderer-entry <path>`\n

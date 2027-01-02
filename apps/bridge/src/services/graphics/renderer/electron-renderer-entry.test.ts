@@ -43,6 +43,13 @@ const renderProcessGoneHandlers: Array<
 const unresponsiveHandlers: Array<() => void> = [];
 const responsiveHandlers: Array<() => void> = [];
 
+const mockSession = {
+  setPermissionRequestHandler: jest.fn(),
+  setPermissionCheckHandler: jest.fn(),
+  webRequest: { onBeforeRequest: jest.fn() },
+};
+const mockSetWindowOpenHandler = jest.fn();
+
 const mockBrowserWindow = jest.fn().mockImplementation(
   (options?: { width?: number; height?: number }) => {
   let contentSize = [options?.width ?? 1920, options?.height ?? 1080];
@@ -56,6 +63,8 @@ const mockBrowserWindow = jest.fn().mockImplementation(
     if (ev === "did-finish-load") lastDidFinishLoadHandler = fn;
   });
   const webContents = {
+    session: mockSession,
+    setWindowOpenHandler: mockSetWindowOpenHandler,
     on: jest.fn((ev: string, fn: (event: unknown, dirty: unknown, image: unknown) => void) => {
       if (ev === "paint") paintHandlers.push(fn);
       if (ev === "render-process-gone") {
@@ -2484,6 +2493,17 @@ describe("electron-renderer-entry", () => {
     );
     expect(mockSetFrameRate).toHaveBeenCalledWith(60);
     expect(mockInvalidate).toHaveBeenCalled();
+
+    // The window only shows graphics: no other pages, permissions or requests.
+    expect(mockSetWindowOpenHandler.mock.calls[0][0]()).toEqual({ action: "deny" });
+    const permission = jest.fn();
+    mockSession.setPermissionRequestHandler.mock.calls[0][0]({}, "media", permission);
+    expect(permission).toHaveBeenCalledWith(false);
+    const onRequest = mockSession.webRequest.onBeforeRequest.mock.calls[0][0];
+    const respond = jest.fn();
+    onRequest({ url: "http://127.0.0.1:8088/api", resourceType: "image" }, respond);
+    onRequest({ url: "asset://logo/", resourceType: "image" }, respond);
+    expect(respond.mock.calls).toEqual([[{ cancel: true }], [{ cancel: false }]]);
   });
 
   it("update_values sends __updateValues to webContents and invalidate", async () => {

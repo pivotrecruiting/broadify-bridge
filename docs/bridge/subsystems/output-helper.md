@@ -154,7 +154,7 @@ Wiederherstellung unter macOS (ADR-0012), warmer Wechsel und
 - `--self-test` bestätigt, dass der Windows-Loader inklusive `SDL2.dll` bis `main()`
   gelangt. Release-Smokes führen ihn aus Build, `win-unpacked`, MSI und NSIS je drei
   Mal aus; `SDL2.dll` und `onnxruntime.dll` werden signiert und explizit verifiziert.
-- `key_fill_ndi` hat aktuell keinen nativen Adapterpfad und landet im Stub-Adapter.
+- `key_fill_ndi` hat keinen nativen Adapterpfad und wird abgelehnt.
 
 ## Fehlerbilder
 - Helper nicht vorhanden/kein Execute‑Bit → configure() Fehler

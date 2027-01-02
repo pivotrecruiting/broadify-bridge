@@ -44,7 +44,7 @@ Antwort:
 
 ## Größenlimits
 - Der Relay begrenzt eine WebSocket-Nachricht auf 2 MiB; das gilt für den gesamten Command samt Bundle.
-- Der Renderer-IPC begrenzt den Header einer Nachricht auf 64 KiB (siehe `docs/bridge/subsystems/renderer-ipc.md`).
+- Der Renderer-IPC begrenzt den Header einer Nachricht auf 8 MiB (siehe `docs/bridge/subsystems/renderer-ipc.md`).
 
 ## Ausführung: Lanes
 Side-Effect-Commands laufen pro Lane strikt seriell, verschiedene Lanes
@@ -98,7 +98,8 @@ Schema: `GraphicsConfigureOutputsSchema`
 - `key_fill_sdi`: Output1=Fill, Output2=Key, beide SDI, gleiche Device.
 - `video_sdi`: ein SDI‑Port, **nicht** Key.
 - `video_hdmi`: ein HDMI/DisplayPort/Thunderbolt‑Port.
-- `key_fill_ndi` & `stub`: keine zusätzliche Port‑Validierung.
+- `stub`: keine zusätzliche Port‑Validierung.
+- `key_fill_ndi`: nicht verfügbar, wird mit `output_config_error` abgelehnt.
 - `format` wird gegen unterstützte Modes geprüft (DeckLink und Display-Ports).
 - `format.displayModeId` ist optional und nur für DeckLink relevant. Wenn gesetzt,
   muss der Helper diesen Mode für den Zielport melden; die Adapter übergeben ihn

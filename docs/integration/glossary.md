@@ -3,7 +3,7 @@
 Stand: 2026-12-31 (gegen Code geprüft, Bridge v0.27.3-rc.36 / Relay main ed40a09 / Webapp dev 40fbb586)
 
 ## Begriffe
-- **OutputKey**: Kennung des Output‑Modus: `stub`, `framebus`, `browser_input`, `key_fill_sdi`, `key_fill_ndi` (Stub), `video_sdi`, `video_hdmi`
+- **OutputKey**: Kennung des Output‑Modus: `stub`, `framebus`, `browser_input`, `key_fill_sdi`, `key_fill_ndi` (nicht verfügbar), `video_sdi`, `video_hdmi`
 - **Layer**: Eine gerenderte Grafik‑Ebene
 - **Preset**: Gruppe von Layern unter gleicher `presetId`
 - **PortRole**: Rolle eines Ports (`fill`, `key`, `video`)

@@ -1,7 +1,12 @@
 /**
  * IPC hard limits to avoid oversized payloads and memory pressure.
+ *
+ * A layer travels in the header: its HTML, CSS, values and bindings, including
+ * images embedded in the template. The header therefore has to hold anything a
+ * `graphics_send` can carry (2 MB at the relay and on the local socket), plus
+ * the JSON escaping and the bindings derived from the values.
  */
-export const MAX_IPC_HEADER_BYTES = 64 * 1024;
+export const MAX_IPC_HEADER_BYTES = 8 * 1024 * 1024;
 export const MAX_IPC_PAYLOAD_BYTES = 64 * 1024 * 1024;
 export const MAX_IPC_BUFFER_BYTES = MAX_IPC_HEADER_BYTES + MAX_IPC_PAYLOAD_BYTES + 4;
 

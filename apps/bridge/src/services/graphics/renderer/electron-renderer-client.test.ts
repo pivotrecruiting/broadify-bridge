@@ -990,6 +990,36 @@ describe("ElectronRendererClient", () => {
         await c.shutdown();
       };
 
+      it("shows a template with a large embedded image", async () => {
+        const c = await initializeClientWithHandshake();
+        const { commands, stop } = recordCommands();
+        await c.configureSession(config);
+        const html = `<img src="data:image/png;base64,${"A".repeat(1_500_000)}">`;
+        await c.renderLayer({ ...layer("layer-1"), html });
+        await waitFor(() => types(commands).includes("create_layer"));
+        expect(commands.find((command) => command.type === "create_layer")?.html).toBe(html);
+        await endClient(c, stop);
+      });
+
+      it("fails for a graphic that is too large, and does not bring it back after a crash", async () => {
+        const c = await initializeClientWithHandshake();
+        const { commands, stop } = recordCommands();
+        await c.configureSession(config);
+        await c.renderLayer(layer("layer-1"));
+        await expect(
+          c.renderLayer({ ...layer("layer-2"), html: "x".repeat(9 * 1024 * 1024) })
+        ).rejects.toThrow("too large");
+
+        await waitFor(() => types(commands).includes("create_layer"));
+        commands.length = 0;
+        mockSpawn.mock.results[0]?.value.emit("exit", 1, "SIGABRT");
+        await waitFor(() => types(commands).includes("create_layer"));
+        expect(
+          commands.filter((c2) => c2.type === "create_layer").map((c2) => c2.layerId)
+        ).toEqual(["layer-1"]);
+        await endClient(c, stop);
+      });
+
       it("tells the renderer that no layer is on air, and after a crash that one is", async () => {
         const c = await initializeClientWithHandshake();
         const { commands, stop } = recordCommands();
@@ -1157,12 +1187,13 @@ describe("ElectronRendererClient", () => {
   });
 
   describe("sendCommand", () => {
-    it("logs warn when encodeIpcPacket throws", async () => {
+    it("logs and fails the call when the command cannot be encoded", async () => {
       const c = await initializeClientWithHandshake();
       mockEncodeIpcPacketThrow = true;
       const logger = mockGetBridgeContext().logger as { warn: jest.Mock };
-      c.updateValues("l1", { x: 1 });
-      await new Promise((r) => setImmediate(r));
+      await expect(c.updateValues("l1", { x: 1 })).rejects.toThrow(
+        "could not be sent to the renderer"
+      );
       expect(logger.warn).toHaveBeenCalledWith(
         expect.stringContaining("Failed to encode command")
       );

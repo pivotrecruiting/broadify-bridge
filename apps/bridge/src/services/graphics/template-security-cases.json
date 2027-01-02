@@ -1,0 +1,111 @@
+{
+  "accepted": [
+    {
+      "name": "placeholder in text",
+      "html": "<div data-root=\"graphic\"><p>{{title}}</p></div>",
+      "css": ""
+    },
+    {
+      "name": "character references in text",
+      "html": "<p>Meyer &amp; S&#246;hne &#8211; 50&nbsp;% &lt;neu&gt;</p>",
+      "css": ""
+    },
+    {
+      "name": "CSS escapes for icons",
+      "html": "<i class=\"icon\"></i>",
+      "css": ".icon::before { content: \"\\2014\"; } .w-1\\/2 { width: 50%; }"
+    },
+    {
+      "name": "asset references",
+      "html": "<img src=\"asset://logo-1\">",
+      "css": ".a { background: url(\"asset://bg_1\"); }"
+    },
+    {
+      "name": "embedded raster image",
+      "html": "<img src=\"data:image/png;base64,iVBORw0KGgo=\">",
+      "css": ""
+    },
+    {
+      "name": "inline SVG with namespace",
+      "html": "<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>",
+      "css": ""
+    },
+    {
+      "name": "double slash and colon in prose",
+      "html": "<p>Montag // 10:00 Uhr</p>",
+      "css": ""
+    }
+  ],
+  "rejected": [
+    {
+      "name": "scheme with a decimal reference",
+      "html": "<img src=\"&#104;ttp://127.0.0.1/a\">",
+      "css": ""
+    },
+    {
+      "name": "scheme with a hex reference",
+      "html": "<img src=\"&#x68ttp://127.0.0.1/a\">",
+      "css": ""
+    },
+    {
+      "name": "colon as named reference",
+      "html": "<img src=\"http&colon;//127.0.0.1/a\">",
+      "css": ""
+    },
+    {
+      "name": "slashes as named references",
+      "html": "<img src=\"&sol;&sol;example.com/a\">",
+      "css": ""
+    },
+    {
+      "name": "scheme with a line break",
+      "html": "<img src=\"ht\ntp://127.0.0.1/a\">",
+      "css": ""
+    },
+    {
+      "name": "scheme with a tab reference",
+      "html": "<img src=\"ht&Tab;tp://127.0.0.1/a\">",
+      "css": ""
+    },
+    {
+      "name": "scheme without slashes",
+      "html": "<img src=\"http:example.com/a\">",
+      "css": ""
+    },
+    {
+      "name": "backslashes instead of slashes",
+      "html": "<img src=\"\\\\example.com/a\">",
+      "css": ""
+    },
+    {
+      "name": "javascript scheme in references",
+      "html": "<a href=\"java&#115;cript:x()\">a</a>",
+      "css": ""
+    },
+    {
+      "name": "import in a style element",
+      "html": "<style>@import \"x.css\";</style><p>a</p>",
+      "css": ""
+    },
+    {
+      "name": "escaped import",
+      "html": "<p>a</p>",
+      "css": "@\\69mport \"x.css\";"
+    },
+    {
+      "name": "escaped scheme in CSS url()",
+      "html": "<p>a</p>",
+      "css": ".a { background: url(\\68ttp://127.0.0.1/a); }"
+    },
+    {
+      "name": "escaped scheme in a style attribute",
+      "html": "<p style=\"background:url(\\68 ttp://127.0.0.1/a)\">a</p>",
+      "css": ""
+    },
+    {
+      "name": "escaped url function",
+      "html": "<p>a</p>",
+      "css": ".a { background: \\75rl(//example.com/a); }"
+    }
+  ]
+}

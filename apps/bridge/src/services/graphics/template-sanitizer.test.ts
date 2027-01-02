@@ -1,4 +1,11 @@
 import { sanitizeTemplateCss, validateTemplate } from "./template-sanitizer.js";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+type SecurityCaseT = { name: string; html: string; css: string };
+const securityCases = JSON.parse(
+  readFileSync(path.join(__dirname, "template-security-cases.json"), "utf-8"),
+) as { accepted: SecurityCaseT[]; rejected: SecurityCaseT[] };
 
 describe("sanitizeTemplateCss", () => {
   it("returns empty string for empty input", () => {
@@ -281,5 +288,16 @@ describe("validateTemplate", () => {
         expect.stringContaining("animates filter"),
       ])
     );
+  });
+});
+
+// Shared with the web app: the same file is in its `lib/`.
+describe("validateTemplate: cases shared with the web app", () => {
+  it.each(securityCases.accepted)("accepts: $name", ({ html, css }) => {
+    expect(() => validateTemplate(html, css)).not.toThrow();
+  });
+
+  it.each(securityCases.rejected)("rejects: $name", ({ html, css }) => {
+    expect(() => validateTemplate(html, css)).toThrow();
   });
 });

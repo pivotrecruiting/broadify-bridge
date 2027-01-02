@@ -1,4 +1,4 @@
-import { app, BrowserWindow, protocol } from "electron";
+import { app, BrowserWindow, protocol, type WebContents } from "electron";
 import net from "node:net";
 import pino from "pino";
 import {
@@ -8,6 +8,7 @@ import {
   type FrameBusWriterT,
 } from "../framebus/framebus-client.js";
 import { buildSingleWindowDocument } from "./electron-renderer-dom-runtime.js";
+import { isRendererRequestAllowed } from "./page-security.js";
 import { RendererConfigureSchema } from "./renderer-config-schema.js";
 import {
   appendIpcBuffer,
@@ -1265,6 +1266,8 @@ async function ensureSingleWindow(
       },
     });
 
+    restrictWindowContent(singleWindow.webContents);
+
     singleWindowFormat = { width, height, fps, renderScale };
     const contentSizeFits = ensureWindowContentSize(
       singleWindow,
@@ -1446,6 +1449,7 @@ async function ensureSingleWindow(
     const html = buildSingleWindowDocument(
       renderScale,
       rendererBackgroundMode || backgroundMode,
+      isMeetingGraphicsBus(),
     );
     await singleWindow.loadURL(
       `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
@@ -1754,6 +1758,33 @@ function scheduleStudioFallbackCapture(reason: string): void {
     }
     void writeCapturedWindowFrame(`${reason}_fallback`);
   }, STUDIO_CAPTURE_FALLBACK_MS);
+}
+
+/**
+ * Keep the graphics page what it is: it stays on its document, opens no
+ * windows, gets no permissions and only loads what graphics need.
+ *
+ * @param webContents Contents of the offscreen window.
+ */
+function restrictWindowContent(webContents: WebContents): void {
+  webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  webContents.on("will-navigate", (event) => event.preventDefault());
+
+  const { session } = webContents;
+  session.setPermissionRequestHandler((_contents, _permission, callback) =>
+    callback(false),
+  );
+  session.setPermissionCheckHandler(() => false);
+  session.webRequest.onBeforeRequest((details, callback) => {
+    const allowed = isRendererRequestAllowed(details.url, isMeetingGraphicsBus());
+    if (!allowed) {
+      logger.warn(
+        { resourceType: details.resourceType },
+        "[GraphicsRenderer] Request of a graphic blocked",
+      );
+    }
+    callback({ cancel: !allowed });
+  });
 }
 
 function registerAssetProtocol(): void {

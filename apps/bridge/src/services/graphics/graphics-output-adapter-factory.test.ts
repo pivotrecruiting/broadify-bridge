@@ -72,6 +72,19 @@ describe("selectOutputAdapter", () => {
     expect(adapter).toBe(keyFillInstance);
   });
 
+  it("does not pass an output that does not exist off as the stub", async () => {
+    await expect(
+      selectOutputAdapter({
+        version: 1,
+        outputKey: "key_fill_ndi",
+        targets: { ndiStreamName: "Broadify" },
+        format: { width: 1920, height: 1080, fps: 50 },
+        range: "legal",
+        colorspace: "auto",
+      }),
+    ).rejects.toThrow("not available");
+  });
+
   it("returns DecklinkVideoOutputAdapter for video_sdi", async () => {
     const adapter = await selectOutputAdapter({
       version: 1,

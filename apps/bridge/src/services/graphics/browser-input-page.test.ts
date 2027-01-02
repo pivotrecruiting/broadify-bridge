@@ -90,7 +90,7 @@ describe("browser input page: layer box", () => {
    */
   const loadPage = async (layers: LayerT[]): Promise<void> => {
     const html = buildBrowserInputPageHtml();
-    const scriptStart = html.indexOf("<script>");
+    const scriptStart = html.indexOf("<script nonce=");
     document.body.innerHTML = html.slice(
       html.indexOf("<body>") + "<body>".length,
       scriptStart,
@@ -101,7 +101,7 @@ describe("browser input page: layer box", () => {
     }));
     pageGlobals.WebSocket = FakeWebSocket;
     new Function(
-      html.slice(scriptStart + "<script>".length, html.lastIndexOf("</script>")),
+      html.slice(html.indexOf(">", scriptStart) + 1, html.lastIndexOf("</script>")),
     )();
     // Snapshot fetch -> json -> apply -> WebSocket connect.
     for (let turn = 0; turn < 5 && !FakeWebSocket.last; turn += 1) {
@@ -137,6 +137,18 @@ describe("browser input page: layer box", () => {
     pageGlobals.fetch = originalFetch;
     pageGlobals.WebSocket = originalWebSocket;
     document.body.innerHTML = "";
+  });
+
+  it("fills placeholders after parsing, as the offscreen renderer does", async () => {
+    await loadPage([
+      {
+        ...layer({ html: '<p>{{name}}</p><b data-{{z}}x="1"></b>' }),
+        values: { name: "<b>A</b>" },
+      } as LayerT,
+    ]);
+    const root = graphicRootOf(hostOf());
+    expect(root.querySelector("p")?.textContent).toBe("<b>A</b>");
+    expect(root.querySelector("b")?.hasAttribute("data-x")).toBe(false);
   });
 
   it("is the 1920x1080 baseline for a layer without a canvas, as before", async () => {

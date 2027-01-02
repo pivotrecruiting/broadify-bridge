@@ -76,6 +76,9 @@ export async function validateOutputTargets(
   targets: GraphicsTargetsT,
   options: ValidateOutputTargetsOptionsT = {},
 ): Promise<void> {
+  if (outputKey === "key_fill_ndi") {
+    throw new Error("Key & Fill NDI is not available");
+  }
   if (!outputNeedsDevice(outputKey)) {
     return;
   }

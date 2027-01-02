@@ -54,5 +54,12 @@ export async function selectOutputAdapter(
     // An HDMI port on a DeckLink card (e.g. UltraStudio) is a DeckLink output.
     return new DecklinkVideoOutputAdapter();
   }
-  return new StubOutputAdapter();
+  if (config.outputKey === "stub") {
+    return new StubOutputAdapter();
+  }
+  // Never fall back to the stub: it reports an output that shows nothing.
+  throw new GraphicsError(
+    "output_config_error",
+    `Output ${config.outputKey} is not available`,
+  );
 }

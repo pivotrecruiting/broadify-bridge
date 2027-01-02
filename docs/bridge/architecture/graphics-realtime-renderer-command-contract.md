@@ -47,7 +47,7 @@ Definiert die Control-Plane Nachrichten zwischen Bridge und Renderer für das Si
   - `zIndex`
   - `canvas` (optional)
 
-Der JSON-Header einer IPC-Nachricht ist auf 64 KiB begrenzt (`docs/bridge/subsystems/renderer-ipc.md`). Das begrenzt auch große `create_layer`-Payloads (HTML, CSS, Values).
+Der JSON-Header einer IPC-Nachricht ist auf 8 MiB begrenzt (`docs/bridge/subsystems/renderer-ipc.md`). Das liegt über dem, was der Relay durchlässt (2 MiB). Passt ein Befehl nicht hinein oder lässt er sich nicht kodieren, antwortet `graphics_send` mit `graphics_error`, und die Ebene gilt als nicht gesendet.
 
 ### `update_values`
 - Payload:
