@@ -88,6 +88,7 @@ npm run build
 ```
 
 - `npm test` fuehrt Jest und die Release-Contract-Tests (`test:release-contracts`) aus.
+- GitHub fuehrt Lint, Jest und die Release-Contract-Tests bei jedem Pull Request und jedem Push auf `dev` und `main` aus (`.github/workflows/ci.yml`).
 - `npm run build` fuehrt zuerst `npm test` aus, also die komplette Testsuite.
 - Es gibt kein Typecheck-Skript. Bekannter Zustand: `tsc -p apps/bridge/tsconfig.json --noEmit` meldete zuletzt 175 Altfehler in aelteren Testdateien (Stand 2026-12-31, nicht erneut ausgefuehrt).
 

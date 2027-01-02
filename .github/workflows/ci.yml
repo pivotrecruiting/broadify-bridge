@@ -1,0 +1,43 @@
+name: CI
+
+# Lint and tests for every pull request. The Windows build has its own workflow (pgm-windows-native.yml).
+on:
+  pull_request:
+  push:
+    branches:
+      - dev
+      - main
+
+permissions:
+  contents: read
+
+# A newer push replaces the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint and tests
+    # The platform the tests are written on; Windows runs them in pgm-windows-native.yml.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/bridge/package-lock.json
+      - run: npm ci
+      - run: npm ci
+        working-directory: apps/bridge
+      - run: npm run build
+        working-directory: apps/bridge
+      - run: npm run transpile:electron
+      - run: npm run lint
+      - run: npm test
