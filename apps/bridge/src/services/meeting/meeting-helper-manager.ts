@@ -77,6 +77,7 @@ import type {
   MeetingHelperSectionsT,
   MeetingStatusT,
 } from "./meeting-status-types.js";
+import { endLaunchedMeetingHelper } from "./launched-helper-end.js";
 import { decideStatusPublish } from "./status-publish-policy.js";
 import {
   CallDetector,
@@ -945,6 +946,8 @@ export class MeetingHelperManager {
    * while the exit of an older child must not touch a newer one.
    */
   private attemptChild: ChildProcess | null = null;
+  /** Preview port per `/usr/bin/open` child: identifies the app behind it. */
+  private readonly openedPreviewPorts = new WeakMap<ChildProcess, number>();
   /** Children ended by stop(); their exit counts as `stopped`. */
   private readonly stoppedChildren = new WeakSet<ChildProcess>();
   private client: MeetingHelperClient | null = null;
@@ -2157,6 +2160,9 @@ export class MeetingHelperManager {
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      if (useLaunchServices) {
+        this.openedPreviewPorts.set(child, port);
+      }
       this.watchHelperProcess(child, logger);
 
       const client = this.createHelperClient(controlSocketPath);
@@ -2875,6 +2881,17 @@ export class MeetingHelperManager {
     const child = this.process;
     const client = this.client;
     this.process = null;
+    const openedPreviewPort = this.openedPreviewPorts.get(child);
+    if (openedPreviewPort !== undefined) {
+      void endLaunchedMeetingHelper(
+        { bridgePid: process.pid, previewPort: openedPreviewPort },
+        client !== null,
+      ).then((ended) => {
+        if (ended) {
+          getLogger().info("[Meeting] Ended a meeting helper that outlived its stop");
+        }
+      });
+    }
     if (this.stopping) {
       this.stoppedChildren.add(child);
     }
