@@ -179,7 +179,7 @@ test("recording answers recording_unsupported where only the recorder stub exist
   assert.match(read(`${PGM_HELPER}/src/recorder/mp4_recorder.mm`), /bool Mp4Recorder::supported\(\) \{ return true; \}/);
   const stub = read(`${PGM_HELPER}/src/recorder/mp4_recorder_stub.cpp`);
   assert.match(stub, /bool Mp4Recorder::supported\(\) \{ return false; \}/);
-  assert.match(stub, /bool Mp4Recorder::start\(const std::string &, bool, std::string &error\) \{\n[^}]*return false;\n\}/);
+  assert.match(stub, /bool Mp4Recorder::start\(const std::string &, bool, const RecordingVolumeLimits &, std::string &error\) \{\n[^}]*return false;\n\}/);
 });
 
 test("the build wrapper runs build.ps1 only with BROADIFY_PGM_WINDOWS=1", () => {
