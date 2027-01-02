@@ -43,6 +43,9 @@ import {
   createBridgeLogStream,
   ensureBridgeLogFile,
 } from "./services/log-file.js";
+import { endOrphanedHelpers } from "./services/helpers/orphaned-helpers.js";
+import { resolveDecklinkHelperPath } from "./modules/decklink/decklink-helper.js";
+import { resolveAtemUsbHelperPath } from "./services/engine/adapters/atem-usb-adapter.js";
 import { bindConsoleToLogger } from "./services/console-to-pino.js";
 import { logRuntimeDiagnostics } from "./services/runtime-diagnostics.js";
 import type { BridgeConfigT } from "./config.js";
@@ -127,6 +130,17 @@ export async function createServer(config: BridgeConfigT) {
   // Off unless a post-production URL is configured (ADR-0008); then: retention + upload of leftovers.
   initializeSessionLog();
   logRuntimeDiagnostics(baseContext.logger);
+
+  // Before anything opens a device: a helper of a crashed bridge still holds it.
+  const endedHelpers = await endOrphanedHelpers([
+    resolveDecklinkHelperPath(),
+    resolveAtemUsbHelperPath(),
+  ]);
+  if (endedHelpers.length > 0) {
+    server.log.warn(
+      `[Server] Ended ${endedHelpers.length} helper(s) left behind by an earlier run`,
+    );
+  }
 
   // Device modules FIRST: graphicsManager.initialize() loads the persisted
   // graphics output, and the deferred apply (graphicsManager.applyPersistedOutput(),
@@ -388,6 +402,9 @@ export async function startServer(
     try {
       // Stop the Stream Deck USB hot-plug watch.
       stopCommandRouter();
+      // Ends the DeckLink watch helper. Nobody else does when the desktop app
+      // is gone: only the app signals the whole process group.
+      deviceCache.clear();
 
       await withTimeout("engine disconnect", engineAdapter.disconnect("shutdown"), 7000);
 

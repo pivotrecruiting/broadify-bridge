@@ -20,6 +20,8 @@ const mockCiCoordinatorInitialize = jest.fn().mockResolvedValue(undefined);
 const mockCiCoordinatorAttachTransport = jest.fn();
 const mockCiCoordinatorShutdown = jest.fn().mockResolvedValue(undefined);
 const mockDeviceCacheInitializeWatchers = jest.fn();
+const mockDeviceCacheClear = jest.fn();
+const mockEndOrphanedHelpers = jest.fn(async (..._args: unknown[]) => [] as number[]);
 
 const mockRelayConnect = jest.fn().mockResolvedValue(undefined);
 const mockRelayDisconnect = jest.fn().mockResolvedValue(undefined);
@@ -74,6 +76,9 @@ jest.mock("./services/bridge-context.js", () => ({
   setBridgeContext: (...args: unknown[]) => mockSetBridgeContext(...args),
 }));
 
+jest.mock("./services/helpers/orphaned-helpers.js", () => ({
+  endOrphanedHelpers: (...args: unknown[]) => mockEndOrphanedHelpers(...args),
+}));
 jest.mock("./services/log-file.js", () => ({
   createBridgeLogStream: () => ({ write: () => undefined }),
   ensureBridgeLogFile: (...args: unknown[]) =>
@@ -168,6 +173,7 @@ jest.mock("./services/device-cache.js", () => ({
   deviceCache: {
     initializeWatchers: (...args: unknown[]) =>
       mockDeviceCacheInitializeWatchers(...args),
+    clear: (...args: unknown[]) => mockDeviceCacheClear(...args),
   },
 }));
 
@@ -740,6 +746,7 @@ describe("server", () => {
     it("shutdown begins engine shutdown first and disconnects the engine before the relay", async () => {
       const order: string[] = [];
       mockEngineBeginShutdown.mockImplementationOnce(() => order.push("engine.beginShutdown"));
+      mockDeviceCacheClear.mockImplementationOnce(() => order.push("device watchers"));
       mockEngineDisconnect.mockImplementationOnce(async () => {
         order.push("engine.disconnect");
       });
@@ -771,6 +778,7 @@ describe("server", () => {
       expect(mockRelayDisconnect).toHaveBeenCalled();
       expect(order).toEqual([
         "engine.beginShutdown",
+        "device watchers",
         "engine.disconnect",
         "relay.disconnect",
       ]);
