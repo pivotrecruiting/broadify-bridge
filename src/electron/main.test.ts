@@ -223,6 +223,7 @@ const mockAppendSwitch = jest.fn();
 let singleInstanceLockReturns = true;
 const mockRequestSingleInstanceLock = jest.fn(() => singleInstanceLockReturns);
 const mockAppHide = jest.fn();
+const mockAppOnce = jest.fn();
 const mockAppRelaunch = jest.fn();
 const mockShowMessageBox = jest.fn();
 const activateHandlers: Array<() => void> = [];
@@ -266,6 +267,7 @@ jest.mock("electron", () => ({
     hide: () => mockAppHide(),
     relaunch: () => mockAppRelaunch(),
     on: mockAppOn,
+    once: (...args: unknown[]) => mockAppOnce(...args),
     get isPackaged() {
       return mockAppIsPackaged();
     },
@@ -1749,6 +1751,19 @@ describe("main", () => {
         await quit();
         await quit();
         expect(mockShowMessageBox).toHaveBeenCalledTimes(1);
+      });
+
+      it("ends on a signal without asking", async () => {
+        mockIsRunning.mockReturnValue(true);
+        await open();
+        const on = jest.spyOn(process, "on").mockReturnThis();
+        mockAppOnce.mock.calls.find((c) => c[0] === "ready")?.[1]();
+        const onSignal = on.mock.calls.find((c) => c[0] === "SIGTERM")?.[1] as () => void;
+        on.mockRestore();
+        onSignal();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(mockShowMessageBox).not.toHaveBeenCalled();
+        expect(mockAppExit).toHaveBeenCalledWith(0);
       });
 
       it("does not hold up a shutdown of the machine", async () => {

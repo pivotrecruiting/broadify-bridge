@@ -731,12 +731,16 @@ if (!isRendererProcess) {
   process.on("unhandledRejection", (reason) => {
     logAppError(`[Main] unhandledRejection: ${describe(reason)}`);
   });
-  // A signal comes from a terminal or the system, where nobody answers a dialog.
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => {
-      void shutdownAndExit();
-    });
-  }
+  // A signal comes from a terminal or the system, where nobody answers a
+  // dialog. Electron turns signals into a normal quit and installs its own
+  // handlers during startup, so ours only count from `ready` on.
+  app.once("ready", () => {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.on(signal, () => {
+        void shutdownAndExit();
+      });
+    }
+  });
 }
 
 // Single Instance Lock: Prevent multiple instances of the app
