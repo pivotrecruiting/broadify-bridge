@@ -10,6 +10,7 @@
 #include "live_stream/video_encoder.h"
 #include "recorder/mp4_recorder.h"
 #include "recorder/recording_signal_gate.h"
+#include "recorder/recording_watchdog.h"
 #include "signal/video_signal_tracker.h"
 #include "live_stream/publisher.h"
 
@@ -75,9 +76,18 @@ class PgmEngine final : public PgmEngineApi {
   std::unique_ptr<AudioSource> detachAudioLocked();
   std::string recordingJsonLocked() const;
   std::string recordingEncoderJsonLocked() const;
-  /** Flushes the recording encoder into the recorder, stops the recorder, destroys the encoder. */
-  bool finishRecording(std::string &error, bool &wasActive);
-  void emitRecordingStopped(bool ok, const std::string &error);
+  /** Ends the source and a recording of it; `recordingReason` is reported for the recording. */
+  void releaseSource(const std::string &recordingReason);
+  /** Capture thread: encodes into the recording and sets the encoder up again when it has lost its session. */
+  void encodeRecordingFrame(const std::shared_ptr<VideoEncoder> &encoder, const CapturedFrame &frame, bool forceKeyframe);
+  /** Housekeeping: ends a recording that can no longer be written. */
+  void endFailedRecording();
+  /**
+   * Flushes the recording encoder into the recorder, stops the recorder,
+   * destroys the encoder and reports the end with `reason` (or with why
+   * writing stopped before). Does nothing and succeeds without a recording.
+   */
+  RecordingResult finishRecording(const std::string &reason);
   void keepLatestFrameLocked(const CapturedFrame &frame);
 
   PgmEngineConfig config_;
@@ -96,6 +106,9 @@ class PgmEngine final : public PgmEngineApi {
   EncodeTarget recordingTarget_;
   VideoSignal recordingSignal_;
   RecordingSignalGate recordingGate_;
+  RecordingWatchdog recordingWatchdog_;
+  /** Serializes start and end of a recording: the operator and the housekeeping thread both end it. */
+  std::mutex recordingLifecycleMutex_;
   EncodeProfile profile_ = EncodeProfile::Auto;
   VideoInputInfo input_;
   bool hasInput_ = false;
@@ -104,6 +117,11 @@ class PgmEngine final : public PgmEngineApi {
   EncoderRetryBackoff encoderRetry_;
   /** Capture thread only: decides after a failed encode() of encoder_ whether it is rebuilt. */
   EncodeFailurePolicy encodeFailures_;
+  /** Capture thread only: the same for the recording encoder, per recording (`recordingPolicyFor_`). */
+  EncodeFailurePolicy recordingEncodeFailures_;
+  EncoderRetryBackoff recordingEncoderRetry_;
+  bool recordingEncoderLost_ = false;
+  std::weak_ptr<VideoEncoder> recordingPolicyFor_;
   /** Preview encoders torn down because encode() kept failing (`pgm.status` encoder_restarts). */
   std::atomic<uint64_t> encoderRestarts_{0};
   bool audioRunning_ = false;
@@ -120,6 +138,7 @@ class PgmEngine final : public PgmEngineApi {
   std::atomic<uint64_t> recordingFrames_{0};
   std::atomic<uint64_t> recordingBytes_{0};
   std::atomic<uint64_t> recordingDropped_{0};
+  std::atomic<uint64_t> recordingAttempts_{0};
   double captureFps_ = 0.0;
   double encodeFps_ = 0.0;
   double bitrateKbps_ = 0.0;

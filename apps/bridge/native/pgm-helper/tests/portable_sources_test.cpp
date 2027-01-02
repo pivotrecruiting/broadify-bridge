@@ -106,11 +106,11 @@ int main() {
   if (Mp4Recorder::supported()) fail("the stub reports no recording backend");
   Mp4Recorder recorder;
   error.clear();
-  if (recorder.start("unused.mp4", true, error) || error.empty()) fail("stub start must fail with a message");
+  if (recorder.start("unused.mp4", true, {}, error) || error.empty()) fail("stub start must fail with a message");
   if (recorder.isActive() || recorder.status().active || !recorder.status().filePath.empty()) fail("stub is never active");
   recorder.appendVideo(EncodedAccessUnit{});
   recorder.appendAudio(AudioChunk{});
-  if (!recorder.stop(error)) fail("stub stop is a no-op that succeeds");
+  if (!recorder.stop().ok) fail("stub stop is a no-op that succeeds");
 
   std::cout << "portable_sources_test passed" << std::endl;
   return 0;

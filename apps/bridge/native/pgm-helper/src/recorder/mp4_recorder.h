@@ -14,11 +14,33 @@
 
 namespace broadify::pgm {
 
+/** Why a recording can no longer be written (RecordingStatus::failure, `reason` of the `pgm_recording` event). */
+inline constexpr char kRecordingDiskFull[] = "disk_full";
+inline constexpr char kRecordingWriteFailed[] = "write_failed";
+inline constexpr char kRecordingStalled[] = "stalled";
+
+/** Free space on the target volume: needed to start, and the floor below which writing stops. 0: not checked. */
+struct RecordingVolumeLimits {
+  uint64_t startBytes = 0;
+  uint64_t stopBytes = 0;
+};
+
 struct RecordingStatus {
   bool active = false;
   std::string filePath;
   uint64_t startedAtMs = 0;
   uint64_t bytes = 0;
+  /** Frames written to the file. */
+  uint64_t frames = 0;
+  /** Set once nothing is written any more; stays until the next start. */
+  std::string failure;
+  std::string error;
+};
+
+struct RecordingResult {
+  bool ok = true;
+  /** The finished file, or the unfinished `.part` when it could not be finished; empty when nothing was written. */
+  std::string filePath;
   std::string error;
 };
 
@@ -30,6 +52,9 @@ struct RecordingStatus {
  * PCM sample buffers. The session starts at the first keyframe; audio before
  * that is dropped. Writes <path>.part and renames on a clean stop; the
  * finalize step is bounded by the shared kRecorderFinalizeTimeoutMs.
+ * A recording that can no longer be written says so in status().failure and
+ * drops everything after that; the owner looks and calls stop(), which
+ * finishes the file as far as it goes.
  */
 class Mp4Recorder {
  public:
@@ -41,8 +66,12 @@ class Mp4Recorder {
   /** False where the platform has no recording backend (mp4_recorder_stub.cpp); `start` then always fails. */
   static bool supported();
 
-  bool start(const std::string &filePath, bool withAudio, std::string &error);
-  bool stop(std::string &error);
+  bool start(const std::string &filePath, bool withAudio, const RecordingVolumeLimits &limits, std::string &error);
+  RecordingResult stop();
+  /** Ends writing with `failure` unless the recording has failed already. */
+  void fail(const std::string &failure, const std::string &message);
+  /** Ends writing when the volume has run below RecordingVolumeLimits::stopBytes. */
+  void checkVolume();
   bool isActive() const;
   RecordingStatus status() const;
 

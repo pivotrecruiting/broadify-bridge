@@ -579,6 +579,20 @@ export type PgmErrorT = {
     code: string;
     message: string;
 };
+/**
+ * Why the last recording ended: `stopped` and `source_changed` by the
+ * operator, everything else by itself. New reasons may be added.
+ */
+export type PgmRecordingEndReasonT = "stopped" | "source_changed" | "source_lost" | "disk_full" | "write_failed" | "stalled" | "helper_exited" | "shutdown";
+export type PgmRecordingResultT = {
+    reason: PgmRecordingEndReasonT;
+    /** The file was finished and can be played. */
+    ok: boolean;
+    /** The finished file, or the unfinished `.part`; null when nothing was written. */
+    file_path: string | null;
+    ended_at_ms: number;
+    error: string | null;
+};
 /** Snapshot published as `bridge_event pgm_status` and returned by `pgm_get_status`. */
 export type PgmRecordingT = {
     active: boolean;
@@ -611,6 +625,8 @@ export type PgmStatusT = {
     last_error: PgmErrorT | null;
     /** MP4 recording on the bridge machine (absent on older helpers). */
     recording?: PgmRecordingT | null;
+    /** How the last recording ended, since the start of the bridge; null while one runs (absent on older bridges). */
+    last_recording?: PgmRecordingResultT | null;
 };
 /** Advertised in `get_status.capabilities.live_program`; the web app gates the tile on it. */
 export type LiveProgramCapabilitiesT = {

@@ -176,6 +176,73 @@ describe("viewer session cleanup", () => {
   });
 });
 
+describe("how a recording ends", () => {
+  const input = { id: "uvc:k", kind: "uvc", display_name: "d", device_id: "k", stable_key: "k", available: true, in_use: false };
+  const active = { active: true, file_path: "/tmp/a.mp4", started_at_ms: 1, bytes: 9, error: null };
+
+  async function recordingManager() {
+    const state = { recording: { ...active, active: true } as Record<string, unknown> };
+    const status = () => ({ ...idlePgmStatus(true), state: "running", input, recording: state.recording });
+    const client = {
+      status: jest.fn(async () => status()),
+      recordingStart: jest.fn(async () => undefined),
+      recordingStop: jest.fn(async () => { state.recording = { active: false, file_path: null, started_at_ms: null, bytes: 9, error: null }; }),
+      sourceSelect: jest.fn(async () => status()),
+      sourceClear: jest.fn(async () => status()),
+      shutdown: jest.fn(async () => undefined),
+      inputsList: jest.fn(async () => ({ inputs: [input], camera_permission: "authorized" })),
+    };
+    const manager = new PgmHelperManager({ env: { BRIDGE_PGM_PREVIEW: "1" } as NodeJS.ProcessEnv, platform: "darwin", userDataDir: () => mkdtempSync(join(tmpdir(), "broadify-pgm-rec-")), createClient: () => client as never });
+    Object.assign(manager as unknown as Record<string, unknown>, { client, state: "running", sourceLoaded: true });
+    const line = (event: object) => (manager as unknown as { handleHelperLine: (line: string) => void }).handleHelperLine(JSON.stringify(event));
+    await manager.recordingStart("/tmp/a.mp4");
+    return { manager, client, line };
+  }
+
+  it("says at once that the helper ended it, and why", async () => {
+    const { manager, line } = await recordingManager();
+    expect(manager.getStatus()).toMatchObject({ recording: { active: true }, last_recording: null });
+    line({ type: "pgm_recording", active: false, ok: true, reason: "disk_full", file_path: "/tmp/a.mp4", error: "Not enough free disk space for the recording." });
+    expect(manager.getStatus()).toMatchObject({
+      recording: { active: false },
+      last_recording: { reason: "disk_full", ok: true, file_path: "/tmp/a.mp4", error: "Not enough free disk space for the recording." },
+    });
+  });
+
+  it("does not change or clear the source under a recording without being told to", async () => {
+    const { manager, client } = await recordingManager();
+    await expect(manager.selectSource("uvc:k", "auto")).rejects.toMatchObject({ code: "recording_active" });
+    await expect(manager.clearSource()).rejects.toMatchObject({ code: "recording_active" });
+    expect(client.recordingStop).not.toHaveBeenCalled();
+    expect(client.sourceSelect).not.toHaveBeenCalled();
+    expect(manager.getStatus().recording?.active).toBe(true);
+  });
+
+  it("finishes the file before it changes the source when the operator agreed", async () => {
+    const { manager, client, line } = await recordingManager();
+    await manager.selectSource("uvc:k", "auto", true);
+    expect(client.recordingStop.mock.invocationCallOrder[0]).toBeLessThan(client.sourceSelect.mock.invocationCallOrder[0]!);
+    // The helper's own event comes later and only knows that it was told to stop.
+    line({ type: "pgm_recording", active: false, ok: true, reason: "stopped", file_path: "/tmp/a.mp4", error: null });
+    expect(manager.getStatus().last_recording).toMatchObject({ reason: "source_changed", ok: true, file_path: "/tmp/a.mp4" });
+    await manager.stop();
+  });
+
+  it("reports a recording that ended because its source had to be brought back", async () => {
+    const { manager, client } = await recordingManager();
+    await (manager as unknown as { openSource: (config: object, mode: string) => Promise<void> }).openSource({ input, profile: "auto" }, "background");
+    expect(client.recordingStop).toHaveBeenCalledTimes(1);
+    expect(manager.getStatus().last_recording).toMatchObject({ reason: "source_lost", ok: true });
+  });
+
+  it("reports a recording that went down with the helper", async () => {
+    const { manager } = await recordingManager();
+    (manager as unknown as { handleProcessExit: () => void }).handleProcessExit();
+    expect(manager.getStatus().last_recording).toMatchObject({ reason: "helper_exited", ok: false, file_path: "/tmp/a.mp4.part" });
+    expect(manager.getStatus().recording?.active ?? false).toBe(false);
+  });
+});
+
 describe("the program source is a connection the bridge keeps (ADR-0014)", () => {
   const env = { BRIDGE_PGM_PREVIEW: "1" } as NodeJS.ProcessEnv;
   const wanted = { kind: "uvc", stable_key: "cam-1", display_name: "Camera" } as const;

@@ -129,7 +129,7 @@ endif()
 if(PGM_HELPER_BUILD_TESTS)
   foreach(pgm_test IN ITEMS video_signal_tracker_test pgm_rpc_dispatch_test recording_signal_gate_test pgm_options_test
       uvc_format_select_test audio_pairing_test snapshot_portable_test portable_sources_test encoder_retry_backoff_test
-      encode_failure_policy_test encoder_info_json_test)
+      encode_failure_policy_test encoder_info_json_test recording_watchdog_test)
     add_executable(${pgm_test} tests/${pgm_test}.cpp)
     target_link_libraries(${pgm_test} PRIVATE pgm_core)
     if(WIN32)
@@ -147,4 +147,13 @@ if(PGM_HELPER_BUILD_TESTS)
     src/recorder/mp4_recorder_stub.cpp
   )
   set_tests_properties(portable_sources_test PROPERTIES TIMEOUT 60)
+  # Needs the encoder of live_stream, which is built together with the helper.
+  if(APPLE AND TARGET pgm-helper)
+    add_executable(mp4_recorder_test tests/mp4_recorder_test.mm src/recorder/mp4_recorder.mm)
+    set_source_files_properties(tests/mp4_recorder_test.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(mp4_recorder_test PRIVATE pgm_core live_stream
+      "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework Foundation")
+    add_test(NAME mp4_recorder_test COMMAND mp4_recorder_test)
+    set_tests_properties(mp4_recorder_test PROPERTIES TIMEOUT 60)
+  endif()
 endif()

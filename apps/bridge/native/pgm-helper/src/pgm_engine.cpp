@@ -6,6 +6,7 @@
 #include "common/pgm_options.h"
 #include "helper_common/helper_event_log.h"
 #include "helper_common/json_utils.h"
+#include "helper_common/recording_encode_policy.h"
 
 #include <chrono>
 #include <sstream>
@@ -83,7 +84,7 @@ void PgmEngine::stop() {
   if (housekeeping_.joinable()) {
     housekeeping_.join();
   }
-  clearSource();
+  releaseSource("shutdown");
   publisher_->closeAll();
   std::lock_guard<std::mutex> lock(mutex_);
   latestFrame_.reset();
@@ -220,7 +221,7 @@ void PgmEngine::selectSource(const std::string &inputId, const std::string &prof
       throw RpcFailure{"input_not_found", "The video input disappeared."};
     }
   }
-  clearSource();
+  releaseSource("source_changed");
   std::string errorCode;
   std::string error;
   {
@@ -248,13 +249,10 @@ void PgmEngine::selectSource(const std::string &inputId, const std::string &prof
   emitStatus();
 }
 
-void PgmEngine::clearSource() {
-  std::string recordingError;
-  bool recordingWasActive = false;
-  const bool recordingOk = finishRecording(recordingError, recordingWasActive);
-  if (recordingWasActive) {
-    emitRecordingStopped(recordingOk, recordingError);
-  }
+void PgmEngine::clearSource() { releaseSource("source_changed"); }
+
+void PgmEngine::releaseSource(const std::string &recordingReason) {
+  finishRecording(recordingReason);
   std::unique_ptr<VideoSource> source;
   std::unique_ptr<VideoEncoder> encoder;
   std::unique_ptr<AudioSource> audio;
@@ -465,9 +463,7 @@ void PgmEngine::onFrame(const CapturedFrame &frame) {
     }
   }
   if (recordingEncoder) {
-    if (!recordingEncoder->encode(frame, recording.forceKeyframe)) {
-      recordingDropped_.fetch_add(1);
-    }
+    encodeRecordingFrame(recordingEncoder, frame, recording.forceKeyframe);
   }
   if (recording.mismatchStarted || recording.mismatchEnded) {
     // Signal change during a recording is a gap, the file stays valid: frames
@@ -480,6 +476,65 @@ void PgmEngine::onFrame(const CapturedFrame &frame) {
     emitHelperEvent("{\"type\":\"pgm_recording_fps_changed\",\"signal\":" + signalForEvent + "}");
   }
   if (statusChanged) {
+    emitStatus();
+  }
+}
+
+void PgmEngine::encodeRecordingFrame(const std::shared_ptr<VideoEncoder> &encoder, const CapturedFrame &frame, bool forceKeyframe) {
+  if (recordingPolicyFor_.lock() != encoder) {
+    recordingPolicyFor_ = encoder;
+    recordingEncodeFailures_.reset();
+    recordingEncoderRetry_.reset();
+    recordingEncoderLost_ = false;
+  }
+  recordingAttempts_.fetch_add(1);
+  if (!recordingEncoderLost_) {
+    if (encoder->encode(frame, forceKeyframe)) {
+      recordingEncodeFailures_.onSuccess();
+      return;
+    }
+    if (forceKeyframe) {
+      encoder->requestKeyframe();  // outlives the frame that failed
+    }
+    recordingEncoderLost_ = recordingEncodeFailures_.onFailure(encoder->broken());
+  }
+  recordingDropped_.fetch_add(1);
+  // recordingTarget_ is fixed while recordingEncoder_ is set, which the caller saw under mutex_.
+  if (!recordingEncoderLost_ || !recordingEncoderRetry_.attemptDue(recordingTarget_, monotonicNowNs())) {
+    return;
+  }
+  // A fresh session in the same encoder, so the recording goes on with a keyframe in the same file. Outside
+  // mutex_ like the set-up in recordingStart(). When it keeps failing the watchdog ends the recording.
+  std::string code;
+  std::string error;
+  const bool configured = encoder->configure(recordingTarget_, code, error);
+  if (configured) {
+    recordingEncoderLost_ = false;
+    recordingEncoderRetry_.reset();
+  } else {
+    recordingEncoderRetry_.onFailure(recordingTarget_, monotonicNowNs());
+  }
+  emitHelperEvent(std::string("{\"type\":\"pgm_recording_encoder_restarted\",\"ok\":") + (configured ? "true" : "false") +
+                  ",\"dropped\":" + std::to_string(recordingDropped_.load()) + ",\"error\":" +
+                  (error.empty() ? "null" : "\"" + jsonEscape(error) + "\"") + "}");
+}
+
+void PgmEngine::endFailedRecording() {
+  recorder_.checkVolume();
+  const RecordingStatus status = recorder_.status();
+  if (!status.active) {
+    return;
+  }
+  bool stalled = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stalled = recordingEncoder_ && recordingWatchdog_.onTick(monotonicNowNs(), recordingAttempts_.load(), status.frames);
+  }
+  if (stalled) {
+    recorder_.fail(kRecordingStalled, "The recording no longer received any pictures.");
+  }
+  if (stalled || !status.failure.empty()) {
+    finishRecording(kRecordingStalled);
     emitStatus();
   }
 }
@@ -534,6 +589,7 @@ std::string PgmEngine::recordingStart(const std::string &filePath) {
   if (!Mp4Recorder::supported()) {
     throw RpcFailure{"recording_unsupported", "Recording the program is not supported on this platform yet."};
   }
+  std::lock_guard<std::mutex> lifecycle(recordingLifecycleMutex_);
   bool audio = false;
   VideoSignal signal;
   {
@@ -566,8 +622,12 @@ std::string PgmEngine::recordingStart(const std::string &filePath) {
   if (!encoder->configure(target, code, error)) {
     throw RpcFailure{code.empty() ? "encoder_unavailable" : code, error};
   }
-  if (!recorder_.start(filePath, audio, error)) {
-    throw RpcFailure{"recording_failed", error};
+  const uint32_t fps = target.fpsDen > 0 ? (target.fpsNum + target.fpsDen - 1) / target.fpsDen : 30;
+  const auto codec = broadify::helper::RecordingCodec::H264;
+  const RecordingVolumeLimits limits{broadify::helper::recorderMinFreeDiskBytes(codec, target.width, target.height, fps),
+                                     broadify::helper::recorderStopFreeDiskBytes(codec, target.width, target.height, fps)};
+  if (!recorder_.start(filePath, audio, limits, error)) {
+    throw RpcFailure{recorder_.status().failure == kRecordingDiskFull ? "recording_disk_full" : "recording_failed", error};
   }
   std::string recordingJson;
   std::string encoderJson;
@@ -579,6 +639,8 @@ std::string PgmEngine::recordingStart(const std::string &filePath) {
     recordingFrames_.store(0);
     recordingBytes_.store(0);
     recordingDropped_.store(0);
+    recordingAttempts_.store(0);
+    recordingWatchdog_.arm(monotonicNowNs());
     recordingFps_ = 0.0;
     recordingKbps_ = 0.0;
     encoder->requestKeyframe();  // the file opens on this IDR
@@ -593,36 +655,37 @@ std::string PgmEngine::recordingStart(const std::string &filePath) {
   return recordingJson;
 }
 
-bool PgmEngine::finishRecording(std::string &error, bool &wasActive) {
+RecordingResult PgmEngine::finishRecording(const std::string &reason) {
+  std::lock_guard<std::mutex> lifecycle(recordingLifecycleMutex_);
   std::shared_ptr<VideoEncoder> encoder;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     encoder = std::move(recordingEncoder_);
     recordingGate_.reset();
   }
-  wasActive = recorder_.isActive();
   if (encoder) {
     // Synchronous: every pending access unit reaches the recorder before it closes the file.
     encoder->flush();
   }
-  const bool ok = recorder_.stop(error);
+  const RecordingStatus before = recorder_.status();
+  if (!before.active) {
+    return RecordingResult{};
+  }
+  const RecordingResult result = recorder_.stop();
   encoder.reset();
-  return ok;
-}
-
-void PgmEngine::emitRecordingStopped(bool ok, const std::string &error) {
-  emitHelperEvent(std::string("{\"type\":\"pgm_recording\",\"active\":false,\"ok\":") + (ok ? "true" : "false") + ",\"error\":" +
+  const std::string error = before.failure.empty() ? result.error : before.error;
+  emitHelperEvent(std::string("{\"type\":\"pgm_recording\",\"active\":false,\"ok\":") + (result.ok ? "true" : "false") +
+                  ",\"reason\":\"" + jsonEscape(before.failure.empty() ? reason : before.failure) + "\",\"file_path\":" +
+                  (result.filePath.empty() ? "null" : "\"" + jsonEscape(result.filePath) + "\"") + ",\"error\":" +
                   (error.empty() ? "null" : "\"" + jsonEscape(error) + "\"") + "}");
+  return result;
 }
 
 std::string PgmEngine::recordingStop() {
-  std::string error;
-  bool wasActive = false;
-  const bool ok = finishRecording(error, wasActive);
-  emitRecordingStopped(ok, error);
+  const RecordingResult result = finishRecording("stopped");
   emitStatus();
-  if (!ok) {
-    throw RpcFailure{"recording_failed", error};
+  if (!result.ok) {
+    throw RpcFailure{"recording_failed", result.error};
   }
   std::lock_guard<std::mutex> lock(mutex_);
   return recordingJsonLocked();
@@ -674,6 +737,7 @@ void PgmEngine::housekeeping() {
     if (publisher_->reapDead() > 0) {
       changed = true;
     }
+    endFailedRecording();
     const uint64_t now = monotonicNowNs();
     if (now - lastPerf >= 1'000'000'000ULL) {
       const double seconds = static_cast<double>(now - lastPerf) / 1e9;

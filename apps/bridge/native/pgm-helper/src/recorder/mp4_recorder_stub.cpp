@@ -11,12 +11,16 @@ Mp4Recorder::Mp4Recorder() : impl_(nullptr) {}
 
 Mp4Recorder::~Mp4Recorder() = default;
 
-bool Mp4Recorder::start(const std::string &, bool, std::string &error) {
+bool Mp4Recorder::start(const std::string &, bool, const RecordingVolumeLimits &, std::string &error) {
   error = "Recording the program is not supported on this platform yet.";
   return false;
 }
 
-bool Mp4Recorder::stop(std::string &) { return true; }
+RecordingResult Mp4Recorder::stop() { return RecordingResult{}; }
+
+void Mp4Recorder::fail(const std::string &, const std::string &) {}
+
+void Mp4Recorder::checkVolume() {}
 
 bool Mp4Recorder::isActive() const { return false; }
 

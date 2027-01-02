@@ -11,6 +11,7 @@ import {
   PgmRecordingPickPathSchema,
   PgmRecordingStartSchema,
   PgmSnapshotSchema,
+  PgmSourceClearSchema,
   PgmSourceSelectSchema,
   PgmWebrtcCloseSchema,
   PgmWebrtcOfferSchema,
@@ -122,12 +123,12 @@ export async function handlePgmCommand(command: string, payload: unknown, deps: 
       case "pgm_source_select": {
         const input = parsePayload(PgmSourceSelectSchema, payload, command);
         assertSupported(deps);
-        return { success: true, data: await deps.manager().selectSource(input.input_id, input.profile ?? "auto") };
+        return { success: true, data: await deps.manager().selectSource(input.input_id, input.profile ?? "auto", input.stop_recording) };
       }
       case "pgm_source_clear": {
-        parsePayload(PgmEmptyPayloadSchema, payload, command);
+        const input = parsePayload(PgmSourceClearSchema, payload, command);
         assertSupported(deps);
-        return { success: true, data: await deps.manager().clearSource() };
+        return { success: true, data: await deps.manager().clearSource(input.stop_recording) };
       }
       case "pgm_session_list": {
         parsePayload(PgmEmptyPayloadSchema, payload, command);

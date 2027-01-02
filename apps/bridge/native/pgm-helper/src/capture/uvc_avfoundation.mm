@@ -263,7 +263,12 @@ class UvcEnumerator final : public VideoInputEnumerator {
   UvcEnumerator() {
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     for (NSNotificationName name in @[ AVCaptureDeviceWasConnectedNotification, AVCaptureDeviceWasDisconnectedNotification ]) {
-      id token = [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *) {
+      id token = [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *notification) {
+        // The notification comes for microphones and headphones too; those are no program inputs.
+        AVCaptureDevice *device = notification.object;
+        if ([device isKindOfClass:[AVCaptureDevice class]] && ![device hasMediaType:AVMediaTypeVideo] && ![device hasMediaType:AVMediaTypeMuxed]) {
+          return;
+        }
         std::function<void()> handler;
         {
           std::lock_guard<std::mutex> lock(mutex_);

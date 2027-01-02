@@ -153,6 +153,9 @@ describe("pgm command handler", () => {
   it("routes to the manager and maps its errors to stable codes", async () => {
     const d = deps(true);
     expect(await handlePgmCommand("pgm_source_select", { input_id: "uvc:a", profile: "remote" }, d)).toMatchObject({ success: true, data: { state: "running" } });
+    const selectSource = jest.spyOn(d.manager(), "selectSource");
+    await handlePgmCommand("pgm_source_select", { input_id: "uvc:a", stop_recording: true }, d);
+    expect(selectSource).toHaveBeenLastCalledWith("uvc:a", "auto", true);
     expect(await handlePgmCommand("pgm_source_select", { input_id: "uvc:missing" }, d)).toMatchObject({ success: false, errorCode: "input_not_found" });
     const answer = await handlePgmCommand("pgm_webrtc_offer", offerPayload, d);
     expect(answer).toMatchObject({ success: true, data: { session_id: offerPayload.session_id, sdp: "v=0\r\nanswer", active_viewers: 1, stream: { codec: "h264", audio: true } } });

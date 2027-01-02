@@ -23,7 +23,13 @@ export const PgmSourceSelectSchema = z
   .object({
     input_id: z.string().trim().min(1).max(256),
     profile: PgmProfileSchema.optional(),
+    // The operator agreed to end the running recording.
+    stop_recording: z.boolean().optional(),
   })
+  .strict();
+
+export const PgmSourceClearSchema = z
+  .object({ stop_recording: z.boolean().optional() })
   .strict();
 
 export const PgmIceServerSchema = z

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
-import type { PgmRecordingT, PgmStatusT, VideoInputDescriptorT } from "@broadify/protocol";
+import type { PgmRecordingEndReasonT, PgmRecordingResultT, PgmRecordingT, PgmStatusT, VideoInputDescriptorT } from "@broadify/protocol";
 
 import { getBridgeContext } from "../bridge-context.js";
 import {
@@ -109,6 +109,12 @@ export function applyHelperEvent(current: PgmStatusT, line: string): { status: P
   return { status: current, kind: type, event };
 }
 
+const RECORDING_END_REASONS = new Set<string>([
+  "stopped", "source_changed", "source_lost", "disk_full", "write_failed", "stalled", "helper_exited", "shutdown",
+] satisfies PgmRecordingEndReasonT[]);
+
+const isRecordingEndReason = (value: unknown): value is PgmRecordingEndReasonT => typeof value === "string" && RECORDING_END_REASONS.has(value);
+
 const optionalNumber = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
 
 /**
@@ -203,6 +209,9 @@ export class PgmHelperManager {
   private store: PgmSourceStore | null = null;
   private source: PgmSourceFileT = EMPTY_PGM_SOURCE;
   private sourceLoaded = false;
+  private lastRecording: PgmRecordingResultT | null = null;
+  /** Why the bridge itself is ending the recording right now; the helper only knows that it was told to. */
+  private recordingEndReason: PgmRecordingEndReasonT | null = null;
 
   constructor(private readonly deps: PgmHelperManagerDepsT = defaultDeps) {
     const env = parsePgmEnv(deps.env);
@@ -295,7 +304,7 @@ export class PgmHelperManager {
   }
 
   getStatus(): PgmStatusT {
-    return { ...this.status, viewers: this.sessions.count() };
+    return { ...this.status, viewers: this.sessions.count(), last_recording: this.status.recording?.active ? null : this.lastRecording };
   }
 
   getSessions(): { sessions: Array<{ session_id: string; viewer_user_id: string; label: string | null; created_at: number }>; max_viewers: number; active_viewers: number } {
@@ -315,9 +324,13 @@ export class PgmHelperManager {
     return client.inputsList();
   }
 
-  /** The operator selects a source: it is saved and desired from now on. */
-  async selectSource(inputId: string, profile: "auto" | "lan" | "remote"): Promise<PgmStatusT> {
+  /**
+   * The operator selects a source: it is saved and desired from now on.
+   * @param stopRecording the operator agreed to end a running recording.
+   */
+  async selectSource(inputId: string, profile: "auto" | "lan" | "remote", stopRecording = false): Promise<PgmStatusT> {
     const client = await this.ensureRunning();
+    await this.endRecordingForSourceChange(stopRecording);
     const status = await client.sourceSelect(inputId, profile).catch((error) => this.rethrow(error));
     const input = status.input ? { kind: status.input.kind, stable_key: status.input.stable_key, display_name: status.input.display_name } : null;
     await this.persistSource({ version: 1, input, profile });
@@ -331,7 +344,8 @@ export class PgmHelperManager {
   }
 
   /** The operator clears the source: it is forgotten and no longer desired. */
-  async clearSource(): Promise<PgmStatusT> {
+  async clearSource(stopRecording = false): Promise<PgmStatusT> {
+    await this.endRecordingForSourceChange(stopRecording);
     await this.supervisor.disconnect();
     await this.persistSource({ version: 1, input: null, profile: this.getSource().profile });
     if (this.client) {
@@ -395,10 +409,52 @@ export class PgmHelperManager {
     return this.getStatus();
   }
 
+  /** The source carries the recording: changing it ends the file, so the operator has to say so. */
+  private async endRecordingForSourceChange(stopRecording: boolean): Promise<void> {
+    if (!this.client || !this.status.recording?.active) {
+      return;
+    }
+    if (!stopRecording) {
+      throw new PgmError("recording_active", "The program is being recorded. Stop the recording before changing the source.");
+    }
+    await this.endRecording(this.client, "source_changed");
+  }
+
+  /** Ends the recording with the time it needs; a file that could not be finished is reported, not thrown. */
+  private async endRecording(client: PgmHelperClient, reason: PgmRecordingEndReasonT): Promise<void> {
+    this.recordingEndReason = reason;
+    const filePath = this.status.recording?.file_path ?? null;
+    try {
+      await client.recordingStop();
+      this.noteRecordingEnd({ reason, ok: true, file_path: filePath, error: null });
+    } catch (error: unknown) {
+      this.noteRecordingEnd({ reason, ok: false, file_path: filePath && `${filePath}.part`, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  /**
+   * Keeps how a recording ended. The same end arrives twice, as the answer to
+   * the stop and as the helper's event; the event knows more and wins.
+   */
+  private noteRecordingEnd(result: Omit<PgmRecordingResultT, "ended_at_ms">, fromHelper = false): void {
+    if (!fromHelper && !this.status.recording?.active) {
+      return;
+    }
+    const reason = fromHelper && result.reason === "stopped" && this.recordingEndReason ? this.recordingEndReason : result.reason;
+    this.lastRecording = { ...result, reason, ended_at_ms: Date.now() };
+    if (this.status.recording) {
+      this.status = { ...this.status, recording: { active: false, file_path: null, started_at_ms: null, bytes: this.status.recording.bytes, error: result.error } };
+    }
+    if (reason !== "stopped" && reason !== "source_changed" || !result.ok) {
+      getLogger().warn(`[PGM] Recording ended (${reason}, ${result.ok ? "file finished" : "file not finished"})${result.error ? `: ${result.error}` : ""}`);
+    }
+  }
+
   async recordingStop(): Promise<PgmStatusT> {
     if (!this.client) {
       throw new PgmError("pgm_session_not_found", "No recording is running (helper is not active).");
     }
+    this.recordingEndReason = null;
     await this.client.recordingStop().catch((error) => this.rethrow(error));
     const status = await this.client.status().catch(() => null);
     if (status) {
@@ -425,6 +481,10 @@ export class PgmHelperManager {
   /** The supervisor's own select: at the start, after a crash, when the device is back. */
   private async openSource(config: PgmWantedSourceT, mode: ConnectionOpenModeT): Promise<void> {
     const client = await this.ensureRunning(mode);
+    if (this.status.recording?.active) {
+      // Without its source the recording only holds a growing gap.
+      await this.endRecording(client, "source_lost");
+    }
     const status = await client.sourceSelect(`${config.input.kind}:${config.input.stable_key}`, config.profile).catch((error) => this.rethrow(error));
     this.setStatus(status, "source_restored", true);
   }
@@ -634,6 +694,21 @@ export class PgmHelperManager {
     }
     if (applied.kind === "pgm_status" || applied.kind === "pgm_signal" || applied.kind === "pgm_error") {
       this.setStatus(applied.status, applied.kind, false);
+    } else if (applied.kind === "pgm_recording") {
+      const { event } = applied;
+      if (event.active === false) {
+        this.noteRecordingEnd({
+          reason: isRecordingEndReason(event.reason) ? event.reason : "stopped",
+          ok: event.ok !== false,
+          file_path: typeof event.file_path === "string" ? event.file_path : null,
+          error: typeof event.error === "string" ? event.error : null,
+        }, true);
+      } else if (event.active === true) {
+        this.recordingEndReason = null;
+      }
+      this.setStatus(applied.status, "recording_changed", true);
+    } else if (applied.kind === "pgm_recording_encoder_restarted") {
+      getLogger().warn(`[PGM] Recording encoder set up again: ${line}`);
     } else if (applied.kind === "pgm_viewer_state") {
       const viewerId = typeof applied.event.viewer_id === "string" ? applied.event.viewer_id : null;
       const viewerState = typeof applied.event.state === "string" ? applied.event.state : "";
@@ -791,6 +866,10 @@ export class PgmHelperManager {
       this.state = crashed ? "error" : "stopped";
     }
     this.sessions.clear();
+    if (this.status.recording?.active) {
+      const filePath = this.status.recording.file_path;
+      this.noteRecordingEnd({ reason: this.shutdownRequested ? "shutdown" : "helper_exited", ok: false, file_path: filePath && `${filePath}.part`, error: "The program helper ended while it was recording." });
+    }
     if (!crashed) {
       return;
     }
@@ -832,7 +911,7 @@ export class PgmHelperManager {
 const KNOWN_PGM_CODES = new Set([
   "pgm_disabled", "pgm_unsupported_bridge", "pgm_not_implemented", "pgm_viewer_limit", "pgm_no_signal", "pgm_sdp_invalid",
   "pgm_session_not_found", "input_not_found", "device_in_use", "camera_permission_denied", "encoder_unavailable", "helper_not_reachable",
-  "recording_failed", "snapshot_failed", "recording_unsupported",
+  "recording_failed", "snapshot_failed", "recording_unsupported", "recording_disk_full",
 ]);
 
 function isKnownPgmCode(code: string): code is import("./pgm-errors.js").PgmErrorCodeT {

@@ -17,6 +17,9 @@ export const PGM_ERROR_CODES = [
   "encoder_unavailable",
   "helper_not_reachable",
   "recording_failed",
+  // The source cannot change while it is recorded, unless the payload says `stop_recording`.
+  "recording_active",
+  "recording_disk_full",
   "snapshot_failed",
   // Windows bridges stream but do not record yet (ADR-0009, point 7).
   "recording_unsupported",

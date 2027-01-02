@@ -136,6 +136,16 @@ für Windows ADR-0009.
   `pgm_recording` (`active:true` mit denselben Encoder-Feldern, `active:false` mit `ok`/`error`) wird in der Bridge in
   `pgm_status.recording` gemergt, damit ein helperseitiger Stopp (Quelle entfernt) ohne Status-Roundtrip ankommt.
   Mit `BRIDGE_LOG_PERF=1` enthält `pgm_perf` zusätzlich `recording_fps`, `recording_kbps`, `recording_dropped`.
+  Ende der Aufnahme: `pgm_status.last_recording {reason, ok, file_path, ended_at_ms, error}` sagt, wie die letzte
+  Aufnahme seit dem Start der Bridge ausging. `reason`: `stopped` und `source_changed` (Bediener), `source_lost` (die Bridge
+  musste die Quelle neu wählen), `disk_full`, `write_failed`, `stalled`, `helper_exited`, `shutdown`. `ok: false` heißt, die
+  Datei wurde nicht abgeschlossen; `file_path` zeigt dann auf die `.part`. Der Helper prüft das alle 500 ms selbst und
+  beendet die Aufnahme: Start nur mit Platz für 5 Minuten (`recording_disk_full`), Ende unter der Untergrenze aus
+  `recorderStopFreeDiskBytes` (die Datei ist dann spielbar), bei einem Fehler des Writers sofort und nach 10 s, in denen
+  Bilder kommen und keines geschrieben wird (`recorder/recording_watchdog.h`). Verliert der Aufnahme-Encoder seine Sitzung,
+  richtet der Helper ihn im selben File neu ein (`pgm_recording_encoder_restarted`, höchstens ein Versuch je 3 s).
+  Während einer Aufnahme lehnen `pgm_source_select` und `pgm_source_clear` mit `recording_active` ab, außer das Payload
+  enthält `stop_recording: true`; dann wird die Datei zuerst abgeschlossen.
   Finalize beim Stopp ist auf `kRecorderFinalizeTimeoutMs` (15 s) begrenzt, unter `pgm.recording.stop` (20 s) und dem
   Relay-SLA (`scripts/pgm-helper-release-contract.test.cjs`). Die `macos/Info.plist` des Helpers deklariert die
   Ordner-/Laufwerks-Hinweistexte (Dokumente, Schreibtisch, Downloads, externe und Netzlaufwerke), damit macOS beim
@@ -155,7 +165,7 @@ für Windows ADR-0009.
 `pgm.status`, `pgm.sessions.list`, `pgm.perf.get`, `pgm.viewer.offer {viewer_id, sdp, profile, ice_servers[{url,username,credential}]}`
 → `{sdp}`, `pgm.viewer.close {viewer_id}`, `pgm.recording.start {file_path}`, `pgm.recording.stop`, `pgm.recording.status`,
 `pgm.snapshot {quality}` → `{jpeg_base64,width,height,captured_at_ms}`. Ereignisse: `ready`, `pgm_status`, `pgm_signal`, `pgm_error`,
-`pgm_encoder_configured`, `pgm_recording`, `pgm_recording_signal_mismatch`, `pgm_recording_fps_changed`, `pgm_inputs_changed`,
+`pgm_encoder_configured`, `pgm_recording`, `pgm_recording_encoder_restarted`, `pgm_recording_signal_mismatch`, `pgm_recording_fps_changed`, `pgm_inputs_changed`,
 `pgm_viewer_state`, `pgm_audio_unavailable`, `pgm_perf`, `shutdown`.
 Nur der Windows-Helper (vorbereitet, `pgm-live-preview-windows.md`): das Signal trägt `"decode":"mjpg"`, wenn das
 Gerät MJPG liefert und vor dem Encoder dekodiert wird; `pgm.recording.start` antwortet `recording_unsupported`; dazu
