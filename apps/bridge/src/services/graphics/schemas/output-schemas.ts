@@ -18,6 +18,18 @@ export const GraphicsOutputKeySchema = z.enum([
   "video_hdmi",
 ]);
 
+/** Outputs that go through a device port; the others need no hardware. */
+const DEVICE_OUTPUT_KEYS: ReadonlySet<string> = new Set([
+  "key_fill_sdi",
+  "video_sdi",
+  "video_hdmi",
+]);
+
+/** Whether this output can only work with its target device connected. */
+export const outputNeedsDevice = (
+  outputKey: z.infer<typeof GraphicsOutputKeySchema>,
+): boolean => DEVICE_OUTPUT_KEYS.has(outputKey);
+
 /**
  * Target render format (size + frame rate).
  */

@@ -914,6 +914,32 @@ describe("GraphicsManager", () => {
       expect(outputSupervisor.start).not.toHaveBeenCalled();
     });
 
+    it.each(["browser_input", "framebus", "key_fill_ndi"] as const)(
+      "applies a saved %s output at start: it has no device to wait for",
+      async (outputKey) => {
+        const persistedConfig = { ...createValidConfig(), outputKey, targets: {} };
+        mockOutputStoreGetConfig.mockReturnValue(persistedConfig);
+        const applyPersistedOutput = jest.fn(async () => ({
+          persistedApplyFailed: false,
+          persistedConfig,
+        }));
+        const outputSupervisor = createOutputSupervisor();
+        const manager = new GraphicsManager({
+          createRenderer,
+          runtimeInitService: {
+            initialize: jest.fn(async () => undefined),
+            applyPersistedOutput,
+          },
+          outputSupervisor: outputSupervisor as never,
+        });
+
+        await manager.restoreOutputOnStart();
+
+        expect(applyPersistedOutput).toHaveBeenCalledTimes(1);
+        expect(outputSupervisor.start).not.toHaveBeenCalled();
+      },
+    );
+
     it("starts no second restore while the output is already being recovered", async () => {
       const persistedConfig = createRealOutputConfig();
       mockOutputStoreGetConfig.mockReturnValue(persistedConfig);

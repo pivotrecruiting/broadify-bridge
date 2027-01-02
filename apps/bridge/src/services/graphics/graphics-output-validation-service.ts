@@ -12,6 +12,7 @@ import {
   VIDEO_PIXEL_FORMAT_PRIORITY,
   supportsAnyPixelFormat,
 } from "./output-format-policy.js";
+import { outputNeedsDevice } from "./schemas/output-schemas.js";
 import { findDevicePort } from "./graphics-device-port-resolver.js";
 import { OUTPUT_DEVICE_MODULE_NAMES } from "../output-device-modules.js";
 
@@ -75,12 +76,7 @@ export async function validateOutputTargets(
   targets: GraphicsTargetsT,
   options: ValidateOutputTargetsOptionsT = {},
 ): Promise<void> {
-  if (
-    outputKey === "stub" ||
-    outputKey === "framebus" ||
-    outputKey === "browser_input" ||
-    outputKey === "key_fill_ndi"
-  ) {
+  if (!outputNeedsDevice(outputKey)) {
     return;
   }
 
@@ -186,12 +182,7 @@ export async function validateOutputFormat(
   targets: GraphicsTargetsT,
   format: GraphicsFormatT,
 ): Promise<void> {
-  if (
-    outputKey === "stub" ||
-    outputKey === "framebus" ||
-    outputKey === "browser_input" ||
-    outputKey === "key_fill_ndi"
-  ) {
+  if (!outputNeedsDevice(outputKey)) {
     return;
   }
 

@@ -6,6 +6,7 @@
  */
 export {
   GRAPHICS_OUTPUT_CONFIG_VERSION,
+  outputNeedsDevice,
   GraphicsOutputKeySchema,
   GraphicsFormatSchema,
   GraphicsRangeSchema,

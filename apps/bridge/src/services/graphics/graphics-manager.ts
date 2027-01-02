@@ -16,6 +16,7 @@ import {
   GraphicsRemoveSchema,
   GraphicsRemovePresetSchema,
   GRAPHICS_OUTPUT_CONFIG_VERSION,
+  outputNeedsDevice,
 } from "./graphics-schemas.js";
 import { outputConfigStore } from "./output-config-store.js";
 import { StubOutputAdapter } from "./output-adapters/stub-output-adapter.js";
@@ -403,8 +404,8 @@ export class GraphicsManager {
    * `mode_activate`. Without it nothing is attempted and nothing is
    * published: the output is handed to the supervisor, which brings it up as
    * soon as the device appears. A bridge that starts while its operator is in
-   * a meeting and the Studio device is in a drawer stays quiet. A saved stub
-   * config needs no device and is applied right away.
+   * a meeting and the Studio device is in a drawer stays quiet. A saved output
+   * that needs no device (stub, browser input) is applied right away.
    *
    * @returns Promise resolved when the restore was started or skipped.
    */
@@ -423,7 +424,7 @@ export class GraphicsManager {
       return;
     }
     if (
-      !isRealOutput(persisted) ||
+      !outputNeedsDevice(persisted.outputKey) ||
       (await this.isOutputTargetPresent(persisted))
     ) {
       await this.applyPersistedOutput();
@@ -1322,10 +1323,16 @@ export class GraphicsManager {
     });
   }
 
-  /** Whether every target port of this output is in the device cache right now. */
+  /**
+   * Whether every target port of this output is in the device cache right now.
+   * True for an output without a device: there is nothing to wait for.
+   */
   private async isOutputTargetPresent(
     config: GraphicsOutputConfigT,
   ): Promise<boolean> {
+    if (!outputNeedsDevice(config.outputKey)) {
+      return true;
+    }
     const targetIds = [
       config.targets.output1Id,
       config.targets.output2Id,
