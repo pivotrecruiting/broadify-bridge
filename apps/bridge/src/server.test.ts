@@ -134,6 +134,13 @@ jest.mock("./services/graphics/graphics-manager.js", () => ({
   },
 }));
 
+const mockMeetingBackShutdown = jest.fn().mockResolvedValue(undefined);
+const mockMeetingFrontShutdown = jest.fn().mockResolvedValue(undefined);
+jest.mock("./services/meeting/meeting-graphics-manager.js", () => ({
+  meetingBackGraphicsManager: { shutdown: () => mockMeetingBackShutdown() },
+  meetingFrontGraphicsManager: { shutdown: () => mockMeetingFrontShutdown() },
+}));
+
 jest.mock("./services/intelligence/usage-event-recorder.js", () => ({
   graphicsUsageRecorder: {
     initialize: (...args: unknown[]) => mockUsageRecorderInitialize(...args),
@@ -808,6 +815,26 @@ describe("server", () => {
         expect.stringContaining("[Graphics] Shutdown encountered an error:")
       );
       expect(mockClose).toHaveBeenCalled();
+      expect(exitSpy).toHaveBeenCalledWith(0);
+    });
+
+    it("shutdown ends both meeting planes, also when one of them fails", async () => {
+      mockMeetingBackShutdown.mockRejectedValueOnce(new Error("Renderer busy"));
+
+      const { createServer, startServer } = await import("./server.js");
+      const config = createBaseConfig();
+      const server = await createServer(config);
+      await startServer(server, config);
+
+      const sigTermHandler = (process.on as jest.Mock).mock.calls.find(
+        (c: [string, unknown]) => c[0] === "SIGTERM"
+      )?.[1] as () => Promise<void>;
+      await sigTermHandler();
+
+      expect(mockMeetingFrontShutdown).toHaveBeenCalled();
+      expect(mockLog.warn).toHaveBeenCalledWith(
+        "[Graphics] Meeting plane shutdown encountered an error: Renderer busy"
+      );
       expect(exitSpy).toHaveBeenCalledWith(0);
     });
 

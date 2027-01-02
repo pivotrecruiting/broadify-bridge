@@ -31,6 +31,10 @@ import {
 import { graphicsManager } from "./services/graphics/graphics-manager.js";
 import { graphicsUsageRecorder } from "./services/intelligence/usage-event-recorder.js";
 import { ciSessionCoordinator } from "./services/intelligence/ci-session-coordinator.js";
+import {
+  meetingBackGraphicsManager,
+  meetingFrontGraphicsManager,
+} from "./services/meeting/meeting-graphics-manager.js";
 import { meetingHelperManager } from "./services/meeting/meeting-helper-manager.js";
 import { pgmHelperManager } from "./services/pgm/pgm-helper-manager.js";
 import { companionService } from "./services/companion/companion-service.js";
@@ -439,6 +443,22 @@ export async function startServer(
         server.log.warn(
           `[Meeting] Shutdown encountered an error: ${message}`
         );
+      }
+
+      // The renderers of the meeting planes, once nothing reads them any more.
+      // Left alone they end themselves up to 2 s after the bridge, and the
+      // graphics on air never get their closing entry.
+      const meetingGraphics = await Promise.allSettled(
+        [meetingBackGraphicsManager, meetingFrontGraphicsManager].map((manager) =>
+          withTimeout("meeting graphics shutdown", manager.shutdown(), 3000),
+        ),
+      );
+      for (const result of meetingGraphics) {
+        if (result.status === "rejected") {
+          const reason: unknown = result.reason;
+          const message = reason instanceof Error ? reason.message : String(reason);
+          server.log.warn(`[Graphics] Meeting plane shutdown encountered an error: ${message}`);
+        }
       }
 
       server.log.info("[PGM] Shutting down live program helper...");
