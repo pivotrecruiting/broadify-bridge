@@ -1,5 +1,5 @@
 import "./app-bootstrap.js";
-import { app, BrowserWindow, powerMonitor, powerSaveBlocker, shell } from "electron";
+import { app, BrowserWindow, dialog, powerMonitor, powerSaveBlocker, shell } from "electron";
 import {
   getArgMap,
   resolveRendererEntry,
@@ -182,6 +182,12 @@ let mainWindow: BrowserWindow | null = null;
 // Keeps the bridge service running while the app runs (ADR-0014): created
 // with the IPC handlers, told about the shutdown from the module scope.
 let bridgeService: BridgeServiceController | null = null;
+/** macOS: the window was closed while the service ran on. */
+let windowHiddenByClose = false;
+let quitConfirmationOpen = false;
+let systemIsShuttingDown = false;
+/** After an uncaught exception the app starts again only if it had run this long. */
+const RELAUNCH_MIN_UPTIME_MS = 60_000;
 const bridgeStartConfigStore = new BridgeStartConfigStore(() =>
   app.getPath("userData"),
 );
@@ -626,7 +632,68 @@ async function awaitAppShutdownCleanup(): Promise<void> {
   }
 }
 
-async function shutdownAndExit(): Promise<void> {
+/** True while closing the app would take something down the operator started. */
+function isBridgeServiceActive(): boolean {
+  return bridgeProcessManager.isRunning() || bridgeService?.isWanted() === true;
+}
+
+/** Brings the window back, whether it was closed, minimized or only covered. */
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  if (windowHiddenByClose) {
+    windowHiddenByClose = false;
+    mainWindow.show();
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+}
+
+/** The window goes away, the service stays: Dock and taskbar bring it back. */
+function keepServiceWithoutWindow(window: BrowserWindow): void {
+  logAppInfo("[Main] Window closed while the bridge service is active; it keeps running");
+  if (process.platform === "darwin") {
+    windowHiddenByClose = true;
+    window.hide();
+  } else {
+    window.minimize();
+  }
+}
+
+/** Quits at once without a service, otherwise after the operator confirmed. */
+async function quitAfterConfirmation(): Promise<void> {
+  if (appShutdownStarted || quitConfirmationOpen) {
+    return;
+  }
+  if (!systemIsShuttingDown && isBridgeServiceActive()) {
+    quitConfirmationOpen = true;
+    try {
+      const { response } = await dialog.showMessageBox({
+        type: "warning",
+        message: "Quit Broadify Bridge?",
+        detail:
+          "The bridge service is running. Quitting stops graphics, recordings and the connection to the web app.",
+        buttons: ["Quit", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (response !== 0) {
+        return;
+      }
+    } catch (error: unknown) {
+      logAppWarn(
+        `[Main] Quit confirmation failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      quitConfirmationOpen = false;
+    }
+  }
+  await shutdownAndExit();
+}
+
+async function shutdownAndExit({ relaunch = false } = {}): Promise<void> {
   if (appShutdownStarted) {
     return;
   }
@@ -636,6 +703,9 @@ async function shutdownAndExit(): Promise<void> {
   try {
     await awaitAppShutdownCleanup();
   } finally {
+    if (relaunch) {
+      app.relaunch();
+    }
     app.exit(0);
   }
 }
@@ -643,24 +713,30 @@ async function shutdownAndExit(): Promise<void> {
 // Last-resort handlers: without these, one unhandled rejection kills the main
 // process with no log entry and no bridge/helper cleanup (Node >= 15 hard-
 // exits), leaving the camera and ports held by orphans. Sentry captures the
-// error via its own hooks; we log and run the ordered shutdown.
+// error via its own hooks.
+// A rejected promise leaves the process intact: it is logged, the show goes
+// on. After an uncaught exception the state is unknown: ordered shutdown and
+// a fresh start, which brings the service back (`startOnLaunch`). An app that
+// fails right after its start is not started again and again.
 if (!isRendererProcess) {
-  let fatalErrorHandled = false;
-  const handleFatalError = (kind: string, error: unknown): void => {
-    const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-    logAppError(`[Main] ${kind}: ${message}`);
-    if (fatalErrorHandled) {
-      return;
-    }
-    fatalErrorHandled = true;
-    void shutdownAndExit();
-  };
+  const startedAt = Date.now();
+  const describe = (error: unknown): string =>
+    error instanceof Error ? (error.stack ?? error.message) : String(error);
   process.on("uncaughtException", (error) => {
-    handleFatalError("uncaughtException", error);
+    logAppError(`[Main] uncaughtException: ${describe(error)}`);
+    void shutdownAndExit({
+      relaunch: Date.now() - startedAt >= RELAUNCH_MIN_UPTIME_MS,
+    });
   });
   process.on("unhandledRejection", (reason) => {
-    handleFatalError("unhandledRejection", reason);
+    logAppError(`[Main] unhandledRejection: ${describe(reason)}`);
   });
+  // A signal comes from a terminal or the system, where nobody answers a dialog.
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      void shutdownAndExit();
+    });
+  }
 }
 
 // Single Instance Lock: Prevent multiple instances of the app
@@ -687,20 +763,21 @@ if (!isRendererProcess) {
         );
         return;
       }
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.focus();
+      showMainWindow();
+    });
+
+    // macOS: a click on the Dock icon brings back a window that was closed.
+    app.on("activate", () => {
+      if (windowHiddenByClose && !appShutdownStarted) {
+        showMainWindow();
       }
     });
 
     // macOS: Handle open-url event (for protocol handlers)
     app.on("open-url", (event, _url) => {
       event.preventDefault();
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.focus();
-        // Handle URL if needed (e.g., pass to renderer via IPC)
-      }
+      // Handle URL if needed (e.g., pass to renderer via IPC)
+      showMainWindow();
     });
 
     app.on("ready", () => {
@@ -1533,13 +1610,26 @@ if (!isRendererProcess) {
           );
         });
 
-      // Cleanup on window close
-      mainWindow.on("close", (event) => {
+      // Closing the window is not quitting: a running service stays.
+      const window = mainWindow;
+      window.on("close", (event) => {
         if (appShutdownCompleted) {
           return;
         }
         event?.preventDefault();
+        if (!appShutdownStarted && isBridgeServiceActive()) {
+          keepServiceWithoutWindow(window);
+          return;
+        }
         void shutdownAndExit();
+      });
+
+      // Logging out or switching the machine off must not wait for an answer.
+      powerMonitor.on("shutdown", () => {
+        systemIsShuttingDown = true;
+        if (quitConfirmationOpen) {
+          void shutdownAndExit();
+        }
       });
 
       // Cleanup on app quit
@@ -1548,7 +1638,7 @@ if (!isRendererProcess) {
           return;
         }
         event?.preventDefault();
-        void shutdownAndExit();
+        void quitAfterConfirmation();
       });
     });
   }

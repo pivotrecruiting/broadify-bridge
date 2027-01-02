@@ -102,7 +102,10 @@ Alle Zeitbudgets fuer das Herunterfahren liegen in einem Modul; Invariante **Bri
 
 ### Quit-Pfad und Install-Hook
 - `awaitAppShutdownCleanup()` (`main.ts`) fuehrt `runAppShutdownCleanup()` gegen `APP_SHUTDOWN_TIMEOUT_MS` aus, loggt `[Shutdown] Cleanup timed out after 30000ms; forcing app exit` bei Timeout, wirft nie und setzt in `finally` `appShutdownCompleted = true` (Quit-Guard frei).
-- `shutdownAndExit()` (Fenster-Close, `before-quit`, Fatal-Handler) = `awaitAppShutdownCleanup()` + `app.exit(0)`.
+- `shutdownAndExit()` = `awaitAppShutdownCleanup()` + `app.exit(0)`.
+- Fenster schliessen beendet nur ohne aktiven Dienst. Laeuft der Dienst oder soll er laufen (`isWanted()`), bleibt er: unter macOS wird das Fenster ausgeblendet (Klick auf das Dock-Icon holt es zurueck), unter Windows minimiert.
+- Beenden (`before-quit`, Cmd+Q) fragt bei aktivem Dienst einmal nach, Vorgabe ist „Cancel“. Ohne Rueckfrage beenden: Abmelden oder Ausschalten des Rechners (`powerMonitor` `shutdown`), `SIGTERM`/`SIGINT` und der Update-Installer.
+- `unhandledRejection` wird nur geloggt. `uncaughtException` faehrt geordnet herunter und startet die App neu (`app.relaunch()`), wenn sie mindestens 60 s lief; der Dienst kommt dann ueber `startOnLaunch()` zurueck.
 - Install-Hook: `appUpdaterService.setInstallPreparationHook(...)` wird im `ready`-Handler **genau einmal und vor** `appUpdaterService.initialize(...)` registriert; der Status-Listener leitet nur noch Status an den Renderer weiter. Der Hook setzt `appShutdownStarted = true` (ein Fenster-Close waehrend des Installs loest keinen `app.exit` mehr aus) und ruft `awaitAppShutdownCleanup()`; danach uebernimmt `autoUpdater.quitAndInstall()` den normalen Quit. UI-Text waehrend des Hooks: „Stopping bridge and installing update…".
 
 ### Single-Instance Lock

@@ -223,15 +223,20 @@ const mockAppendSwitch = jest.fn();
 let singleInstanceLockReturns = true;
 const mockRequestSingleInstanceLock = jest.fn(() => singleInstanceLockReturns);
 const mockAppHide = jest.fn();
+const mockAppRelaunch = jest.fn();
+const mockShowMessageBox = jest.fn();
+const activateHandlers: Array<() => void> = [];
 const mockAppOn = jest.fn((event: string, handler: () => void) => {
   if (event === "ready") readyHandlers.push(handler);
   if (event === "second-instance") secondInstanceHandlers.push(handler);
   if (event === "open-url")
     openUrlHandlers.push(handler as (event: { preventDefault: () => void }, _url: string) => void);
   if (event === "before-quit") beforeQuitHandlers.push(handler);
+  if (event === "activate") activateHandlers.push(handler);
 });
 
 jest.mock("electron", () => ({
+  dialog: { showMessageBox: (...args: unknown[]) => mockShowMessageBox(...args) },
   powerMonitor: {
     on: jest.fn((event: string, handler: () => void) => {
       powerMonitorHandlers[event] ??= [];
@@ -259,6 +264,7 @@ jest.mock("electron", () => ({
     exit: (code?: number) => mockAppExit(code),
     quit: () => mockAppQuit(),
     hide: () => mockAppHide(),
+    relaunch: () => mockAppRelaunch(),
     on: mockAppOn,
     get isPackaged() {
       return mockAppIsPackaged();
@@ -277,6 +283,8 @@ jest.mock("electron", () => ({
       restore: jest.Mock;
       focus: jest.Mock;
       minimize: jest.Mock;
+      hide: jest.Mock;
+      show: jest.Mock;
     },
   ) {
     this.webContents = { on: jest.fn(), send: jest.fn() };
@@ -288,6 +296,8 @@ jest.mock("electron", () => ({
     this.restore = jest.fn();
     this.focus = jest.fn();
     this.minimize = jest.fn(() => mockWindowMinimize());
+    this.hide = jest.fn();
+    this.show = jest.fn();
     return this;
   }),
   shell: { openExternal: jest.fn().mockResolvedValue(undefined) },
@@ -326,6 +336,8 @@ describe("main", () => {
     secondInstanceHandlers.length = 0;
     openUrlHandlers.length = 0;
     beforeQuitHandlers.length = 0;
+    activateHandlers.length = 0;
+    mockShowMessageBox.mockReset().mockResolvedValue({ response: 1 });
     powerMonitorHandlers.resume.length = 0;
     powerMonitorHandlers["unlock-screen"].length = 0;
     process.argv = ["/usr/bin/electron", "/app"];
@@ -448,6 +460,7 @@ describe("main", () => {
       const closeCb = win.on.mock.calls.find((c: unknown[]) => c[0] === "close")?.[1];
       // Shutdown in flight: the bridge stop has not returned yet.
       mockStop.mockReturnValue(new Promise(() => {}));
+      mockIsRunning.mockReturnValue(false);
       closeCb({ preventDefault: jest.fn() });
 
       secondInstanceHandlers[0]();
@@ -534,6 +547,7 @@ describe("main", () => {
     });
 
     it("before-quit runs cleanup and updater shutdown", async () => {
+      mockIsRunning.mockReturnValue(false);
       await readyHandlers[0]();
       expect(beforeQuitHandlers.length).toBe(1);
       await beforeQuitHandlers[0]();
@@ -1647,15 +1661,150 @@ describe("main", () => {
       expect(shell.openExternal).not.toHaveBeenCalled();
     });
 
-    it("window close handler stops health check and bridge", async () => {
-      await readyHandlers[0]();
-      const { BrowserWindow } = await import("electron");
-      const win = (BrowserWindow as jest.Mock).mock.results[0].value;
-      const closeCb = win.on.mock.calls.find((c: unknown[]) => c[0] === "close")?.[1];
-      expect(closeCb).toBeDefined();
-      mockStop.mockClear();
-      await closeCb();
-      expect(mockStop).toHaveBeenCalled();
+    describe("closing and quitting", () => {
+      const open = async () => {
+        await readyHandlers[0]();
+        const { BrowserWindow } = await import("electron");
+        const win = (BrowserWindow as jest.Mock).mock.results[0].value;
+        const close = win.on.mock.calls.find((c: unknown[]) => c[0] === "close")?.[1];
+        mockStop.mockClear();
+        return { win, close: () => close({ preventDefault: jest.fn() }) };
+      };
+      const quit = async () => {
+        const event = { preventDefault: jest.fn() };
+        beforeQuitHandlers[0](event);
+        await new Promise((resolve) => setImmediate(resolve));
+        return event;
+      };
+
+      it("closing the window ends the app while no service runs", async () => {
+        mockIsRunning.mockReturnValue(false);
+        const { win, close } = await open();
+        close();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(win.hide).not.toHaveBeenCalled();
+        expect(mockStop).toHaveBeenCalledTimes(1);
+        expect(mockAppExit).toHaveBeenCalledWith(0);
+      });
+
+      it("macOS: closing the window keeps a running service, the Dock brings it back", async () => {
+        const restore = overridePlatform("darwin");
+        try {
+          mockIsRunning.mockReturnValue(true);
+          const { win, close } = await open();
+          close();
+          expect(win.hide).toHaveBeenCalledTimes(1);
+          expect(mockStop).not.toHaveBeenCalled();
+          expect(mockAppExit).not.toHaveBeenCalled();
+
+          activateHandlers[0]();
+          expect(win.show).toHaveBeenCalledTimes(1);
+          // Activating a window that was not closed changes nothing.
+          activateHandlers[0]();
+          expect(win.show).toHaveBeenCalledTimes(1);
+        } finally {
+          restore();
+        }
+      });
+
+      it("Windows: closing the window leaves it in the taskbar", async () => {
+        const restore = overridePlatform("win32");
+        try {
+          mockIsRunning.mockReturnValue(true);
+          const { win, close } = await open();
+          close();
+          expect(win.minimize).toHaveBeenCalled();
+          expect(win.hide).not.toHaveBeenCalled();
+          expect(mockStop).not.toHaveBeenCalled();
+        } finally {
+          restore();
+        }
+      });
+
+      it("quitting asks while the service runs and stays on Cancel", async () => {
+        mockIsRunning.mockReturnValue(true);
+        await open();
+        const event = await quit();
+        expect(event.preventDefault).toHaveBeenCalled();
+        expect(mockShowMessageBox).toHaveBeenCalledWith(
+          expect.objectContaining({
+            detail: expect.stringContaining("bridge service is running"),
+            defaultId: 1,
+            cancelId: 1,
+          }),
+        );
+        expect(mockStop).not.toHaveBeenCalled();
+        expect(mockAppExit).not.toHaveBeenCalled();
+
+        mockShowMessageBox.mockResolvedValue({ response: 0 });
+        await quit();
+        expect(mockStop).toHaveBeenCalledTimes(1);
+        expect(mockAppExit).toHaveBeenCalledWith(0);
+      });
+
+      it("asks once, however often the operator quits", async () => {
+        mockIsRunning.mockReturnValue(true);
+        mockShowMessageBox.mockReturnValue(new Promise(() => {}));
+        await open();
+        await quit();
+        await quit();
+        expect(mockShowMessageBox).toHaveBeenCalledTimes(1);
+      });
+
+      it("does not hold up a shutdown of the machine", async () => {
+        mockIsRunning.mockReturnValue(true);
+        await open();
+        powerMonitorHandlers.shutdown.at(-1)?.();
+        await quit();
+        expect(mockShowMessageBox).not.toHaveBeenCalled();
+        expect(mockAppExit).toHaveBeenCalledWith(0);
+      });
+    });
+
+    describe("errors nobody caught", () => {
+      const load = async () => {
+        const on = jest.spyOn(process, "on").mockReturnThis();
+        jest.resetModules();
+        await import("./main.js");
+        const handler = (name: string) =>
+          on.mock.calls.find((c) => c[0] === name)?.[1] as (error: unknown) => void;
+        const handlers = { exception: handler("uncaughtException"), rejection: handler("unhandledRejection") };
+        on.mockRestore();
+        return handlers;
+      };
+      const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+      it("a rejected promise is logged and ends nothing", async () => {
+        const { rejection } = await load();
+        rejection(new Error("lost"));
+        await settle();
+        expect(mockLogAppError).toHaveBeenCalledWith(expect.stringContaining("lost"));
+        expect(mockStop).not.toHaveBeenCalled();
+        expect(mockAppExit).not.toHaveBeenCalled();
+      });
+
+      it("an exception shuts down in order and starts the app again", async () => {
+        const now = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+        try {
+          const { exception } = await load();
+          now.mockReturnValue(1_000_000 + 60_000);
+          exception(new Error("broken"));
+          await settle();
+          expect(mockStop).toHaveBeenCalledTimes(1);
+          expect(mockAppRelaunch).toHaveBeenCalledTimes(1);
+          expect(mockAppExit).toHaveBeenCalledWith(0);
+        } finally {
+          now.mockRestore();
+        }
+      });
+
+      it("an app that breaks right after its start stays closed", async () => {
+        const { exception } = await load();
+        exception(new Error("broken"));
+        await settle();
+        expect(mockAppRelaunch).not.toHaveBeenCalled();
+        expect(mockAppExit).toHaveBeenCalledWith(0);
+      });
     });
 
     it("loads dev URL when isDev returns true", async () => {
