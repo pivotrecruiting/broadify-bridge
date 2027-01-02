@@ -167,6 +167,8 @@ export function buildBridgeSpawnEnv(params: {
     // Lets the bridge server detect a dead desktop app and exit instead of
     // surviving as a detached orphan (the bridge spawns with detached: true).
     BRIDGE_PARENT_PID: String(process.pid),
+    // The bridge takes the shutdown request on its stdin.
+    BRIDGE_STDIN_CONTROL: "1",
   } as Record<string, string>;
 
   if (relayEnabled) {

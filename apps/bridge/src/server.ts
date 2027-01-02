@@ -48,6 +48,7 @@ import {
   ensureBridgeLogFile,
 } from "./services/log-file.js";
 import { endOrphanedHelpers } from "./services/helpers/orphaned-helpers.js";
+import { requestShutdown, setShutdownHandler } from "./services/shared/shutdown-request.js";
 import { resolveDecklinkHelperPath } from "./modules/decklink/decklink-helper.js";
 import { resolveAtemUsbHelperPath } from "./services/engine/adapters/atem-usb-adapter.js";
 import { bindConsoleToLogger } from "./services/console-to-pino.js";
@@ -386,7 +387,7 @@ export async function startServer(
       ),
     ]);
 
-  const shutdown = async (signal: string) => {
+  const shutdown = async (reason: string) => {
     // FIRST: the process-group SIGTERM may kill the meeting helper before the
     // meeting stop step below runs; without this its exit would be classified
     // as a crash and a restart would be armed mid-shutdown.
@@ -395,7 +396,7 @@ export async function startServer(
     pgmHelperManager.beginShutdown();
     // Closes the Satellite session; what is desired stays for the next start.
     companionService.shutdown();
-    server.log.info(`Received ${signal}, shutting down gracefully...`);
+    server.log.info(`Shutting down gracefully (${reason})...`);
     // Budget must cover MP4 finalization on quit-while-recording: the meeting
     // stop step below waits up to ~20s for recording.stop + control.shutdown.
     const failSafe = setTimeout(() => {
@@ -455,8 +456,8 @@ export async function startServer(
       );
       for (const result of meetingGraphics) {
         if (result.status === "rejected") {
-          const reason: unknown = result.reason;
-          const message = reason instanceof Error ? reason.message : String(reason);
+          const cause: unknown = result.reason;
+          const message = cause instanceof Error ? cause.message : String(cause);
           server.log.warn(`[Graphics] Meeting plane shutdown encountered an error: ${message}`);
         }
       }
@@ -528,6 +529,7 @@ export async function startServer(
     }
   };
 
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  setShutdownHandler(shutdown);
+  process.on("SIGTERM", () => requestShutdown("SIGTERM"));
+  process.on("SIGINT", () => requestShutdown("SIGINT"));
 }

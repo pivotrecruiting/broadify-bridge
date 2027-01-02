@@ -6,6 +6,10 @@ import {
   createFatalErrorHandler,
   ignoreOutputPipeErrors,
 } from "./services/shared/fatal-error-guard.js";
+import {
+  listenForStdinShutdown,
+  requestShutdown,
+} from "./services/shared/shutdown-request.js";
 
 ignoreOutputPipeErrors();
 
@@ -32,19 +36,34 @@ const loadDotenv = () => {
 
 loadDotenv();
 
+/**
+ * Starts the ordered shutdown (server.ts), so helpers (camera, recorder!) are
+ * stopped, and exits when it hangs. The budget must cover MP4 finalization
+ * (~20s). Before the server runs there is nothing to stop: exit at once.
+ */
+const shutdownOrExit = (reason: string, exitCode: number): void => {
+  if (!requestShutdown(reason)) {
+    process.exit(exitCode);
+  }
+  setTimeout(() => {
+    process.exit(exitCode);
+  }, 30_000).unref();
+};
+
+// The desktop app's stop request on Windows, where no signal can be caught.
+if (process.env.BRIDGE_STDIN_CONTROL === "1") {
+  listenForStdinShutdown(process.stdin, () =>
+    shutdownOrExit("desktop app", 0),
+  );
+}
+
 // Last-resort handlers: without these, a single unhandled rejection kills the
 // bridge with no log line and no helper cleanup (Node >= 15 hard-exits). Log,
-// then reuse the SIGTERM path so the graceful shutdown in server.ts runs and
-// helpers (camera, recorder!) are stopped; force-exit if that hangs.
+// then shut down in order.
 const handleFatalError = createFatalErrorHandler({
   // Looked up per call: server.ts redirects console into the log file.
   log: (...args) => console.error(...args),
-  startShutdown: () => {
-    process.kill(process.pid, "SIGTERM");
-    setTimeout(() => {
-      process.exit(1);
-    }, 30_000).unref();
-  },
+  startShutdown: () => shutdownOrExit("fatal error", 1),
 });
 process.on("uncaughtException", (error) => {
   handleFatalError("uncaughtException", error);
@@ -68,13 +87,7 @@ if (Number.isFinite(bridgeParentPid) && bridgeParentPid > 0) {
         return;
       }
       parentDeathHandled = true;
-      // Reuse the SIGTERM path so helpers (meeting helper, renderers) are
-      // stopped gracefully; force-exit if that shutdown hangs. The budget
-      // must cover MP4 finalization on death-while-recording (~20s).
-      process.kill(process.pid, "SIGTERM");
-      setTimeout(() => {
-        process.exit(0);
-      }, 30_000).unref();
+      shutdownOrExit("desktop app is gone", 0);
     }
   }, 2000).unref();
 }

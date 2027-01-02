@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 
 type BridgeChildProcessLikeT = {
   pid?: number;
+  stdin?: { writable: boolean; write: (text: string) => unknown } | null;
   kill: (signal: NodeJS.Signals) => void;
   once: (event: "exit", listener: () => void) => void;
 };
@@ -48,6 +49,28 @@ function signalProcessTree(
 }
 
 /**
+ * Asks the bridge to end in order. Windows has no signals: `kill("SIGTERM")`
+ * ends the process at once, so the request goes over the bridge's stdin
+ * (apps/bridge/src/services/shared/shutdown-request.ts). Without that pipe
+ * nothing can be asked, and the whole tree is ended.
+ */
+function requestStop(processRef: BridgeChildProcessLikeT): void {
+  if (process.platform !== "win32") {
+    signalProcessTree(processRef, "SIGTERM");
+    return;
+  }
+  if (processRef.stdin?.writable) {
+    try {
+      processRef.stdin.write("shutdown\n");
+      return;
+    } catch {
+      // The pipe broke; fall through.
+    }
+  }
+  signalProcessTree(processRef, "SIGKILL");
+}
+
+/**
  * Stop a child process (and its process group) gracefully and force-kill on
  * timeout. Never rejects: on timeout the tree receives SIGKILL and shutdown
  * continues — a hanging bridge must not block quitting the app.
@@ -56,8 +79,6 @@ export async function stopChildProcessGracefully(
   processRef: BridgeChildProcessLikeT,
   timeoutMs: number = 5000,
 ): Promise<void> {
-  signalProcessTree(processRef, "SIGTERM");
-
   await new Promise<void>((resolve) => {
     const timeout = setTimeout(() => {
       signalProcessTree(processRef, "SIGKILL");
@@ -68,5 +89,7 @@ export async function stopChildProcessGracefully(
       clearTimeout(timeout);
       resolve();
     });
+
+    requestStop(processRef);
   });
 }

@@ -4,8 +4,9 @@
  *
  * Invariant: BRIDGE_STOP_GRACE_MS < APP_SHUTDOWN_TIMEOUT_MS < INSTALL_CLEANUP_TIMEOUT_MS
  *
- * - BRIDGE_STOP_GRACE_MS is the time the bridge child gets after SIGTERM
- *   before its process group is SIGKILLed. It is deliberately NOT shortened
+ * - BRIDGE_STOP_GRACE_MS is the time the bridge child gets after the stop
+ *   request (SIGTERM, on Windows a line on its stdin) before its process
+ *   group is killed. It is deliberately NOT shortened
  *   on quit or install: the bridge's graceful shutdown finalizes an in-flight
  *   meeting recording (its meeting stop step waits up to ~22 s for
  *   recording.stop + control.shutdown, see apps/bridge/src/server.ts). A

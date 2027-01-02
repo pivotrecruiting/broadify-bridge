@@ -105,6 +105,10 @@ flowchart LR
 Die Timer- und Retry-Logik des Engine-Reconnects liegt im `EngineAdapterService`, nicht in `server.ts`.
 
 ## Shutdown-Reihenfolge
+- Alle Auslöser laufen über `requestShutdown()` (`services/shared/shutdown-request.ts`), der Ablauf startet dadurch
+  genau einmal: `SIGTERM`/`SIGINT`, die Zeile `shutdown` auf stdin (nur mit `BRIDGE_STDIN_CONTROL=1`, das setzt die
+  Desktop-App), ein fataler Fehler und das Ende der Desktop-App (`index.ts`). Die Bridge schickt sich selbst kein
+  Signal, weil das unter Windows den Prozess sofort beendet.
 - `engineAdapter.beginShutdown()` ist das erste Statement im Shutdown-Handler.
   Dadurch werden Engine-Reconnects unterdrückt, bevor weitere Stop-Schritte
   laufen.

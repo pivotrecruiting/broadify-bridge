@@ -776,7 +776,7 @@ describe("server", () => {
       await sigTermHandler();
 
       expect(mockLog.info).toHaveBeenCalledWith(
-        "Received SIGTERM, shutting down gracefully..."
+        "Shutting down gracefully (SIGTERM)..."
       );
       expect(mockEngineBeginShutdown).toHaveBeenCalled();
       // A shutdown is not the operator's disconnect: the engine must be

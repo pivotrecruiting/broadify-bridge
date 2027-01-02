@@ -230,7 +230,8 @@ export class BridgeProcessManager {
       }
 
       this.bridgeProcess = spawn(bridgePath, args, {
-        stdio: ["ignore", "pipe", "pipe"],
+        // stdin carries the shutdown request on Windows (bridge-process-stop.ts).
+        stdio: ["pipe", "pipe", "pipe"],
         cwd,
         env,
         // Own process group (POSIX): quitting kills the whole bridge tree
@@ -253,6 +254,8 @@ export class BridgeProcessManager {
       });
 
       const child = this.bridgeProcess;
+      // A bridge that is already gone breaks the pipe; its exit is handled below.
+      child.stdin?.on("error", () => undefined);
       child.on("exit", (code, signal) => {
         const exitMsg = `Bridge process exited with code ${code} and signal ${signal}\n`;
         console.log(exitMsg);

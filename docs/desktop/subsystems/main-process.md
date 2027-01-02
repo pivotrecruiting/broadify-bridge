@@ -96,7 +96,7 @@ Alle Zeitbudgets fuer das Herunterfahren liegen in einem Modul; Invariante **Bri
 
 | Konstante | Wert | Verbraucher | Bedeutung |
 |---|---|---|---|
-| `BRIDGE_STOP_GRACE_MS` | 25 000 | `bridge-process-manager.ts` (`stop()`) | Zeit nach SIGTERM bis SIGKILL der Prozessgruppe. Wird **nicht** verkuerzt: der Bridge-Shutdown finalisiert eine laufende Aufnahme (Meeting-Stop bis ~22 s, `apps/bridge/src/server.ts`); frueheres SIGKILL zerstoert die MP4. |
+| `BRIDGE_STOP_GRACE_MS` | 25 000 | `bridge-process-manager.ts` (`stop()`) | Zeit zwischen der Bitte ans Beenden und dem harten Ende des Prozessbaums. Die Bitte ist unter macOS `SIGTERM` an die Prozessgruppe, unter Windows die Zeile `shutdown` auf stdin der Bridge (`bridge-process-stop.ts`; dort gibt es kein Signal, das ein Prozess abfangen kann), das harte Ende `SIGKILL` bzw. `taskkill /T /F`. Wird **nicht** verkuerzt: der Bridge-Shutdown finalisiert eine laufende Aufnahme (Meeting-Stop bis ~22 s, `apps/bridge/src/server.ts`); frueheres SIGKILL zerstoert die MP4. |
 | `APP_SHUTDOWN_TIMEOUT_MS` | 30 000 | `main.ts` (`awaitAppShutdownCleanup`) | Race gegen die komplette Cleanup-Kette (Updater-Timer, Health-Polling, Bridge-Stop). Ohne Aufnahme ist die Kette in ~1 s fertig. |
 | `INSTALL_CLEANUP_TIMEOUT_MS` | 35 000 (= App-Shutdown + 5 s) | `app-updater.ts` (`quitAndInstall`) | Obergrenze des Updaters fuer den Pre-Install-Hook; liegt ueber dem App-Shutdown, damit immer zuerst der Hook-Timeout greift (der den Quit-Guard loest) und der Installer nie ueber eine halb geschriebene Aufnahme laeuft. |
 
