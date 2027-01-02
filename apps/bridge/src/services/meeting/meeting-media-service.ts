@@ -491,6 +491,7 @@ class MeetingMediaService {
     const loadingTask = pdfjs.getDocument({
       CanvasFactory: NapiCanvasFactory,
       data: new Uint8Array(await readFile(pdfPath)),
+      isEvalSupported: false,
     });
     const document = await loadingTask.promise;
     const pages: MeetingMediaPageT[] = [];
