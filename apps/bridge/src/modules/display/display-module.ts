@@ -71,6 +71,9 @@ const MAX_SERIAL_SEARCH_KEYS = [
 
 const SYSTEM_PROFILER_TIMEOUT_MS = 5_000;
 
+/** Displays whose missing connection type is already in the log. */
+const displaysWithoutConnectionType = new Set<string>();
+
 /** Environment override for the display hotplug poll interval. */
 export const DISPLAY_WATCH_INTERVAL_ENV = "BRIDGE_DISPLAY_WATCH_INTERVAL_MS";
 /**
@@ -278,9 +281,13 @@ const getSystemProfilerDisplays = async (): Promise<RawDisplayInfoT[]> => {
           let connectionType = normalizeConnectionType(connectionRaw);
           if (!connectionType) {
             connectionType = "displayport";
-            getBridgeContext().logger.warn(
-              `[DisplayDetector] Missing connection type for "${name}", falling back to displayport`,
-            );
+            // The hotplug poll comes here every few seconds: say it once.
+            if (!displaysWithoutConnectionType.has(name)) {
+              displaysWithoutConnectionType.add(name);
+              getBridgeContext().logger.warn(
+                `[DisplayDetector] Missing connection type for "${name}", falling back to displayport`,
+              );
+            }
           }
           const vendorId = getStringField(display, MAX_VENDOR_SEARCH_KEYS);
           const productId = getStringField(display, MAX_PRODUCT_SEARCH_KEYS);

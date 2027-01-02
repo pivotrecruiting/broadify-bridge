@@ -323,6 +323,18 @@ describe("DisplayModule", () => {
       expect(mockLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining("Missing connection type")
       );
+
+      // The hotplug poll detects every few seconds: once per display is enough.
+      mockLogger.warn.mockClear();
+      const nextChild = createMockChild();
+      mockSpawn.mockReturnValue(nextChild);
+      const nextDetect = module.detect();
+      setImmediate(() => {
+        nextChild.stdout.emit("data", Buffer.from(json));
+        nextChild.emit("close", 0);
+      });
+      await nextDetect;
+      expect(mockLogger.warn).not.toHaveBeenCalled();
     });
 
     it("on darwin rejects a system_profiler parse error", async () => {
